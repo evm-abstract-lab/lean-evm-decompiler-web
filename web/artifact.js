@@ -547,6 +547,7 @@ function mountArtifact(model, wire, elapsed, expected) {
     diagnostic.hidden = certified;
     formalPane.hidden = !certified;
     $("toggle-gas").hidden = !certified;
+    $("toggle-fullscreen").hidden = !certified;
     if (!certified) {
       diagnostic.textContent = (formal.pc === null ? "" : "PC " + formal.pc + " · ") +
         (Object.hasOwn(reasonText, formal.reason) ? reasonText[formal.reason] : formal.reason) +
@@ -603,8 +604,43 @@ export function createExplorer(listing, showReader, suspendReader) {
   let controller = null;
   let sourceMode = false;
   const rawInput = $("raw-source");
+  const panel = $("formal-panel");
+  const placeholder = document.createElement("div");
+  const code = $("formal-code");
+  const dialog = $("formal-fullscreen");
+  const fullscreen = $("toggle-fullscreen");
+
+  function setFullscreen(open) {
+    // Reuse the mapped nodes. Anchor the first visible text across line wrapping.
+    const {left, top} = code.getBoundingClientRect();
+    const caret = document.caretPositionFromPoint?.(left + 24, top + 24);
+    const offset = caret && code.contains(caret.offsetNode) ? caret.getClientRect?.()?.top - top : null;
+    const progress = code.scrollTop / Math.max(1, code.scrollHeight - code.clientHeight);
+    if (open) {
+      // Keep the source table and the page scroll position in place behind the dialog.
+      placeholder.style.height = panel.offsetHeight + "px";
+      panel.replaceWith(placeholder);
+      dialog.append(panel);
+      dialog.showModal();
+    } else {
+      dialog.close();
+      placeholder.replaceWith(panel);
+    }
+    fullscreen.textContent = open ? "退出全屏" : "全屏阅读";
+    (open ? code : fullscreen).focus({preventScroll: true});
+    const next = caret?.getClientRect?.()?.top - code.getBoundingClientRect().top;
+    code.scrollTop = Number.isFinite(offset) && Number.isFinite(next)
+      ? code.scrollTop + next - offset : progress * (code.scrollHeight - code.clientHeight);
+  }
+
+  fullscreen.onclick = () => setFullscreen(!dialog.open);
+  dialog.oncancel = event => {
+    event.preventDefault();
+    setFullscreen(false);
+  };
 
   function reset() {
+    if (dialog.open) setFullscreen(false);
     controller?.abort();
     controller = null;
     $("artifact-result").hidden = true;
@@ -661,6 +697,7 @@ export function createExplorer(listing, showReader, suspendReader) {
       mountArtifact(model, envelope.wire, envelope.analysisMs, expected);
       $("artifact-progress").textContent = "";
       $("artifact-title").focus({preventScroll: true});
+      if (code.scrollHeight > code.clientHeight) $("artifact").scrollIntoView({block: "start"});
     } catch (e) {
       if (controller !== current || current.signal.aborted) return;
       $("artifact-result").hidden = true;

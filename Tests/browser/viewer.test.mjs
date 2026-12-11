@@ -1176,6 +1176,7 @@ test("formal and HIR-only artifacts preserve identity, source ranges and downloa
   await page.locator("#formal-error").waitFor();
   assert.match(await page.locator("#formal-error").textContent(), /PC 0.*PUSH/);
   assert.ok(await gas.isHidden());
+  assert.ok(await page.locator("#toggle-fullscreen").isHidden());
   assert.ok(await page.locator("#download-text").isDisabled());
   assert.equal(await page.locator("#physical-rows tr").count(), 1);
   assert.deepEqual(await page.locator(".byte-link").allTextContents(), ["61", "ab"]);
@@ -1399,6 +1400,50 @@ test("raw input pages physical instructions and follows noncontiguous writers wi
   assert.equal(await page.locator("#occurrence-links button").count(), 0);
   assert.equal(reads, 0);
   assert.deepEqual(errors, []);
+});
+
+test("WETH fills the reader and keeps its mapped selection across fullscreen changes",
+    {timeout: 45000}, async t => {
+  const source = "0x" + (await readFile(core + fixture, "utf8")).trim();
+  const port = await startWorkbench(t, account => account === weth ? source : "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport: {width: 1440, height: 900}});
+  await page.goto("http://127.0.0.1:" + port + "/decompiler?address=" + weth);
+  await page.locator("#inspect-address").click();
+  const code = page.locator("#formal-code");
+  const toggle = page.locator("#toggle-fullscreen");
+  await code.waitFor();
+  const reading = await code.textContent();
+  const word = code.locator(".role-value").filter({hasText: "evm.sload("}).last();
+  for (const [width, height] of [[1440, 900], [390, 844]]) {
+    await page.setViewportSize({width, height});
+    const panel = await code.boundingBox();
+    assert.ok(panel.width >= width * (width === 390 ? 0.9 : 0.55));
+    assert.ok(panel.height >= height * 0.6);
+    await word.click();
+    const before = await code.evaluate(pane => pane.scrollTop);
+    assert.ok(before > 0);
+    const sourceRows = await page.locator("#physical-rows .linked").count();
+    assert.ok(sourceRows > 0);
+    await toggle.click();
+    const full = await code.boundingBox();
+    assert.ok(full.width >= width * 0.98 && full.height >= height * 0.9);
+    assert.equal(await code.textContent(), reading);
+    assert.ok(await word.evaluate(e => e.classList.contains("linked")));
+    if (width === 390) await toggle.click();
+    else await page.keyboard.press("Escape");
+    assert.ok(await page.locator("#formal-fullscreen").isHidden());
+    assert.ok(await toggle.evaluate(e => document.activeElement === e));
+    assert.ok(Math.abs(await code.evaluate(pane => pane.scrollTop) - before) < 50);
+    assert.equal(await page.locator("#physical-rows .linked").count(), sourceRows);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
+  await toggle.click();
+  await page.locator("#toggle-gas").click();
+  assert.match(await code.textContent(), /^evm-lang osaka message/);
+  await page.keyboard.press("Escape");
+  assert.ok(await word.evaluate(e => e.classList.contains("linked")));
 });
 
 test("SSA language exports show conditional message calls and dynamic fees", {timeout: 45000}, async t => {
