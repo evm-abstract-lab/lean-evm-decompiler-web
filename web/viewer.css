@@ -101,7 +101,7 @@ dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); }
   .result-head { align-items: flex-start; flex-direction: column; gap: 2px; }
 }
 
-/* The explorer and the legacy reader retain distinct certification scopes. */
+/* Analysis views are distinct from the certified program. */
 .input-modes, .raw-actions, .artifact-tools, #reading-actions, #artifact-status,
 .selection-head, .trace-heading, .row-controls, #origin-links, #occurrence-links {
   display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px;
@@ -127,13 +127,6 @@ dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); }
 #artifact-profile { margin-right: auto; }
 .artifact-tools { margin: 12px 0; }
 .trace-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.65fr); gap: 10px; }
-.text-stack { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
-.text-stack .trace-panel:last-child { flex: 1; }
-#expression-code { width: 100%; border: 0; padding: 12px 16px 8px; background: transparent; color: #90ddc8; font: 14px/1.7 var(--mono); overflow-wrap: anywhere; text-align: left; max-height: 150px; overflow: auto; outline-offset: -3px; }
-#expression-code:not(:disabled):hover, #expression-code[aria-pressed="true"] { background: #27675f; color: white; }
-#expression-code:disabled { cursor: default; }
-#expression-note { padding: 6px 16px 12px; color: #b4c5df; font-size: 12px; }
-.text-stack:has(#expression-panel:not([hidden])) #formal-code { height: clamp(108px, 24vh, 340px); }
 .trace-panel { overflow: hidden; border-radius: 9px; background: #172134; color: #e1e7f4; min-width: 0; }
 .trace-panel h3, .selection-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
 .trace-heading { background: #202c40; padding: 8px 13px; border-bottom: 1px solid #354157; min-height: 48px; }
@@ -144,14 +137,13 @@ dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); }
   overscroll-behavior: contain; scrollbar-color: #465875 #172134; outline-offset: -3px;
   font: 12px/1.9 var(--mono); font-variant-ligatures: none;
 }
-#formal-code { padding: 13px 16px; color: #a6b5cb; white-space: pre-wrap; overflow-wrap: anywhere; }
+#formal-code { padding: 15px 16px; font-size: 14px; color: #a6b5cb; white-space: pre-wrap; overflow-wrap: anywhere; }
 .occurrence { cursor: pointer; border-radius: 3px; padding-block: 2px; }
 .occurrence:hover { box-shadow: 0 1px #b1c5ff; }
 .occurrence:focus-visible { outline-offset: 1px; }
 .role-statement { color: #e3e9f7; }
 .role-resource { color: #f4c586; }
 .role-value { color: #90ddc8; }
-.folded-gas .charge-row { display: none; }
 .occurrence.linked { color: white; background: #405694; }
 .role-value.linked, .role-resource.linked { background: #27675f; }
 .row-controls { gap: 6px; font: 11px var(--mono); }

@@ -543,7 +543,9 @@ test("query a pinned address, fold highlighted code and recover from an empty ad
   const prefetchCLI = (input, args, context) => {
     const key = JSON.stringify([input, args, context]);
     if (expectedListings.has(key)) return expectedListings.get(key);
-    const cliArgs = [...args, "--reading-context", context, ...input];
+    // Address tabs show analysis views. Use their explicit flags so the
+    // command line's certified default never substitutes for a reading view.
+    const cliArgs = [...(args.length ? args : ["--reading"]), "--reading-context", context, ...input];
     const label = `${input[0] === "--file" ? input[1] : "inline bytecode"} ${context} ${args.join(" ") || "structured"}`;
     const result = cliQueue.then(async () => {
       if (closingCLI || t.signal.aborted) {
@@ -1107,20 +1109,30 @@ test("formal and HIR-only artifacts preserve identity, source ranges and downloa
   assert.deepEqual((await pinned.json()).artifact, artifact);
   await page.goto(origin + "/decompiler?address=" + weth);
   await page.locator("#inspect-address").click();
-  await page.locator("#formal-code").waitFor();
-  assert.equal(await page.locator("#formal-code").textContent(), artifact.formal.text);
+  const code = page.locator("#formal-code");
+  const gas = page.locator("#toggle-gas");
+  await code.waitFor();
+  assert.equal(artifact.formal.reading + "\n", await cli(source));
+  assert.equal(artifact.formal.text, await cli("--formal", source));
+  assert.equal(await code.textContent(), artifact.formal.reading);
   assert.match(await page.locator("#formal-status").textContent(), /已认证/);
   assert.match(await page.locator("#mapping-status").textContent(), /尚未独立复核/);
   assert.match(await page.locator("#artifact-input").textContent(), new RegExp(header));
-  assert.equal(await page.locator(".charge-row").first().isVisible(), false);
+  assert.equal(await gas.getAttribute("aria-pressed"), "false");
+  assert.equal(await page.locator(".role-resource").count(), 0);
   const formalDownload = await downloaded("#download-text");
   assert.equal(formalDownload.text, artifact.formal.text);
   await cli("verify-text", formalDownload.path, "--source", source);
-  assert.equal(typeof artifact.expressionText, "string");
-  assert.equal(await page.locator("#expression-code").textContent(), artifact.expressionText.split("\n").at(-1));
-  const expressionDownload = await downloaded("#download-expression");
-  assert.equal(expressionDownload.text, artifact.expressionText);
-  await cli("verify-text", expressionDownload.path, "--source", source);
+  await gas.click();
+  assert.equal(await code.textContent(), artifact.formal.text);
+  assert.deepEqual(await page.locator(".role-resource").allTextContents(),
+    artifact.formal.certificate.rows.map(row => String(row.gas)));
+  await page.locator(".role-resource").first().click();
+  assert.deepEqual(await page.locator("#physical-rows tr.linked").evaluateAll(
+    rows => rows.map(row => Number(row.dataset.pc))), [0]);
+  await gas.click();
+  assert.equal(await code.textContent(), artifact.formal.reading);
+  assert.equal((await downloaded("#download-text")).text, formalDownload.text);
   const jsonDownload = await downloaded("#download-json");
   assert.equal(jsonDownload.text + "\n", expected);
   const replay = JSON.parse(await cli("verify", jsonDownload.path, "--source", source));
@@ -1129,9 +1141,10 @@ test("formal and HIR-only artifacts preserve identity, source ranges and downloa
   assert.equal(replay.mapping, "replayed");
   const value = artifact.mapping.find(loc => loc.role === "value");
   const node = page.locator('[data-occurrence="' + value.id + '"]');
-  await page.locator("#expression-code").click();
-  assert.ok(await node.evaluate(e => e.classList.contains("linked")));
-  assert.match(await page.locator("#expression-note").textContent(), /保守来源/);
+  const bytesAt = (text, lo, hi) => Buffer.from(text).subarray(lo, hi).toString("utf8");
+  assert.equal(await node.textContent(),
+    bytesAt(artifact.formal.reading, value.readingStart, value.readingEnd));
+  assert.equal(await node.textContent(), bytesAt(artifact.formal.text, value.start, value.end));
   await node.click();
   assert.match(await page.locator("#origin-links").textContent(), /保守关联/);
   const selectedValues = await page.locator("#physical-rows tr.linked").evaluateAll(
@@ -1147,9 +1160,12 @@ test("formal and HIR-only artifacts preserve identity, source ranges and downloa
   await page.locator('[data-byte="1"]').click();
   assert.ok(await node.evaluate(e => e.classList.contains("linked")));
   await page.locator('[data-hir-index="3"]').click();
-  assert.equal(await page.locator("#occurrence-links button").count(), 3);
-  assert.equal(await page.locator("#expression-code").getAttribute("aria-pressed"), "true");
-  assert.equal(await page.locator(".charge-row").first().isVisible(), true);
+  assert.ok(await node.evaluate(e => e.classList.contains("linked")));
+  await page.locator("#origin-filter").selectOption("resource");
+  assert.equal(await code.textContent(), artifact.formal.text);
+  assert.equal(await page.locator(".role-resource.linked").count(), 1);
+  assert.equal(await page.locator(".role-resource.linked").textContent(),
+    String(artifact.formal.certificate.rows.find(r => r.pc === 3).gas));
   await page.locator('[data-pc="7"] .asm-link').click();
   assert.equal(await page.locator("#occurrence-links button").count(), 3);
   await page.locator("#back-to-reading").click();
@@ -1159,7 +1175,7 @@ test("formal and HIR-only artifacts preserve identity, source ranges and downloa
   await page.locator('[data-runtime="0x61ab"]').click();
   await page.locator("#formal-error").waitFor();
   assert.match(await page.locator("#formal-error").textContent(), /PC 0.*PUSH/);
-  assert.ok(await page.locator("#expression-panel").isHidden());
+  assert.ok(await gas.isHidden());
   assert.ok(await page.locator("#download-text").isDisabled());
   assert.equal(await page.locator("#physical-rows tr").count(), 1);
   assert.deepEqual(await page.locator(".byte-link").allTextContents(), ["61", "ab"]);
@@ -1170,26 +1186,40 @@ test("formal and HIR-only artifacts preserve identity, source ranges and downloa
   assert.ok(await page.locator("#raw-error").isVisible());
   assert.ok(await page.locator("#artifact").isHidden());
   const sum = "0x60026003015f5360015ff3";
-  const computed = await cli("--expression", sum);
+  const computed = await cli("--formal", sum);
   await page.locator('[data-runtime="' + sum + '"]').click();
-  await page.locator("#expression-code").waitFor();
-  assert.equal((await downloaded("#download-expression")).text, computed);
-  await page.locator("#expression-code").click();
+  await code.waitFor();
+  assert.equal((await downloaded("#download-text")).text, computed);
+  assert.equal(await code.textContent(), "return pack_bytes<uint8>((3 + 2))");
+  await page.locator(".role-value").click();
   assert.ok(await page.locator('[data-pc="4"]').evaluate(e => e.classList.contains("linked")));
+  await gas.click();
+  assert.equal(await code.textContent(), computed);
+  assert.equal(await page.locator(".role-value.linked").count(), 1);
   await page.locator('[data-runtime="' + source + '"]').click();
-  await page.locator("#formal-code").waitFor();
-  assert.equal(await page.locator("#formal-code").textContent(), artifact.formal.text);
+  await code.waitFor();
+  assert.equal(await code.textContent(), artifact.formal.reading);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-  // v1 offsets only apply to the canonical v1 body. A mismatched v2 resource
-  // row must not borrow the v1 value's sources even when bytecode is equal.
-  await page.route(api, route => route.fulfill({
-    status: 200, contentType: "application/json",
-    body: JSON.stringify({analysisMs: 1, artifact: {...artifact,
-      expressionText: artifact.expressionText.replace("charge 3", "charge 4")}})
-  }), {times: 1});
-  await page.locator('[data-runtime="' + source + '"]').click();
-  await page.locator("#artifact-progress").filter({hasText: "资源检查点或终结方式不一致"}).waitFor();
-  assert.ok(await page.locator("#artifact-result").isHidden());
+
+  // An invalid projection or offset must not borrow an authentic location.
+  // Start with a valid download so stale DOM is exercised too.
+  const malformed = async (bad, message) => {
+    await page.route(api, route => route.fulfill({
+      status: 200, contentType: "application/json",
+      body: JSON.stringify({analysisMs: 1, artifact: bad})
+    }), {times: 1});
+    await page.locator('[data-runtime="' + source + '"]').click();
+    await page.locator("#artifact-progress").filter({hasText: message}).waitFor();
+    assert.ok(await page.locator("#artifact-result").isHidden());
+    assert.equal(await page.locator("[data-occurrence]").count(), 0);
+  };
+  await malformed({...artifact, formal: {...artifact.formal,
+    text: artifact.formal.text.replace("@gas(3", "@gas(4")}}, "资源检查点与证书行不一致");
+  await malformed({...artifact, formal: {...artifact.formal,
+    reading: artifact.formal.reading.replace("return", "revert")}},
+    "高级语言正文与正式文本不一致");
+  await malformed({...artifact, mapping: artifact.mapping.map(loc =>
+    loc === value ? {...loc, readingStart: 0} : loc)}, "正式文本与阅读位置不一致");
   // Even if a stale request returns valid JSON, the product must match the
   // exact requested runtime before a source map is displayed.
   await page.route(api, route => route.fulfill({
@@ -1199,6 +1229,135 @@ test("formal and HIR-only artifacts preserve identity, source ranges and downloa
   await page.locator('[data-runtime="0x61ab"]').click();
   await page.locator("#artifact-progress").filter({hasText: "字节码不一致"}).waitFor();
   assert.ok(await page.locator("#artifact-result").isHidden());
+  assert.deepEqual(errors, []);
+});
+
+test("a certified branch preserves both source projections and WETH exposes only its verified prefix",
+    {timeout: 45000}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const api = origin + "/api/artifact";
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport: {width: 390, height: 844}});
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  const source = "0x606060405260043610600d57005b00";
+  const response = page.waitForResponse(api);
+  await page.goto(origin + "/decompiler?source=" + source);
+  const {artifact} = await (await response).json();
+  assert.equal(artifact.formal.certificate.kind, "guard");
+  const code = page.locator("#formal-code");
+  const gas = page.locator("#toggle-gas");
+  const linked = () => page.locator("#physical-rows tr.linked").evaluateAll(
+    rows => rows.map(row => Number(row.dataset.pc)));
+  await code.waitFor();
+  assert.equal(await code.textContent(), artifact.formal.reading);
+  assert.doesNotMatch(await code.textContent(), /@gas/);
+  assert.match(await code.textContent(), /if \(evm\.calldatasize\(\) < 4\)/);
+  const statements = code.locator(".role-statement");
+  assert.equal(await statements.count(), 4);
+  await statements.nth(0).click();
+  assert.deepEqual(await linked(), [0, 2, 4]);
+  await statements.nth(1).click();
+  assert.deepEqual(await linked(), [5, 7, 8, 9, 11]);
+  // Both arms say "stop". A text search or a constant offset would link
+  // one of them to the wrong PC after hiding the nested gas attributes.
+  assert.deepEqual((await statements.allTextContents()).slice(2), ["stop", "stop"]);
+  await statements.nth(2).click();
+  assert.deepEqual(await linked(), [13, 14]);
+  await gas.click();
+  assert.equal(await code.textContent(), artifact.formal.text);
+  assert.ok((await code.textContent()).match(/@gas\(/g).length > 1);
+  assert.ok(await statements.nth(2).evaluate(el => el.classList.contains("linked")));
+  await statements.nth(3).click();
+  assert.deepEqual(await linked(), [12]);
+  await gas.click();
+  await page.locator('[data-hir-index="13"]').click();
+  assert.ok(await statements.nth(2).evaluate(el => el.classList.contains("linked")));
+  assert.equal(await code.locator(".linked").count(), 1);
+
+  const submit = async runtime => {
+    await page.locator("#raw-source").fill(runtime);
+    await page.locator("#raw-lookup .submit").click();
+  };
+  const reject = async (bad, message) => {
+    await page.route(api, route => route.fulfill({
+      status: 200, contentType: "application/json",
+      body: JSON.stringify({analysisMs: 1, artifact: bad})
+    }), {times: 1});
+    await submit(bad.source);
+    await page.locator("#artifact-progress").filter({hasText: message}).waitFor();
+    assert.ok(await page.locator("#artifact-result").isHidden());
+    assert.equal(await page.locator("[data-occurrence]").count(), 0);
+    assert.equal(await page.locator("#formal-error button").count(), 0);
+  };
+  await reject({...artifact, formal: {...artifact.formal,
+    reading: artifact.formal.reading.replace("stop", "invalid")}}, "高级语言正文与正式文本不一致");
+  const [first, second] = artifact.mapping.slice(-2);
+  await reject({...artifact, mapping: artifact.mapping.map(loc => loc === first ?
+    {...loc, readingStart: second.readingStart, readingEnd: second.readingEnd} : loc)},
+    "正式文本与阅读位置不一致");
+
+  const pending = page.waitForResponse(api);
+  await submit("0x" + (await readFile(core + fixture, "utf8")).trim());
+  const {artifact: partial} = await (await pending).json();
+  assert.equal(partial.formal.status, "hir-only");
+  const {selectors, ...guard} = partial.formal.guard;
+  assert.deepEqual(guard, {limit: 4, free: "0x60", short: 175, long: 13});
+  assert.equal(selectors.length, 11);
+  assert.deepEqual(selectors[0], {pc: 54, selector: "0x06fdde03", target: 185});
+  assert.deepEqual(selectors.at(-1), {pc: 164, selector: "0xdd62ed3e", target: 980});
+  const diagnostic = page.locator("#formal-error");
+  await diagnostic.waitFor();
+  assert.match(await page.locator("#formal-status").textContent(), /仅入口前缀已验证/);
+  assert.equal(await page.locator("#formal-status").getAttribute("data-accepted"), "false");
+  assert.doesNotMatch(await diagnostic.textContent(), /PC null/);
+  assert.ok(await gas.isHidden());
+  assert.ok(await code.isHidden());
+  assert.ok(await page.locator("#download-text").isDisabled());
+  assert.equal(await page.locator("[data-occurrence]").count(), 0);
+  for (const pc of [175, 13]) {
+    await diagnostic.getByRole("button", {name: new RegExp("PC " + pc + "$")}).click();
+    assert.deepEqual(await linked(), [pc]);
+    assert.ok(await page.locator('[data-hir-index="' + pc + '"]').isVisible());
+    assert.ok(await page.locator('[data-byte="' + pc + '"]').isVisible());
+  }
+  const links = diagnostic.getByRole("group", {name: "选择器比较与跳转目标"});
+  assert.equal(await links.getByRole("button").count(), 2 * selectors.length);
+  assert.match(await diagnostic.textContent(), /函数体尚未验证/);
+  for (const {pc, selector, target} of [selectors[0], selectors.at(-1)]) {
+    await links.getByRole("button", {name: selector + " · PC " + pc, exact: true}).click();
+    assert.deepEqual(await linked(), [pc]);
+    assert.equal(await page.locator("tr.linked .asm-link").textContent(), "DUP1");
+    await links.getByRole("button", {name: "目标 · PC " + target, exact: true}).click();
+    assert.deepEqual(await linked(), [target]);
+    assert.equal(await page.locator("tr.linked .asm-link").textContent(), "JUMPDEST");
+    assert.ok(await page.locator('[data-hir-index="' + target + '"]').isVisible());
+    assert.ok(await page.locator('[data-byte="' + target + '"]').isVisible());
+  }
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await reject({...partial, formal: {...partial.formal,
+    guard: {...partial.formal.guard, short: 10}}}, "入口条件或分支位置与源字节不一致");
+  // A valid JUMPDEST elsewhere must not masquerade as this selector's target.
+  for (const changed of [
+    [{...selectors[0], target: 980}, ...selectors.slice(1)],
+    [{...selectors[0], selector: "0xdd62ed3e"}, ...selectors.slice(1)],
+    selectors.slice(0, -1), selectors.slice().reverse()
+  ]) {
+    await reject({...partial, formal: {...partial.formal, guard: {...guard, selectors: changed}}},
+      "选择器比较或跳转目标与源字节不一致");
+  }
+  // A valid prefix need not have a diagnostic PC or a selector table.
+  await page.route(api, route => route.fulfill({
+    status: 200, contentType: "application/json",
+    body: JSON.stringify({analysisMs: 1, artifact: {...partial,
+      formal: {...partial.formal, pc: null, guard: {...guard, selectors: null}}}})
+  }), {times: 1});
+  await submit(partial.source);
+  await diagnostic.waitFor();
+  assert.doesNotMatch(await diagnostic.textContent(), /PC null/);
+  assert.equal(await diagnostic.getByRole("button").count(), 2);
+  assert.equal(await links.count(), 0);
   assert.deepEqual(errors, []);
 });
 
@@ -1223,10 +1382,13 @@ test("raw input pages physical instructions and follows noncontiguous writers wi
   assert.ok(await page.locator('[data-pc="146"]').evaluate(e => e.classList.contains("linked")));
   await page.locator("#prev-page").click();
   await page.locator('[data-hir-index="0"]').click();
-  assert.ok(await page.locator(".charge-row").first().isVisible());
+  assert.ok(await page.locator(".role-resource.linked").first().isVisible());
+  assert.equal(await page.locator("#toggle-gas").getAttribute("aria-pressed"), "true");
   // MSTORE8 at PC 7 overwrites the byte previously written at PC 3.
   await page.locator("#raw-source").fill("0x60aa5f5360bb5f5360015ff3");
-  assert.ok(!new URL(page.url()).searchParams.has("source"));
+  // The input handler updates history synchronously. Inspect the document
+  // itself because the browser can deliver the frame URL event after fill.
+  assert.equal(await page.evaluate(() => new URL(location.href).searchParams.has("source")), false);
   await page.locator("#raw-lookup .submit").click();
   await page.locator(".role-value").click();
   assert.deepEqual(await page.locator("#physical-rows tr.linked").evaluateAll(

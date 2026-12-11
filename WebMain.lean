@@ -1,5 +1,5 @@
 import Viewer
-import Decompiler.Formal.Artifact
+import Decompiler.High.Artifact
 import Std.Http.Server
 
 open Lean Std Std.Http Std.Async
@@ -49,7 +49,7 @@ private def handle (service : Viewer.Service) (req : Request Body.Stream) : Cont
         (raw.isNone && address.isSome && blockHash.isSome) do
       return ← problem .badRequest "invalid_artifact_input" "请提供原始字节码，或地址与区块哈希。"
     if raw.any (·.utf8ByteSize > 98306) then return ← problem .payloadTooLarge "input_size" "字节码过长。"
-    let source := raw.map Decompiler.Formal.source?
+    let source := raw.map Decompiler.High.source?
     if let some (.error message) := source then return ← problem .badRequest "invalid_source" message
     unless ← service.slots.tryAcquire do return ← problem .serviceUnavailable "busy" "反编译任务正在运行，请稍后重试。"
     try
@@ -59,7 +59,7 @@ private def handle (service : Viewer.Service) (req : Request Body.Stream) : Cont
           | _,some a,some h => do Viewer.requireMainnet service.rpc; Viewer.codeAt service.rpc a h
           | _,_,_ => throw (IO.userError "invalid source")
         let start ← IO.monoNanosNow
-        let data := (Decompiler.Formal.artifact bytes).compress
+        let data := (Decompiler.High.artifact bytes).compress
         let elapsed ← Viewer.measureArtifact start data
         return "{\"analysisMs\":" ++ toString elapsed ++ ",\"artifact\":" ++ data ++ "}")
       let body ← Async.ofAsyncTask work

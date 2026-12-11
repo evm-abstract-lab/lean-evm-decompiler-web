@@ -1,4 +1,4 @@
-// A pinned artifact supplies every source location. The legacy reader's SSA
+// A pinned artifact supplies every source location. The analysis views' SSA
 // labels, line numbers and symbol tooltips are never used as location hints.
 const $ = id => document.getElementById(id);
 const encoder = new TextEncoder();
@@ -7,6 +7,7 @@ const nat = n => Number.isSafeInteger(n) && n >= 0;
 const hexBytes = s => typeof s === "string" && /^0x(?:[0-9a-f]{2})*$/.test(s);
 const range = (a, b) => "[" + a + ", " + b + ")";
 const perPage = 96;
+const header = "evm-lang osaka message\n";
 
 function requireField(condition, message) {
   if (!condition) throw new Error(message);
@@ -37,7 +38,7 @@ const kinds = {
   immediate: "立即数", zero: "零值来源", "memory-writer": "内存写入",
   "memory-reader": "内存读取", "memory-copy": "内存复制",
   "computed-value": "值计算", "stack-copy": "栈复制",
-  "stack-permutation": "栈重排", "memory-extent": "内存范围"
+  "stack-permutation": "栈重排", "memory-extent": "内存范围", keccak: "Keccak 运算"
 };
 const reasonText = {
   "truncated PUSH immediate": "PUSH 的立即数不完整",
@@ -47,7 +48,9 @@ const reasonText = {
   "instruction budget": "已达到证明生成的指令预算",
   "operand stack underflow": "操作数栈下溢",
   "EVM stack capacity exceeded": "超出 EVM 栈容量",
-  "constant memory exceeds materialization limit": "常量内存超出构造上限"
+  "constant memory exceeds materialization limit": "常量内存超出构造上限",
+  "source, round-trip or static validation failed": "源代码匹配、文本往返或静态检查未通过",
+  "guard recognized, continuation proof incomplete": "已识别入口条件，后续分支的证明尚未完成"
 };
 function relation(kind) {
   if (kind === "operation") return "operation";
@@ -55,10 +58,52 @@ function relation(kind) {
   return "data";
 }
 
+// Read directly from the validated source range. A PUSH can include leading
+// zero bytes and its immediate may exceed JavaScript's safe integer range.
+function pushes(site, value) {
+  const width = site.end - site.pc - 1;
+  return width >= 1 && width <= 32 &&
+    Number.parseInt(site.bytes.slice(2, 4), 16) === 0x5f + width &&
+    BigInt("0x" + site.bytes.slice(4)) === BigInt(value);
+}
+
+// A prefix diagnostic points to two physical continuations. Reject immediates,
+// out-of-range targets and stale branch metadata before creating links.
+function checkGuardDiagnostic(guard, sites, pcIndex) {
+  const {limit, short, long, free, selectors} = guard;
+  requireField(nat(limit) && limit <= 255 && hexBytes(free) &&
+    free.length > 2 && free.length <= 66 && pcIndex.has(long) && pcIndex.has(short) &&
+    sites[7]?.bytes === "0x57" && sites[7].end === long &&
+    sites[pcIndex.get(short)].bytes === "0x5b" &&
+    sites[1].bytes === "0x6040" && sites[2].bytes === "0x52" &&
+    sites[3].bytes === "0x60" + limit.toString(16).padStart(2, "0") &&
+    sites[4].bytes === "0x36" && sites[5].bytes === "0x10" &&
+    pushes(sites[6], short) && pushes(sites[0], free),
+    "入口条件或分支位置与源字节不一致。");
+
+  // The current extractor has seven physical instructions before the
+  // first comparison. Each comparison has five, with variable PUSH widths.
+  // Track instruction indices, so repeated selectors retain bytecode order.
+  if (selectors == null) return;
+  const conflict = "选择器比较或跳转目标与源字节不一致。";
+  requireField(Array.isArray(selectors) && selectors.length > 0, conflict);
+  let i = pcIndex.get(long) + 7;
+  for (const entry of selectors) {
+    requireField(pcIndex.get(entry?.pc) === i && pcIndex.has(entry.target) &&
+      hexBytes(entry.selector) && entry.selector.length === 10 &&
+      sites[i].bytes === "0x80" && sites[i + 2]?.bytes === "0x14" && sites[i + 4]?.bytes === "0x57" &&
+      sites[i + 1].bytes === "0x63" + entry.selector.slice(2) && pushes(sites[i + 3], entry.target) &&
+      sites[pcIndex.get(entry.target)].bytes === "0x5b", conflict);
+    i += 5;
+  }
+  requireField(sites[i]?.bytes === "0x5b", conflict);
+}
+
 // The wire coordinates are half-open UTF-8 byte ranges. Decode slices only
 // at validated character boundaries. DOM UTF-16 positions are never PCs.
 function inspectArtifact(a, expected) {
-  requireField(a?.versions?.schema === "evm-decompiler-artifact/1" &&
+  requireField(a?.versions?.schema === "evm-decompiler-artifact" &&
+    a.versions.producer === "lean-evm-decompiler" &&
     a.versions.fork === "Osaka" && a.versions.profile === "unrestricted-message",
     "产物版本或执行上下文不兼容。");
   requireField(hexBytes(a.source) && a.source === expected.runtime && a.hir?.source === a.source &&
@@ -82,31 +127,33 @@ function inspectArtifact(a, expected) {
   requireField(nextPC === inputSize, "反汇编没有覆盖完整源字节。");
   const formal = a.formal;
   const model = {a, sites, hir, pcIndex, byPC: new Map(), byHIR: new Map(),
-    occurrences: new Map(), statements: [], children: new Map()};
+    occurrences: new Map(), resources: []};
   if (formal?.status === "hir-only") {
-    requireField(nat(formal.pc) && typeof formal.reason === "string" &&
-      Array.isArray(a.mapping) && a.mapping.length === 0 && a.expressionText == null,
+    requireField((formal.pc === null || nat(formal.pc)) && typeof formal.reason === "string" &&
+      Array.isArray(a.mapping) && a.mapping.length === 0 &&
+      formal.text === undefined && formal.reading === undefined && formal.certificate === undefined,
       "缺少正式生成诊断或来源状态冲突。");
+    if (formal.guard != null) checkGuardDiagnostic(formal.guard, sites, pcIndex);
     return model;
   }
   const cert = formal?.certificate;
   requireField(formal?.status === "certified" && typeof formal.text === "string" &&
+    typeof formal.reading === "string" && formal.reading.length > 0 &&
     cert?.source === a.source && cert.fork === a.versions.fork && cert.profile === a.versions.profile &&
-    cert.model === a.versions.model && Array.isArray(cert.rows) && Array.isArray(a.mapping),
+    cert.model === a.versions.model && (cert.kind === "linear" || cert.kind === "guard") &&
+    Array.isArray(cert.rows) && Array.isArray(a.mapping),
     "正式文本或证书与当前产物不匹配。");
-  const utf8 = encoder.encode(formal.text);
-  const slice = (lo, hi) => decoder.decode(utf8.subarray(lo, hi));
-  model.slice = slice;
-  model.textLength = utf8.length;
+  for (const row of cert.rows) {
+    const site = sites[pcIndex.get(row.pc)];
+    requireField(site && row.width === site.end - site.pc &&
+      row.opcode === Number.parseInt(site.bytes.slice(2, 4), 16), "证书的指令位置与源字节不符。");
+  }
   for (const loc of a.mapping) {
     requireField(typeof loc.id === "string" && !model.occurrences.has(loc.id) &&
       nat(loc.step) && loc.step < cert.rows.length && Object.hasOwn(roles, loc.role) &&
-      nat(loc.start) && nat(loc.end) && loc.start < loc.end && loc.end <= utf8.length &&
       Array.isArray(loc.origins), "高级节点或打印位置无效。");
-    slice(loc.start, loc.end);
     model.occurrences.set(loc.id, loc);
-    if (loc.role === "statement") model.statements.push(loc);
-    else indexValue(model.children, loc.step, loc);
+    if (loc.role === "resource") model.resources.push(loc);
     for (const o of loc.origins) {
       const site = sites[pcIndex.get(o.pc)];
       // The current HIR stores the executable instruction at the physical
@@ -119,38 +166,109 @@ function inspectArtifact(a, expected) {
       indexValue(model.byHIR, o.hirIndex, edge);
     }
   }
-  model.statements.sort((a, b) => a.start - b.start);
-  const steps = new Set();
-  let prev = 0;
-  for (const row of model.statements) {
-    requireField(prev <= row.start && !steps.has(row.step), "语句位置重叠。");
-    steps.add(row.step);
-    let cursor = row.start;
-    for (const item of (model.children.get(row.step) ?? []).sort((x, y) => x.start - y.start)) {
-      requireField(item.start >= cursor && item.end <= row.end, "子表达式超出所属语句。");
-      cursor = item.end;
-    }
-    prev = row.end;
+  const full = encoder.encode(formal.text);
+  const visible = encoder.encode(formal.reading);
+  const body = a.mapping.filter(loc => loc.role !== "resource");
+  requireField(body.some(loc => loc.role === "statement"), "缺少高级语句位置。");
+  if (cert.kind === "guard") {
+    requireField(cert.rows[7]?.opcode === 0x57 && cert.rows[7].pc === sites[7]?.pc &&
+      model.resources.length === 0,
+      "入口条件与证书行不一致。");
+    checkGuardProjection(formal, body);
+  } else {
+    checkLinearProjection(formal, model.resources, body, visible.length);
   }
-  requireField([...model.children.keys()].every(step => steps.has(step)), "子表达式缺少语句。");
-  // v2 replaces the terminal value expression. v1 UTF-8 offsets cannot be
-  // reused inside it. Check the shared gas schedule and terminal identity,
-  // then allow navigation only through the single v1 whole-value occurrence.
-  if (a.expressionText != null) {
-    const conflict = "计算表达式与正式文本的资源检查点或终结方式不一致。";
-    requireField(typeof a.expressionText === "string", conflict);
-    const rows = formal.text.split("\n");
-    const expressions = a.expressionText.split("\n");
-    const last = expressions.at(-1);
-    const prefix = /^(?:return|revert) gas [0-9]+ /.exec(rows.at(-1))?.[0];
-    requireField(expressions[0] === "evm-lang/2 osaka pure" && rows.length === expressions.length &&
-      rows.slice(1, -1).every((s, i) => s === expressions[i + 1]) &&
-      prefix && last.startsWith(prefix) && last.length > prefix.length, conflict);
-    const values = (model.children.get(cert.rows.length - 1) ?? []).filter(v => v.role === "value");
-    model.expression = {last, loc: values.length === 1 && values[0].precision === "conservative" ?
-      values[0] : null};
-  }
+  model.full = projection(full, a.mapping, "start", "end");
+  model.reading = projection(visible, body, "readingStart", "readingEnd");
   return model;
+}
+
+// The straight-line producer emits an ordered list of fixed charges followed
+// by the terminal expression. Keep the one-to-one row and origin checks here.
+function checkLinearProjection(formal, resources, body, visibleLength) {
+  const cert = formal.certificate;
+  const gasProblem = "资源检查点与证书行不一致。";
+  const prefix = header + "@gas(";
+  let pos = prefix.length;
+  resources.sort((a, b) => a.step - b.step);
+  requireField(formal.text.startsWith(prefix) && resources.length === cert.rows.length,
+    gasProblem);
+  for (const [i, loc] of resources.entries()) {
+    const row = cert.rows[i];
+    const cost = String(row.gas);
+    // All punctuation and charges in the attribute use ASCII. Numeric spans
+    // point only at the digits, even when neighbouring costs are identical.
+    requireField(loc.step === i && loc.start === pos && loc.end === pos + cost.length &&
+      nat(row.gas) && formal.text.startsWith(cost, pos) &&
+      loc.origins.length === 1 && loc.origins[0].pc === row.pc &&
+      loc.origins[0].kind === "gas-checkpoint" &&
+      loc.readingStart === 0 && loc.readingEnd === visibleLength, gasProblem);
+    pos = loc.end;
+    if (i + 1 < cert.rows.length) {
+      requireField(formal.text.startsWith(", ", pos), gasProblem);
+      pos += 2;
+    }
+  }
+  requireField(formal.text.slice(pos) === ") " + formal.reading,
+    "高级语言正文与正式文本不一致。");
+  const shift = pos + 2;
+  requireField(body.every(loc =>
+    loc.start === shift + loc.readingStart && loc.end === shift + loc.readingEnd),
+    "正式文本与阅读位置不一致。");
+}
+
+// Branches have distinct metered subexpressions. Some costs are intrinsic
+// to primitives, so certificate rows cannot be zipped with printed charges.
+// Validate both ends of each span against the exact bytes hidden up to that
+// point. Comparing just the span text would confuse two identical arms.
+function checkGuardProjection(formal, body) {
+  const conflict = "高级语言正文与正式文本不一致。";
+  requireField(formal.text.startsWith(header), conflict);
+  const text = formal.text.slice(header.length);
+  const cuts = [];
+  let cursor = 0, byte = header.length;
+  const reading = text.replace(/@gas\(\d+(?:, \d+)*\) /g, (attribute, index) => {
+    byte += encoder.encode(text.slice(cursor, index)).length;
+    cuts.push({start: byte, end: byte + attribute.length});
+    byte += attribute.length; // Fixed charges and all their punctuation are ASCII.
+    cursor = index + attribute.length;
+    return "";
+  });
+  requireField(cuts.length > 0 && !reading.includes("@gas") && reading === formal.reading, conflict);
+  const project = position => {
+    if (!nat(position) || position < header.length) return null;
+    let result = position - header.length;
+    for (const cut of cuts) {
+      if (position <= cut.start) break;
+      if (position < cut.end) return null;
+      result -= cut.end - cut.start;
+    }
+    return result;
+  };
+  requireField(body.every(loc => project(loc.start) === loc.readingStart &&
+    project(loc.end) === loc.readingEnd), "正式文本与阅读位置不一致。");
+}
+
+// Validate both projections before displaying either one. A nested interval
+// belongs to the nearest enclosing occurrence. Disallow crossing intervals,
+// offsets into the middle of a UTF-8 code point, or out-of-bounds links.
+function projection(bytes, locations, start, end) {
+  const slice = (a, b) => decoder.decode(bytes.subarray(a, b));
+  const root = {lo: 0, hi: bytes.length, children: []};
+  const stack = [root];
+  const ordered = [...locations].sort((a, b) => a[start] - b[start] || b[end] - a[end]);
+  for (const loc of ordered) {
+    const lo = loc[start], hi = loc[end];
+    requireField(nat(lo) && nat(hi) && lo < hi && hi <= bytes.length, "高级文本位置越界。");
+    while (lo >= stack.at(-1).hi) stack.pop();
+    const parent = stack.at(-1);
+    requireField(hi <= parent.hi && stack.length <= 512, "高级文本位置交叉或层级过深。");
+    slice(lo, hi);
+    const child = {lo, hi, loc, children: []};
+    parent.children.push(child);
+    stack.push(child);
+  }
+  return {root, slice};
 }
 
 function saveFile(name, mime, text) {
@@ -183,10 +301,12 @@ function mountArtifact(model, wire, elapsed, expected) {
   const parentRows = $("physical-rows");
   let currentPage = 0, active = null;
   let marked = new Map();
+  let selection = new Set();
   const selectedNodes = new Set();
   const nodeElements = new Map();
   const totalPages = Math.max(1, Math.ceil(sites.length / perPage));
-  $("formal-status").textContent = certified ? "正式文本 · 生成器报告已认证" : "仅有 HIR · 未生成正式文本";
+  $("formal-status").textContent = certified ? "正式文本 · 生成器报告已认证" :
+    formal.guard ? "仅入口前缀已验证 · 未生成正式文本" : "仅有 HIR · 未生成正式文本";
   $("formal-status").dataset.accepted = String(certified);
   $("mapping-status").textContent = !a.mapping.length ? "来源映射不可用" :
     "来源 · 可重放的静态映射，尚未独立复核";
@@ -203,20 +323,7 @@ function mountArtifact(model, wire, elapsed, expected) {
   $("download-text").disabled = !certified;
   $("download-text").onclick = certified ?
     () => saveFile(fileBase + ".evm", "text/plain;charset=utf-8", formal.text) : null;
-  $("expression-panel").hidden = !model.expression;
-  if (model.expression) {
-    const {last, loc} = model.expression;
-    const expression = $("expression-code");
-    expression.textContent = last;
-    expression.setAttribute("aria-pressed", "false");
-    expression.disabled = !loc;
-    expression.onclick = loc ? () => forward(loc) : null;
-    $("expression-note").textContent = loc ?
-      "仅展示末行。点击查看整个结果的保守来源，未细分到子表达式。" :
-      "仅展示末行。整值来源不可用。";
-    $("download-expression").onclick = () =>
-      saveFile(fileBase + ".expr.evm", "text/plain;charset=utf-8", a.expressionText);
-  }
+  let expanded = false;
 
   function placeOnPage(pc) {
     if (!pcIndex.has(pc)) return;
@@ -274,9 +381,13 @@ function mountArtifact(model, wire, elapsed, expected) {
     scroller.scrollTop = Math.max(0, row.offsetTop - scroller.clientHeight / 3);
   }
 
-  function select(ids) {
-    if (model.expression?.loc)
-      $("expression-code").setAttribute("aria-pressed", String(ids.has(model.expression.loc.id)));
+  function select(ids, revealHidden = true) {
+    selection = ids;
+    // A hidden resource on its own must be revealed for reverse navigation.
+    // When the instruction also contributes data, keep the reading visible
+    // until the user chooses the resource link or filter explicitly.
+    if (revealHidden && !expanded && ids.size && [...ids].every(id => occurrences.get(id).role === "resource"))
+      renderFormal(true);
     for (const e of selectedNodes) e.classList.remove("linked");
     selectedNodes.clear();
     for (const id of ids) {
@@ -288,7 +399,6 @@ function mountArtifact(model, wire, elapsed, expected) {
     }
     const first = selectedNodes.values().next().value;
     if (first) {
-      if ([...selectedNodes].some(e => e.closest(".charge-row"))) setGas(false);
       formalPane.scrollTop = Math.max(0, first.offsetTop - formalPane.clientHeight / 3);
     }
   }
@@ -333,7 +443,7 @@ function mountArtifact(model, wire, elapsed, expected) {
         [{start: offset, end: offset + 1}] : [{start: site.pc, end: site.end}]);
       for (const id of ids) {
         const loc = occurrences.get(id);
-        const label = roles[loc.role] + " · " + id + " · " + range(loc.start, loc.end);
+        const label = roles[loc.role] + " · " + id + " · 正式文件 " + range(loc.start, loc.end);
         reverseLinks.append(button(label, "link-chip back-link", () => forward(loc)));
       }
     }
@@ -366,14 +476,8 @@ function mountArtifact(model, wire, elapsed, expected) {
     showSelection();
   }
 
-  function setGas(folded) {
-    formalPane.classList.toggle("folded-gas", folded);
-    $("toggle-gas").setAttribute("aria-pressed", String(folded));
-    $("toggle-gas").textContent = folded ? "展开资源" : "折叠资源";
-  }
-
-  function occurrence(loc, tag = "span") {
-    const item = element(tag, "occurrence role-" + loc.role);
+  function occurrence(loc) {
+    const item = element("span", "occurrence role-" + loc.role);
     item.dataset.occurrence = loc.id;
     item.setAttribute("role", "button");
     item.tabIndex = 0;
@@ -389,51 +493,72 @@ function mountArtifact(model, wire, elapsed, expected) {
     return item;
   }
 
-  function renderFormal() {
+  function appendGuard(diagnostic, {limit, short, long, free, selectors}) {
+    const target = (test, pc) => button(test + " · PC " + pc, "link-chip",
+      () => reverse(sites[pcIndex.get(pc)], "pc"));
+    // Navigation highlights a physical instruction without manufacturing a
+    // certified high-level occurrence for either incomplete continuation.
+    const store = element("code", "", "evm.mstore(64, " + free + ")");
+    store.style.cssText = "display:block; overflow-wrap:anywhere; margin:8px 0 4px";
+    const arms = element("span");
+    arms.style.cssText = "display:flex; flex-wrap:wrap; gap:5px; margin-bottom:10px";
+    arms.append(target("calldata 长度 < " + limit, short), target("calldata 长度 ≥ " + limit, long));
+    diagnostic.append(store, arms);
+    if (!selectors?.length) return;
+    const list = element("span", "selector-links");
+    list.setAttribute("role", "group");
+    list.setAttribute("aria-label", "选择器比较与跳转目标");
+    list.style.cssText = "display:grid; grid-template-columns:1.4fr 1fr; gap:5px; margin-top:5px; max-height:15rem; overflow:auto";
+    for (const {pc, selector, target: dest} of selectors) {
+      list.append(target(selector, pc), target("目标", dest));
+    }
+    diagnostic.append("选择器与目标（" + selectors.length + " 条）· 函数体尚未验证", list);
+  }
+
+  function renderFormal(full = false) {
+    expanded = full;
     formalPane.replaceChildren();
-    $("formal-error").hidden = certified;
+    nodeElements.clear();
+    selectedNodes.clear();
+    const diagnostic = $("formal-error");
+    diagnostic.replaceChildren();
+    diagnostic.hidden = certified;
     formalPane.hidden = !certified;
     $("toggle-gas").hidden = !certified;
     if (!certified) {
-      $("formal-error").textContent = "PC " + formal.pc + " · " +
+      diagnostic.textContent = (formal.pc === null ? "" : "PC " + formal.pc + " · ") +
         (Object.hasOwn(reasonText, formal.reason) ? reasonText[formal.reason] : formal.reason) +
-        "。可在右侧检查真实 HIR、反汇编与物理字节。";
+        "。可在来源对照中检查 HIR、反汇编与原始字节。";
+      if (formal.guard) appendGuard(diagnostic, formal.guard);
       return;
     }
-    let previous = 0;
-    for (const loc of model.statements) {
-      const item = occurrence(loc);
-      const wrapper = element("span", "formal-row");
-      const rowText = model.slice(loc.start, loc.end);
-      if (rowText.startsWith("charge ")) wrapper.classList.add("charge-row");
-      let from = loc.start;
-      for (const child of model.children.get(loc.step) ?? []) {
-        const value = occurrence(child);
-        value.textContent = model.slice(child.start, child.end);
-        item.append(model.slice(from, child.start), value);
-        from = child.end;
+    const {root, slice} = full ? model.full : model.reading;
+    const render = (parent, span) => {
+      let previous = span.lo;
+      for (const child of span.children) {
+        const item = occurrence(child.loc);
+        render(item, child);
+        parent.append(slice(previous, child.lo), item);
+        previous = child.hi;
       }
-      item.append(model.slice(from, loc.end));
-      const gap = model.slice(previous, loc.start);
-      // The first gap contains the document header. Keep it visible when
-      // folding charge rows; hidden newlines still belong to canonical text.
-      if (!previous && gap.endsWith("\n")) {
-        formalPane.append(gap.slice(0, -1));
-        wrapper.append("\n");
-      } else wrapper.append(gap);
-      wrapper.append(item);
-      formalPane.append(wrapper);
-      previous = loc.end;
-    }
-    formalPane.append(model.slice(previous, model.textLength));
-    requireField(formalPane.textContent === formal.text, "打印位置与正式正文不一致。");
-    $("toggle-gas").hidden = !formalPane.querySelector(".charge-row");
-    setGas(true);
+      parent.append(slice(previous, span.hi));
+    };
+    render(formalPane, root);
+    requireField(formalPane.textContent === (full ? formal.text : formal.reading),
+      "高级语言位置与文本不一致。");
+    formalPane.setAttribute("aria-label", full ? "完整正式文本" : "高级语言正文");
+    $("toggle-gas").setAttribute("aria-pressed", String(full));
+    $("toggle-gas").textContent = full ? "折叠资源" : "展开资源";
   }
 
   $("origin-filter").onchange = () => { if (active) showSelection(); };
   $("origin-filter").disabled = !a.mapping.length;
-  $("toggle-gas").onclick = () => setGas(!formalPane.classList.contains("folded-gas"));
+  $("toggle-gas").onclick = () => {
+    renderFormal(!expanded);
+    // Keep selected resource ids across a manual fold. The same items are
+    // highlighted again on expansion without replaying a navigation event.
+    select(selection, false);
+  };
   $("prev-page").onclick = () => { if (currentPage > 0) { currentPage--; renderPhysical(); } };
   $("next-page").onclick = () => { if (currentPage + 1 < totalPages) { currentPage++; renderPhysical(); } };
   $("evidence").open = false;
@@ -461,11 +586,11 @@ export function createExplorer(listing, showReader, suspendReader) {
     $("reading").hidden = sourceMode;
     $("artifact-progress").textContent = "";
     $("raw-error").hidden = true;
-    for (const id of ["download-json", "download-text", "download-expression", "expression-code",
+    for (const id of ["download-json", "download-text",
       "toggle-gas", "next-page", "prev-page"])
       $(id).onclick = null;
     $("origin-filter").onchange = null;
-    for (const id of ["physical-rows", "formal-code", "expression-code", "origin-links", "occurrence-links", "evidence-data"])
+    for (const id of ["physical-rows", "formal-code", "formal-error", "origin-links", "occurrence-links", "evidence-data"])
       $(id).replaceChildren();
   }
 
