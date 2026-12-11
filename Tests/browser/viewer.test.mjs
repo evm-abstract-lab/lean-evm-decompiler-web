@@ -1176,6 +1176,7 @@ test("formal and HIR-only artifacts preserve identity, source ranges and downloa
   await page.locator("#formal-error").waitFor();
   assert.match(await page.locator("#formal-error").textContent(), /PC 0.*PUSH/);
   assert.ok(await gas.isHidden());
+  assert.ok(await page.locator("#toggle-fullscreen").isHidden());
   assert.ok(await page.locator("#download-text").isDisabled());
   assert.equal(await page.locator("#physical-rows tr").count(), 1);
   assert.deepEqual(await page.locator(".byte-link").allTextContents(), ["61", "ab"]);
@@ -1232,7 +1233,7 @@ test("formal and HIR-only artifacts preserve identity, source ranges and downloa
   assert.deepEqual(errors, []);
 });
 
-test("a certified branch preserves both source projections and WETH exposes only its verified prefix",
+test("a certified branch preserves both source projections and an unsupported WETH arm exposes its verified prefix",
     {timeout: 45000}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const api = origin + "/api/artifact";
@@ -1299,7 +1300,9 @@ test("a certified branch preserves both source projections and WETH exposes only
     "正式文本与阅读位置不一致");
 
   const pending = page.waitForResponse(api);
-  await submit("0x" + (await readFile(core + fixture, "utf8")).trim());
+  const original = (await readFile(core + fixture, "utf8")).trim();
+  assert.equal(original.slice(1089 * 2, 1090 * 2), "34");
+  await submit("0x" + original.slice(0, 1089 * 2) + "f0" + original.slice(1090 * 2));
   const {artifact: partial} = await (await pending).json();
   assert.equal(partial.formal.status, "hir-only");
   const {selectors, ...guard} = partial.formal.guard;
@@ -1396,5 +1399,88 @@ test("raw input pages physical instructions and follows noncontiguous writers wi
   await page.locator('[data-byte="1"]').click();
   assert.equal(await page.locator("#occurrence-links button").count(), 0);
   assert.equal(reads, 0);
+  assert.deepEqual(errors, []);
+});
+
+test("WETH fills the reader and keeps its mapped selection across fullscreen changes",
+    {timeout: 45000}, async t => {
+  const source = "0x" + (await readFile(core + fixture, "utf8")).trim();
+  const port = await startWorkbench(t, account => account === weth ? source : "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport: {width: 1440, height: 900}});
+  await page.goto("http://127.0.0.1:" + port + "/decompiler?address=" + weth);
+  await page.locator("#inspect-address").click();
+  const code = page.locator("#formal-code");
+  const toggle = page.locator("#toggle-fullscreen");
+  await code.waitFor();
+  const reading = await code.textContent();
+  const word = code.locator(".role-value").filter({hasText: "evm.sload("}).last();
+  for (const [width, height] of [[1440, 900], [390, 844]]) {
+    await page.setViewportSize({width, height});
+    const panel = await code.boundingBox();
+    assert.ok(panel.width >= width * (width === 390 ? 0.9 : 0.55));
+    assert.ok(panel.height >= height * 0.6);
+    await word.click();
+    const before = await code.evaluate(pane => pane.scrollTop);
+    assert.ok(before > 0);
+    const sourceRows = await page.locator("#physical-rows .linked").count();
+    assert.ok(sourceRows > 0);
+    await toggle.click();
+    const full = await code.boundingBox();
+    assert.ok(full.width >= width * 0.98 && full.height >= height * 0.9);
+    assert.equal(await code.textContent(), reading);
+    assert.ok(await word.evaluate(e => e.classList.contains("linked")));
+    if (width === 390) await toggle.click();
+    else await page.keyboard.press("Escape");
+    assert.ok(await page.locator("#formal-fullscreen").isHidden());
+    assert.ok(await toggle.evaluate(e => document.activeElement === e));
+    assert.ok(Math.abs(await code.evaluate(pane => pane.scrollTop) - before) < 50);
+    assert.equal(await page.locator("#physical-rows .linked").count(), sourceRows);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
+  await toggle.click();
+  await page.locator("#toggle-gas").click();
+  assert.match(await code.textContent(), /^evm-lang osaka message/);
+  await page.keyboard.press("Escape");
+  assert.ok(await word.evaluate(e => e.classList.contains("linked")));
+});
+
+test("SSA language exports show conditional message calls and dynamic fees", {timeout: 45000}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  const code = page.locator("#formal-code");
+  const cases = [
+    ["0x5f355b8015600f57600190036002565b5f5260205ff3", "loop"],
+    ["0x5f3580156014575b8015601457600190036007565b5f5260205ff3", "loop"],
+    ["0x363d3d373d3d3d363d73" + "11".repeat(20) + "5af43d82803e903d91602b57fd5bf3", "evm.delegatecall.memory"],
+    ["0x5f355f3560020a5f5260205ff3", "evm.exp"],
+    ["0x345000", "evm.callvalue"],
+    ["0x3460805260206080fd", "pack_bytes"],
+    ["0x" + (await readFile(core + fixture, "utf8")).trim(), "evm.sstore"],
+  ];
+  for (const [source, operation] of cases) {
+    const response = page.waitForResponse(origin + "/api/artifact");
+    await page.goto(origin + "/decompiler?source=" + source);
+    const {artifact} = await (await response).json();
+    assert.equal(artifact.formal.certificate.kind, "structured");
+    await page.waitForFunction(part => document.querySelector("#formal-code").textContent.includes(part), operation);
+    assert.equal(await code.textContent(), artifact.formal.reading);
+    const hit = code.locator("[data-occurrence]").filter({hasText: operation}).last();
+    await hit.click();
+    assert.ok(await page.locator("#origin-links button").count() > 0);
+    await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), artifact.formal.text);
+    assert.ok(artifact.formal.text.startsWith('evm-lang osaka message\n@code(hex"' + source.slice(2) + '")'));
+    if (operation === "evm.exp") assert.match(artifact.formal.text, /exponent\(/);
+    if (operation === "pack_bytes") {
+      assert.match(artifact.formal.text, /memory\(3, 128, 32, 0\)/);
+      assert.ok(!artifact.formal.reading.includes("evm.mstore"));
+    }
+  }
   assert.deepEqual(errors, []);
 });
