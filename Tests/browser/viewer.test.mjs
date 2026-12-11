@@ -1411,6 +1411,7 @@ test("SSA language exports show conditional message calls and dynamic fees", {ti
   const code = page.locator("#formal-code");
   const cases = [
     ["0x5f355b8015600f57600190036002565b5f5260205ff3", "loop"],
+    ["0x5f3580156014575b8015601457600190036007565b5f5260205ff3", "loop"],
     ["0x363d3d373d3d3d363d73" + "11".repeat(20) + "5af43d82803e903d91602b57fd5bf3", "evm.delegatecall.memory"],
     ["0x5f355f3560020a5f5260205ff3", "evm.exp"],
     ["0x345000", "evm.callvalue"],

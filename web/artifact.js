@@ -274,6 +274,7 @@ function checkMeteredProjection(formal, body, prefix, requireMeter) {
 // offsets into the middle of a UTF-8 code point, or out-of-bounds links.
 function projection(bytes, locations, start, end) {
   const slice = (a, b) => decoder.decode(bytes.subarray(a, b));
+  const boundary = i => i === bytes.length || (bytes[i] & 0xc0) !== 0x80;
   const root = {lo: 0, hi: bytes.length, children: []};
   const stack = [root];
   const ordered = [...locations].sort((a, b) => a[start] - b[start] || b[end] - a[end]);
@@ -282,8 +283,7 @@ function projection(bytes, locations, start, end) {
     requireField(nat(lo) && nat(hi) && lo < hi && hi <= bytes.length, "高级文本位置越界。");
     while (lo >= stack.at(-1).hi) stack.pop();
     const parent = stack.at(-1);
-    requireField(hi <= parent.hi && stack.length <= 512, "高级文本位置交叉或层级过深。");
-    const boundary = i => i === bytes.length || (bytes[i] & 0xc0) !== 0x80;
+    requireField(hi <= parent.hi, "高级文本位置交叉。");
     requireField(boundary(lo) && boundary(hi), "高级文本位置不是 UTF-8 字符边界。");
     const child = {lo, hi, loc, children: []};
     parent.children.push(child);
@@ -554,17 +554,22 @@ function mountArtifact(model, wire, elapsed, expected) {
       return;
     }
     const {root, slice} = full ? model.full : model.reading;
-    const render = (parent, span) => {
-      let previous = span.lo;
-      for (const child of span.children) {
+    const fragment = document.createDocumentFragment();
+    const frames = [{parent: fragment, span: root, index: 0, previous: root.lo}];
+    while (frames.length) {
+      const frame = frames.at(-1);
+      const child = frame.span.children[frame.index++];
+      if (child) {
         const item = occurrence(child.loc);
-        render(item, child);
-        parent.append(slice(previous, child.lo), item);
-        previous = child.hi;
+        frame.parent.append(slice(frame.previous, child.lo), item);
+        frame.previous = child.hi;
+        frames.push({parent: item, span: child, index: 0, previous: child.lo});
+      } else {
+        frame.parent.append(slice(frame.previous, frame.span.hi));
+        frames.pop();
       }
-      parent.append(slice(previous, span.hi));
-    };
-    render(formalPane, root);
+    }
+    formalPane.append(fragment);
     requireField(formalPane.textContent === (full ? formal.text : formal.reading),
       "高级语言位置与文本不一致。");
     formalPane.setAttribute("aria-label", full ? "完整正式文本" : "高级语言正文");
