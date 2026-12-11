@@ -240,7 +240,10 @@ function checkMeteredProjection(formal, body, prefix, requireMeter) {
   let cursor = 0, byte = prefix.length, hidden = 0;
   const operand = "(?:0|[1-9][0-9]*|x(?:0|[1-9][0-9]*))";
   const payment = "(?:[0-9]+|exponent\\([0-9]+, " + operand + "\\))";
-  const annotation = new RegExp("@gas\\(" + payment + "(?:, " + payment + ")*\\) ", "g");
+  const meter = "@gas\\(" + payment + "(?:, " + payment + ")*\\) ";
+  // The canonical codec hides unit and never return types on loops and functions.
+  const result = "(?:(?<=\\bloop)|(?<=^fn f[0-9]+\\([^\\n()]*\\))) -> (?:never|unit)(?= \\{)";
+  const annotation = new RegExp(requireMeter ? meter : meter + "|" + result, "gm");
   const reading = text.replace(annotation, (attribute, index) => {
     byte += encoder.encode(text.slice(cursor, index)).length;
     hidden += attribute.length;
@@ -280,7 +283,8 @@ function projection(bytes, locations, start, end) {
     while (lo >= stack.at(-1).hi) stack.pop();
     const parent = stack.at(-1);
     requireField(hi <= parent.hi && stack.length <= 512, "高级文本位置交叉或层级过深。");
-    slice(lo, hi);
+    const boundary = i => i === bytes.length || (bytes[i] & 0xc0) !== 0x80;
+    requireField(boundary(lo) && boundary(hi), "高级文本位置不是 UTF-8 字符边界。");
     const child = {lo, hi, loc, children: []};
     parent.children.push(child);
     stack.push(child);

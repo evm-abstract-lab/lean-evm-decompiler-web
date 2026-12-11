@@ -1232,7 +1232,7 @@ test("formal and HIR-only artifacts preserve identity, source ranges and downloa
   assert.deepEqual(errors, []);
 });
 
-test("a certified branch preserves both source projections and WETH exposes only its verified prefix",
+test("a certified branch preserves both source projections and an unsupported WETH arm exposes its verified prefix",
     {timeout: 45000}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const api = origin + "/api/artifact";
@@ -1299,7 +1299,9 @@ test("a certified branch preserves both source projections and WETH exposes only
     "正式文本与阅读位置不一致");
 
   const pending = page.waitForResponse(api);
-  await submit("0x" + (await readFile(core + fixture, "utf8")).trim());
+  const original = (await readFile(core + fixture, "utf8")).trim();
+  assert.equal(original.slice(1089 * 2, 1090 * 2), "34");
+  await submit("0x" + original.slice(0, 1089 * 2) + "f0" + original.slice(1090 * 2));
   const {artifact: partial} = await (await pending).json();
   assert.equal(partial.formal.status, "hir-only");
   const {selectors, ...guard} = partial.formal.guard;
@@ -1408,9 +1410,11 @@ test("SSA language exports show conditional message calls and dynamic fees", {ti
   page.on("pageerror", err => errors.push(err.message));
   const code = page.locator("#formal-code");
   const cases = [
+    ["0x5f355b8015600f57600190036002565b5f5260205ff3", "loop"],
     ["0x363d3d373d3d3d363d73" + "11".repeat(20) + "5af43d82803e903d91602b57fd5bf3", "evm.delegatecall.memory"],
     ["0x5f355f3560020a5f5260205ff3", "evm.exp"],
     ["0x345000", "evm.callvalue"],
+    ["0x" + (await readFile(core + fixture, "utf8")).trim(), "evm.sstore"],
   ];
   for (const [source, operation] of cases) {
     const response = page.waitForResponse(origin + "/api/artifact");
