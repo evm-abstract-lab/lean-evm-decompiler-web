@@ -1415,6 +1415,7 @@ test("SSA language exports show conditional message calls and dynamic fees", {ti
     ["0x363d3d373d3d3d363d73" + "11".repeat(20) + "5af43d82803e903d91602b57fd5bf3", "evm.delegatecall.memory"],
     ["0x5f355f3560020a5f5260205ff3", "evm.exp"],
     ["0x345000", "evm.callvalue"],
+    ["0x3460805260206080fd", "pack_bytes"],
     ["0x" + (await readFile(core + fixture, "utf8")).trim(), "evm.sstore"],
   ];
   for (const [source, operation] of cases) {
@@ -1431,6 +1432,10 @@ test("SSA language exports show conditional message calls and dynamic fees", {ti
     assert.equal(await code.textContent(), artifact.formal.text);
     assert.ok(artifact.formal.text.startsWith('evm-lang osaka message\n@code(hex"' + source.slice(2) + '")'));
     if (operation === "evm.exp") assert.match(artifact.formal.text, /exponent\(/);
+    if (operation === "pack_bytes") {
+      assert.match(artifact.formal.text, /memory\(3, 128, 32, 0\)/);
+      assert.ok(!artifact.formal.reading.includes("evm.mstore"));
+    }
   }
   assert.deepEqual(errors, []);
 });

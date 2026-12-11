@@ -239,7 +239,8 @@ function checkMeteredProjection(formal, body, prefix, requireMeter) {
   const cuts = [];
   let cursor = 0, byte = prefix.length, hidden = 0;
   const operand = "(?:0|[1-9][0-9]*|x(?:0|[1-9][0-9]*))";
-  const payment = "(?:[0-9]+|exponent\\([0-9]+, " + operand + "\\))";
+  const payment = "(?:[0-9]+|exponent\\([0-9]+, " + operand + "\\)|memory\\([0-9]+, " +
+    operand + ", " + operand + ", [0-9]+\\))";
   const meter = "@gas\\(" + payment + "(?:, " + payment + ")*\\) ";
   // The canonical codec hides unit and never return types on loops and functions.
   const result = "(?:(?<=\\bloop)|(?<=^fn f[0-9]+\\([^\\n()]*\\))) -> (?:never|unit)(?= \\{)";
