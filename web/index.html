@@ -31,9 +31,10 @@
           <button type="button" data-runtime="0x60015f5260205ff3">返回 1</button>
           <button type="button" data-runtime="0x60026003015f5360015ff3">计算 3 + 2</button>
           <button type="button" data-runtime="0x60aa5f5360015ffd">撤销并返回 0xaa</button>
+          <button type="button" data-runtime="0x60205f205f5260205ff3">哈希 32 个零字节</button>
           <button type="button" data-runtime="0x61ab">截断的 PUSH2</button>
         </div>
-        <button type="submit" class="submit">查看正式产物 <span aria-hidden="true">→</span></button>
+        <button type="submit" class="submit">生成高级语言 <span aria-hidden="true">→</span></button>
       </div>
       <p id="raw-error" class="input-error" role="alert" hidden></p>
     </form>
@@ -65,7 +66,7 @@
 
     <section id="reading" class="workspace" aria-labelledby="result-title">
       <div class="result-head">
-        <h2 id="result-title">反编译结果</h2>
+        <h2 id="result-title">分析视图</h2>
         <div id="result-meta" class="result-meta"></div>
       </div>
       <div id="analysis" class="analysis" role="status" hidden>
@@ -74,8 +75,8 @@
         <span id="analysis-time"></span>
       </div>
       <div id="reading-actions" hidden>
-        <span>以下三个阅读视图未经过高级文本认证。</span>
-        <button type="button" class="outline" id="inspect-address" aria-controls="artifact">查看同一区块的正式产物与来源 ↗</button>
+        <span>以下三个分析视图均未通过高级语言认证。</span>
+        <button type="button" class="outline" id="inspect-address" aria-controls="artifact">查看同一区块的高级语言与来源 ↗</button>
       </div>
       <div class="editor" id="editor" aria-busy="false">
         <div class="toolbar">
@@ -104,8 +105,8 @@
     </section>
     <section id="artifact" class="workspace" aria-labelledby="artifact-title" aria-busy="false" hidden>
       <div class="result-head">
-        <h2 id="artifact-title" tabindex="-1">正式产物与来源</h2>
-        <button type="button" class="outline" id="back-to-reading" hidden>← 返回阅读视图</button>
+        <h2 id="artifact-title" tabindex="-1">高级语言与来源</h2>
+        <button type="button" class="outline" id="back-to-reading" hidden>← 返回分析视图</button>
       </div>
       <p id="artifact-progress" class="artifact-progress" role="status"></p>
       <div id="artifact-result" hidden>
@@ -116,29 +117,19 @@
         </div>
         <div class="artifact-tools">
           <span id="artifact-profile"></span>
-          <button class="outline" id="download-text" type="button" disabled>导出正式文本 v1</button>
+          <button class="outline" id="download-text" type="button" disabled>导出完整文本</button>
           <button class="outline" id="download-json" type="button">下载完整 JSON</button>
         </div>
         <div class="trace-grid">
-          <div class="text-stack">
-            <section id="expression-panel" class="trace-panel" aria-labelledby="expression-heading" hidden>
-              <div class="trace-heading">
-                <h3 id="expression-heading">计算表达式 · v2</h3>
-                <button id="download-expression" type="button" class="copy">导出完整 v2</button>
-              </div>
-              <button id="expression-code" type="button" aria-pressed="false"
-                aria-describedby="expression-note"></button>
-              <p id="expression-note"></p>
-            </section>
-            <section class="trace-panel" aria-labelledby="formal-heading">
-              <div class="trace-heading">
-                <h3 id="formal-heading">高级文本 · v1</h3>
-                <button id="toggle-gas" type="button" class="copy" aria-pressed="true">展开资源</button>
-              </div>
-              <p id="formal-error" class="trace-muted" hidden></p>
-              <pre id="formal-code" tabindex="0" aria-label="完整正式文本"></pre>
-            </section>
-          </div>
+          <section class="trace-panel" aria-labelledby="formal-heading">
+            <div class="trace-heading">
+              <h3 id="formal-heading">高级语言</h3>
+              <button id="toggle-gas" type="button" class="copy" aria-controls="formal-code"
+                aria-pressed="false">展开资源</button>
+            </div>
+            <p id="formal-error" class="trace-muted" hidden></p>
+            <pre id="formal-code" tabindex="0" aria-label="高级语言正文"></pre>
+          </section>
           <section class="trace-panel" aria-labelledby="source-heading">
             <div class="trace-heading">
               <h3 id="source-heading">来源对照</h3>
