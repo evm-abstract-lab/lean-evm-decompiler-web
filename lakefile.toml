@@ -1,0 +1,30 @@
+name = "lean_evm_decompiler_web"
+version = "0.1.0"
+defaultTargets = ["decompile-web", "viewer_tests"]
+testDriver = "viewer_tests"
+
+[leanOptions]
+autoImplicit = false
+warningAsError = true
+
+[[require]]
+name = "lean_evm_decompiler"
+git = "https://github.com/evm-abstract-lab/lean-evm-decompiler"
+rev = "86cfdae6828c08826af67a8aadc388d7ba2abca0"
+
+[[lean_lib]]
+name = "Viewer"
+
+[[input_dir]]
+name = "webAssets"
+path = "web"
+text = true
+
+[[lean_exe]]
+name = "decompile-web"
+root = "WebMain"
+needs = ["webAssets"]
+
+[[lean_exe]]
+name = "viewer_tests"
+root = "WebTests"
