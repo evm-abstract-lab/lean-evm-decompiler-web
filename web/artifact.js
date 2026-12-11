@@ -140,7 +140,7 @@ function inspectArtifact(a, expected) {
   requireField(formal?.status === "certified" && typeof formal.text === "string" &&
     typeof formal.reading === "string" && formal.reading.length > 0 &&
     cert?.source === a.source && cert.fork === a.versions.fork && cert.profile === a.versions.profile &&
-    cert.model === a.versions.model && (cert.kind === "linear" || cert.kind === "guard") &&
+    cert.model === a.versions.model && ["linear", "guard", "structured"].includes(cert.kind) &&
     Array.isArray(cert.rows) && Array.isArray(a.mapping),
     "正式文本或证书与当前产物不匹配。");
   for (const row of cert.rows) {
@@ -174,7 +174,18 @@ function inspectArtifact(a, expected) {
     requireField(cert.rows[7]?.opcode === 0x57 && cert.rows[7].pc === sites[7]?.pc &&
       model.resources.length === 0,
       "入口条件与证书行不一致。");
-    checkGuardProjection(formal, body);
+    checkMeteredProjection(formal, body, header, true);
+  } else if (cert.kind === "structured") {
+    const prefix = header + '@code(hex"' + a.source.slice(2) + '")\n';
+    const cuts = checkMeteredProjection(formal, body, prefix, false);
+    for (const loc of model.resources) {
+      const r = cert.rows[loc.step];
+      const cut = cuts.get(loc.start - 5);
+      requireField(cut && nat(r.gas) && loc.end === loc.start + String(r.gas).length &&
+        formal.text.startsWith("@gas(" + r.gas + ") ", cut.start) &&
+        loc.origins.length === 1 && loc.origins[0].pc === r.pc && loc.origins[0].kind === "gas-checkpoint",
+        "资源检查点与证书行不一致。");
+    }
   } else {
     checkLinearProjection(formal, model.resources, body, visible.length);
   }
@@ -221,32 +232,38 @@ function checkLinearProjection(formal, resources, body, visibleLength) {
 // to primitives, so certificate rows cannot be zipped with printed charges.
 // Validate both ends of each span against the exact bytes hidden up to that
 // point. Comparing just the span text would confuse two identical arms.
-function checkGuardProjection(formal, body) {
+function checkMeteredProjection(formal, body, prefix, requireMeter) {
   const conflict = "高级语言正文与正式文本不一致。";
-  requireField(formal.text.startsWith(header), conflict);
-  const text = formal.text.slice(header.length);
+  requireField(formal.text.startsWith(prefix), conflict);
+  const text = formal.text.slice(prefix.length);
   const cuts = [];
-  let cursor = 0, byte = header.length;
-  const reading = text.replace(/@gas\(\d+(?:, \d+)*\) /g, (attribute, index) => {
+  let cursor = 0, byte = prefix.length, hidden = 0;
+  const operand = "(?:0|[1-9][0-9]*|x(?:0|[1-9][0-9]*))";
+  const payment = "(?:[0-9]+|exponent\\([0-9]+, " + operand + "\\))";
+  const annotation = new RegExp("@gas\\(" + payment + "(?:, " + payment + ")*\\) ", "g");
+  const reading = text.replace(annotation, (attribute, index) => {
     byte += encoder.encode(text.slice(cursor, index)).length;
-    cuts.push({start: byte, end: byte + attribute.length});
-    byte += attribute.length; // Fixed charges and all their punctuation are ASCII.
+    hidden += attribute.length;
+    cuts.push({start: byte, end: byte + attribute.length, hidden});
+    byte += attribute.length;
     cursor = index + attribute.length;
     return "";
   });
-  requireField(cuts.length > 0 && !reading.includes("@gas") && reading === formal.reading, conflict);
+  requireField((!requireMeter || cuts.length > 0) && !reading.includes("@gas") && reading === formal.reading, conflict);
   const project = position => {
-    if (!nat(position) || position < header.length) return null;
-    let result = position - header.length;
-    for (const cut of cuts) {
-      if (position <= cut.start) break;
-      if (position < cut.end) return null;
-      result -= cut.end - cut.start;
+    if (!nat(position) || position < prefix.length) return null;
+    let lo = 0, hi = cuts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (cuts[mid].start < position) lo = mid + 1; else hi = mid;
     }
-    return result;
+    const cut = cuts[lo - 1];
+    if (cut && position < cut.end) return null;
+    return position - prefix.length - (cut?.hidden || 0);
   };
   requireField(body.every(loc => project(loc.start) === loc.readingStart &&
     project(loc.end) === loc.readingEnd), "正式文本与阅读位置不一致。");
+  return new Map(cuts.map(cut => [cut.start, cut]));
 }
 
 // Validate both projections before displaying either one. A nested interval

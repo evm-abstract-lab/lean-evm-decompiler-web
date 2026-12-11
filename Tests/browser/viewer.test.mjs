@@ -1398,3 +1398,34 @@ test("raw input pages physical instructions and follows noncontiguous writers wi
   assert.equal(reads, 0);
   assert.deepEqual(errors, []);
 });
+
+test("SSA language exports show conditional message calls and dynamic fees", {timeout: 45000}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  const code = page.locator("#formal-code");
+  const cases = [
+    ["0x363d3d373d3d3d363d73" + "11".repeat(20) + "5af43d82803e903d91602b57fd5bf3", "evm.delegatecall.memory"],
+    ["0x5f355f3560020a5f5260205ff3", "evm.exp"],
+    ["0x345000", "evm.callvalue"],
+  ];
+  for (const [source, operation] of cases) {
+    const response = page.waitForResponse(origin + "/api/artifact");
+    await page.goto(origin + "/decompiler?source=" + source);
+    const {artifact} = await (await response).json();
+    assert.equal(artifact.formal.certificate.kind, "structured");
+    await page.waitForFunction(part => document.querySelector("#formal-code").textContent.includes(part), operation);
+    assert.equal(await code.textContent(), artifact.formal.reading);
+    const hit = code.locator("[data-occurrence]").filter({hasText: operation}).last();
+    await hit.click();
+    assert.ok(await page.locator("#origin-links button").count() > 0);
+    await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), artifact.formal.text);
+    assert.ok(artifact.formal.text.startsWith('evm-lang osaka message\n@code(hex"' + source.slice(2) + '")'));
+    if (operation === "evm.exp") assert.match(artifact.formal.text, /exponent\(/);
+  }
+  assert.deepEqual(errors, []);
+});
