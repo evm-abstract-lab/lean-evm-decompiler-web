@@ -1386,7 +1386,9 @@ test("raw input pages physical instructions and follows noncontiguous writers wi
   assert.equal(await page.locator("#toggle-gas").getAttribute("aria-pressed"), "true");
   // MSTORE8 at PC 7 overwrites the byte previously written at PC 3.
   await page.locator("#raw-source").fill("0x60aa5f5360bb5f5360015ff3");
-  assert.ok(!new URL(page.url()).searchParams.has("source"));
+  // The input handler updates history synchronously. Inspect the document
+  // itself because the browser can deliver the frame URL event after fill.
+  assert.equal(await page.evaluate(() => new URL(location.href).searchParams.has("source")), false);
   await page.locator("#raw-lookup .submit").click();
   await page.locator(".role-value").click();
   assert.deepEqual(await page.locator("#physical-rows tr.linked").evaluateAll(
