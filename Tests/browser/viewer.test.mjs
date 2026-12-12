@@ -1484,6 +1484,10 @@ test("SSA language exports show conditional message calls and dynamic fees", {ti
     assert.equal(await code.textContent(), artifact.formal.text);
     assert.ok(artifact.formal.text.startsWith('evm-lang osaka message\n@code(hex"' + source.slice(2) + '")'));
     if (operation === "evm.exp") assert.match(artifact.formal.text, /exponent\(/);
+    if (operation === "evm.delegatecall_into") {
+      assert.match(artifact.formal.reading, /slice\(evm\.returndata\(\),/);
+      assert.match(artifact.formal.text, /reply_range\(/);
+    }
     if (operation === "pack_bytes") {
       assert.match(artifact.formal.text, /memory\(3, 128, 32, 0\)/);
       assert.ok(!artifact.formal.reading.includes("evm.mstore"));
