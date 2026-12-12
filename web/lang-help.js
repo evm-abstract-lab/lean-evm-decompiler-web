@@ -5,7 +5,7 @@ import {describeTerm, languageVersion} from "./lang-semantics.js";
 // escapes. Consume each quoted payload as one opaque match, including spaces,
 // identifiers, operators and punctuation that would otherwise be terms.
 // These offsets belong only to DOM text. They never enter the source map.
-const lexeme = /"[^"\n]*"|0x[\da-f]+|\d+|evm-lang|@?[a-zA-Z_][\w.]*(?:<\w+(?:, \w+)*>)?|\.\.<|==|!=|<<|>>|<=|>=|\+\+|\|\||&&|->|[!+*/%&|^<>=-]/g;
+const lexeme = /"[^"\n]*"|0x[\da-f]+|\d+|evm-lang|x\d+\.\.x\d+|uint256\*[1-9]\d*|@?[a-zA-Z_]\w*(?:\.\w+)*(?:<\w+(?:, \w+)*>)?|\.\.<|==|!=|<<|>>|<=|>=|\+\+|\|\||&&|->|[!+*/%&|^<>=-]/g;
 const $ = id => document.getElementById(id);
 
 function caretAt(x, y) {

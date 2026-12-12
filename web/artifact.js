@@ -189,14 +189,14 @@ function inspectArtifact(a, expected) {
   if (cert.kind === "guard") {
     requireField(cert.rows[7]?.opcode === 0x57 && cert.rows[7].pc === sites[7]?.pc,
       "入口条件与证书行不一致。");
-    project = checkMeteredProjection(formal, body, header, true).project;
+    project = checkMeteredProjection(formal, body, header, true, visible).project;
     checkFixedPrefix(formal, model.resources, visible.length, 4);
   } else if (cert.kind === "structured") {
     const prefix = header + '@code(hex"' + a.source.slice(2) + '")\n';
-    const metered = checkMeteredProjection(formal, body, prefix, false);
+    const metered = checkMeteredProjection(formal, body, prefix, false, visible);
     project = metered.project;
-    // Several identical charges can surround the same visible expression.
-    // Their spans must still follow the order of its certificate steps.
+    // Only the formal spans follow the order of the certificate steps.
+    // Adjacent charges can have equal or reversed anchors after inlining.
     model.resources.sort((left, right) => left.step - right.step);
     let previous;
     for (const loc of model.resources) {
@@ -204,13 +204,11 @@ function inspectArtifact(a, expected) {
       const cut = metered.cuts.get(loc.start - 5);
       requireField(cut && loc.start === cut.start + 5 && loc.end === cut.end - 2 &&
         structuredCharge(r, cut.fee) &&
-        loc.readingStart === cut.end - prefix.length - cut.hidden &&
+        nat(loc.readingStart) && loc.readingStart === cut.readingStart &&
         nat(loc.readingEnd) && loc.readingStart < loc.readingEnd && loc.readingEnd <= visible.length &&
-        (!previous || (previous.step < loc.step &&
-          (previous.readingStart !== loc.readingStart || previous.end <= loc.start))) &&
+        (!previous || (previous.step < loc.step && previous.end <= loc.start)) &&
         loc.origins.length === 1 && loc.origins[0].pc === r.pc && loc.origins[0].kind === "gas-checkpoint",
         "资源检查点与证书行不一致。");
-      metered.cuts.delete(cut.start);
       previous = loc;
     }
   } else {
@@ -274,11 +272,124 @@ function structuredCharge(row, fee) {
     match[2] === "32" && match[3] === "0";
 }
 
+// A frame names the stages used to build a single Error(string) payload.
+// The copy form skips @delta. ASCII literals exclude quotes, @ and escapes.
+const errorFrame = new RegExp(
+  String.raw`@frame\(x(?:0|[1-9]\d*)\) (?<roles>@base @arg @size @data @reload (?<delta>@delta )?@length )` +
+  String.raw`revert (?<payload>abi\.error_(?<kind>words|copy)\(buffer, ` +
+  String.raw`(?:ascii"[\x20-\x21\x23-\x3f\x41-\x5b\x5d-\x7e]*"|hex"(?:[\da-f]{2})*")\))(?=;|\n|$)`, "y");
+
+// Inline definitions move text, so a cumulative shift no longer suffices.
+// Resolve a group of adjacent definitions and its first visible line at a
+// time. Each use consumes an earlier definition once. No cycles or repeated
+// expansion, even for an untrusted document or a very deep chain of aliases.
+function compactProjection(text, expected, conflict, markers, frames) {
+  const bytes = encoder.encode(text);
+  const positions = new Uint32Array(bytes.length + 1);
+  let cursor = 0, output = 0, unit = 0, byte = 0;
+  // The codec normally emits ASCII. On non-ASCII input, convert boundaries
+  // as the scanner encounters them in source order, before rearranging them.
+  function offset(i) {
+    if (text.length === bytes.length) return i;
+    byte += encoder.encode(text.slice(unit, i)).length;
+    unit = i;
+    return byte;
+  }
+  const literal = (start, end) => ({lo: offset(start), hi: offset(end)});
+  function copy({lo, hi}) {
+    // Zero is reserved for the interiors of erased markers. Empty fragments
+    // on either side of a use still record its two exact boundary positions.
+    positions[lo] = output + 1;
+    for (let i = lo; i < hi; i++) {
+      if (bytes[i] !== expected[output]) throw new Error(conflict);
+      output++;
+      positions[i + 1] = output + 1;
+    }
+  }
+
+  const definition = /(@inline (x(?:0|[1-9]\d*)) = )([^;"\r\n]+);\n */y;
+  const token = /"[^"\n]*"|(?<![\w.])@use\((x(?:0|[1-9]\d*))\)(?![\w.])|@|\bx\d+\b|[;{}]/g;
+  const pending = new Map(), names = new Set();
+  function expression(start, end) {
+    const pieces = [];
+    let from = start;
+    for (const match of text.slice(start, end).matchAll(token)) {
+      if (match[0].startsWith('"')) continue;
+      if (match[1]) {
+        const value = pending.get(match[1]);
+        requireField(value, conflict);
+        pending.delete(match[1]);
+        const at = start + match.index;
+        pieces.push(literal(from, at), value);
+        from = at + match[0].length;
+      } else {
+        requireField(match[0] !== "@" && !names.has(match[0]), conflict);
+        if (/[;{}]/.test(match[0])) requireField(!pending.size, conflict);
+      }
+    }
+    pieces.push(literal(from, end));
+    return pieces;
+  }
+
+  while (cursor < text.length) {
+    const at = text.indexOf("@", cursor);
+    if (at < 0) break;
+    requireField(/^ *$/.test(text.slice(text.lastIndexOf("\n", at) + 1, at)), conflict);
+    copy(literal(cursor, at));
+    cursor = at;
+    if (text.startsWith("@frame(", at)) {
+      errorFrame.lastIndex = at;
+      const frame = errorFrame.exec(text)?.groups;
+      requireField(frame && !!frame.delta === (frame.kind === "words"), conflict);
+      const first = offset(at);
+      const payload = output + "revert ".length;
+      cursor = errorFrame.lastIndex - frame.payload.length - "revert ".length;
+      let start = cursor - frame.roles.length;
+      for (const word of frame.roles.trimEnd().split(" ")) {
+        const {lo, hi} = literal(start, start + word.length);
+        positions[lo] = payload + 1;
+        positions[hi] = payload + frame.payload.length + 1;
+        markers.set(lo, hi);
+        markers.set(hi, lo);
+        start += word.length + 1;
+      }
+      const revert = offset(cursor);
+      frames.push({first, revert, end: revert + "revert ".length + frame.payload.length});
+      continue; // Copy the visible revert and payload as ordinary text.
+    }
+    do {
+      definition.lastIndex = cursor;
+      const binding = definition.exec(text);
+      requireField(binding && !names.has(binding[2]) && binding[3] === binding[3].trim(), conflict);
+      positions[offset(cursor)] = output + 1;
+      const start = cursor + binding[1].length;
+      names.add(binding[2]);
+      pending.set(binding[2], expression(start, start + binding[3].length));
+      cursor = definition.lastIndex;
+    } while (text.startsWith("@inline ", cursor));
+    const newline = text.indexOf("\n", cursor);
+    const end = newline < 0 ? text.length : newline;
+    const stack = expression(cursor, end);
+    requireField(!pending.size, conflict);
+    names.clear();
+    stack.reverse();
+    while (stack.length) {
+      const piece = stack.pop();
+      if (!Array.isArray(piece)) copy(piece);
+      else for (let i = piece.length - 1; i >= 0; i--) stack.push(piece[i]);
+    }
+    cursor = end;
+  }
+  copy(literal(cursor, text.length));
+  requireField(output === expected.length, conflict);
+  return position => positions[position] ? positions[position] - 1 : null;
+}
+
 // Branches have distinct metered subexpressions. Some costs are intrinsic
 // to primitives, so certificate rows cannot be zipped with printed charges.
 // Validate both ends of each span against the exact bytes hidden up to that
 // point. Comparing just the span text would confuse two identical arms.
-function checkMeteredProjection(formal, body, prefix, requireMeter) {
+function checkMeteredProjection(formal, body, prefix, requireMeter, visible) {
   const conflict = "高级语言正文与正式文本不一致。";
   requireField(formal.text.startsWith(prefix), conflict);
   const text = formal.text.slice(prefix.length);
@@ -292,9 +403,13 @@ function checkMeteredProjection(formal, body, prefix, requireMeter) {
   const result = "(?:(?<=\\bloop)|(?<=^fn f[0-9]+\\([^\\n()]*\\))) -> (?:never|unit)(?= \\{)";
   // Quoted bytes may themselves spell a loop annotation.
   const annotation = new RegExp('"[^"\\n]*"|' + (requireMeter ? meter : meter + "|" + result), "gm");
-  const reading = text.replace(annotation, (attribute, index) => {
-    if (attribute.startsWith('"')) return attribute;
-    byte += encoder.encode(text.slice(cursor, index)).length;
+  const ascii = !/[^\x00-\x7f]/.test(text);
+  const unmetered = text.replace(annotation, (attribute, index) => {
+    if (attribute.startsWith('"')) {
+      requireField(!attribute.includes("@"), conflict);
+      return attribute;
+    }
+    byte += ascii ? index - cursor : encoder.encode(text.slice(cursor, index)).length;
     hidden += attribute.length;
     cuts.push({start: byte, end: byte + attribute.length, hidden,
       fee: attribute.startsWith("@gas(") ? attribute.slice(5, -2) : null});
@@ -302,8 +417,12 @@ function checkMeteredProjection(formal, body, prefix, requireMeter) {
     cursor = index + attribute.length;
     return "";
   });
-  requireField((!requireMeter || cuts.length > 0) && !reading.includes("@gas") && reading === formal.reading, conflict);
-  const project = position => {
+  requireField(!requireMeter || cuts.length > 0, conflict);
+  let expand = position => position;
+  const markers = new Map(), frames = [];
+  if (unmetered.includes("@")) expand = compactProjection(unmetered, visible, conflict, markers, frames);
+  else requireField(unmetered === formal.reading, conflict);
+  const strip = position => {
     if (!nat(position) || position < prefix.length) return null;
     let lo = 0, hi = cuts.length;
     while (lo < hi) {
@@ -314,9 +433,31 @@ function checkMeteredProjection(formal, body, prefix, requireMeter) {
     if (cut && position < cut.end) return null;
     return position - prefix.length - (cut?.hidden || 0);
   };
-  requireField(body.every(loc => project(loc.start) === loc.readingStart &&
-    project(loc.end) === loc.readingEnd), "正式文本与阅读位置不一致。");
-  return {project, cuts: new Map(cuts.map(cut => [cut.start, cut]))};
+  requireField(body.every(loc => {
+    const start = strip(loc.start), end = strip(loc.end);
+    if (start == null || end == null) return false;
+    // Shared payload coordinates must not authorize a span over several
+    // markers or a marker together with one of its invisible fees.
+    if (markers.has(start) || markers.has(end)) {
+      if (loc.role !== "value" || markers.get(start) !== end || loc.end - loc.start !== end - start)
+        return false;
+    }
+    return expand(start) === loc.readingStart && expand(end) === loc.readingEnd;
+  }), "正式文本与阅读位置不一致。");
+  const charges = new Map();
+  let i = 0;
+  for (const cut of cuts) {
+    const at = cut.end - prefix.length - cut.hidden;
+    while (i < frames.length && frames[i].end <= at) i++;
+    const frame = frames[i];
+    // Within a frame charges may appear only before a role or the exit.
+    if (frame && at > frame.first && at !== frame.revert)
+      requireField(markers.get(at) > at, conflict);
+    cut.readingStart = expand(at);
+    requireField(cut.readingStart != null, conflict);
+    charges.set(cut.start, cut);
+  }
+  return {project: position => expand(strip(position)), cuts: charges};
 }
 
 // Validate both projections before displaying either one. A nested interval
@@ -348,10 +489,14 @@ function inferredLayouts({a, full, reading}, project) {
   if (!Array.isArray(a.layouts)) return [];
   const inside = (view, start, end) => nat(start) && nat(end) && start < end &&
     end <= view.root.hi && view.boundary(start) && view.boundary(end);
-  const positioned = item => item && inside(full, item.start, item.end) &&
-    inside(reading, item.readingStart, item.readingEnd) &&
-    project(item.start) === item.readingStart && project(item.end) === item.readingEnd &&
-    full.slice(item.start, item.end) === reading.slice(item.readingStart, item.readingEnd);
+  const positioned = item => {
+    if (!item || !inside(full, item.start, item.end) || !inside(reading, item.readingStart, item.readingEnd) ||
+        project(item.start) !== item.readingStart || project(item.end) !== item.readingEnd) return false;
+    // A condition may contain @use. The expanded bytes have already been
+    // compared and its two endpoints checked against this exact occurrence.
+    const source = full.slice(item.start, item.end);
+    return /@(?:use\(|inline )/.test(source) || source === reading.slice(item.readingStart, item.readingEnd);
+  };
   const optional = n => n == null || nat(n);
   const field = f => f && nat(f.offset) && typeof f.candidate === "string" &&
     optional(f.local) && optional(f.bits);
@@ -914,7 +1059,7 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
   $("origin-filter").onchange = () => { if (active) showSelection(); };
   $("origin-filter").disabled = !a.mapping.length;
   $("toggle-gas").onclick = () => {
-    const anchor = projectionAnchor(formalPane);
+    const anchor = projectionAnchor(formalPane, selectedNodes.values().next().value);
     const restoreLayout = layouts?.remember();
     renderFormal(!expanded);
     // Keep selected resource ids across a manual fold. The same items are
@@ -942,9 +1087,15 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
 // A meter can move a line by thousands of pixels in wrapped mode. Anchor
 // the viewport to the nearest surviving occurrence, even after scrolling
 // away from an old selection. Never derive a source PC from a screen offset.
-function projectionAnchor(code) {
-  if (!code.scrollTop && !code.scrollLeft) return;
+function projectionAnchor(code, selected) {
   const pane = code.getBoundingClientRect();
+  // A role near the far end of a long @frame collapses to a short payload.
+  // Prefer the exact selected occurrence while it is still on screen.
+  const hit = selected?.getClientRects()[0];
+  if (hit && !selected.classList.contains("role-resource") && hit.bottom > pane.top &&
+      hit.top < pane.bottom && hit.right > pane.left && hit.left < pane.right)
+    return {id: selected.dataset.occurrence, selected: true, top: hit.top - pane.top, left: hit.left - pane.left};
+  if (!code.scrollTop && !code.scrollLeft) return;
   const caret = document.caretPositionFromPoint?.(pane.left + 13, pane.top + 13);
   const node = caret?.offsetNode;
   if (!node || !code.contains(node)) return;
@@ -964,6 +1115,7 @@ function restoreAnchor(code, anchor, position) {
   const pane = code.getBoundingClientRect();
   code.scrollTop += rect.top - pane.top - position.top;
   if (code.scrollLeft) code.scrollLeft += rect.left - pane.left - position.left;
+  if (position.selected) revealText(code, anchor.getClientRects()[0]);
 }
 
 export function createExplorer(listing, showReader, suspendReader) {
