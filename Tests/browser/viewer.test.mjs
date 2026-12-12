@@ -1256,25 +1256,26 @@ test("a certified branch preserves both source projections and an unsupported WE
   assert.doesNotMatch(await code.textContent(), /@gas/);
   assert.match(await code.textContent(), /if \(evm\.calldatasize\(\) < 4\)/);
   const statements = code.locator(".role-statement");
-  assert.equal(await statements.count(), 4);
+  assert.equal(await statements.count(), 3);
   await statements.nth(0).click();
-  assert.deepEqual(await linked(), [0, 2, 4]);
-  await statements.nth(1).click();
   assert.deepEqual(await linked(), [5, 7, 8, 9, 11]);
   // Both arms say "stop". A text search or a constant offset would link
   // one of them to the wrong PC after hiding the nested gas attributes.
-  assert.deepEqual((await statements.allTextContents()).slice(2), ["stop", "stop"]);
-  await statements.nth(2).click();
+  assert.deepEqual((await statements.allTextContents()).slice(1), ["stop", "stop"]);
+  await statements.nth(1).click();
   assert.deepEqual(await linked(), [13, 14]);
   await gas.click();
   assert.equal(await code.textContent(), artifact.formal.text);
   assert.ok((await code.textContent()).match(/@gas\(/g).length > 1);
-  assert.ok(await statements.nth(2).evaluate(el => el.classList.contains("linked")));
-  await statements.nth(3).click();
+  assert.ok(await statements.nth(1).evaluate(el => el.classList.contains("linked")));
+  assert.deepEqual(await code.locator(".role-resource").allTextContents(), ["3","3","12","3"]);
+  await code.locator(".role-resource").nth(2).click();
+  assert.deepEqual(await linked(), [4]);
+  await statements.nth(2).click();
   assert.deepEqual(await linked(), [12]);
   await gas.click();
   await page.locator('[data-hir-index="13"]').click();
-  assert.ok(await statements.nth(2).evaluate(el => el.classList.contains("linked")));
+  assert.ok(await statements.nth(1).evaluate(el => el.classList.contains("linked")));
   assert.equal(await code.locator(".linked").count(), 1);
 
   const submit = async runtime => {
@@ -1457,10 +1458,13 @@ test("SSA language exports show conditional message calls and dynamic fees", {ti
   const cases = [
     ["0x5f355b8015600f57600190036002565b5f5260205ff3", "loop"],
     ["0x5f3580156014575b8015601457600190036007565b5f5260205ff3", "loop"],
-    ["0x363d3d373d3d3d363d73" + "11".repeat(20) + "5af43d82803e903d91602b57fd5bf3", "evm.delegatecall.memory"],
+    ["0x363d3d373d3d3d363d73" + "11".repeat(20) + "5af43d82803e903d91602b57fd5bf3", "evm.delegatecall_into"],
     ["0x5f355f3560020a5f5260205ff3", "evm.exp"],
     ["0x345000", "evm.callvalue"],
     ["0x3460805260206080fd", "pack_bytes"],
+    ["0x345f525f515f5260205ff3", "unpack_bytes<uint256>"],
+    ["0x345f52601f5f60015e60205ff3", "overlay"],
+    ["0x60205f5f333c60205ff3", "evm.accountCode"],
     ["0x" + (await readFile(core + fixture, "utf8")).trim(), "evm.sstore"],
   ];
   for (const [source, operation] of cases) {
@@ -1470,6 +1474,7 @@ test("SSA language exports show conditional message calls and dynamic fees", {ti
     assert.equal(artifact.formal.certificate.kind, "structured");
     await page.waitForFunction(part => document.querySelector("#formal-code").textContent.includes(part), operation);
     assert.equal(await code.textContent(), artifact.formal.reading);
+    assert.doesNotMatch(artifact.formal.text, /evm\.(?:mload|mstore8?|mcopy|msize|\w+copy|\w+\.memory)\(/);
     const hit = code.locator("[data-occurrence]").filter({hasText: operation}).last();
     await hit.click();
     assert.ok(await page.locator("#origin-links button").count() > 0);

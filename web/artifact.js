@@ -171,9 +171,9 @@ function inspectArtifact(a, expected) {
   const body = a.mapping.filter(loc => loc.role !== "resource");
   requireField(body.some(loc => loc.role === "statement"), "缺少高级语句位置。");
   if (cert.kind === "guard") {
-    requireField(cert.rows[7]?.opcode === 0x57 && cert.rows[7].pc === sites[7]?.pc &&
-      model.resources.length === 0,
+    requireField(cert.rows[7]?.opcode === 0x57 && cert.rows[7].pc === sites[7]?.pc,
       "入口条件与证书行不一致。");
+    checkFixedPrefix(formal, model.resources, visible.length, 4);
     checkMeteredProjection(formal, body, header, true);
   } else if (cert.kind === "structured") {
     const prefix = header + '@code(hex"' + a.source.slice(2) + '")\n';
@@ -187,22 +187,26 @@ function inspectArtifact(a, expected) {
         "资源检查点与证书行不一致。");
     }
   } else {
-    checkLinearProjection(formal, model.resources, body, visible.length);
+    const shift = checkFixedPrefix(formal, model.resources, visible.length, cert.rows.length);
+    requireField(formal.text.slice(shift) === formal.reading, "高级语言正文与正式文本不一致。");
+    requireField(body.every(loc =>
+      loc.start === shift + loc.readingStart && loc.end === shift + loc.readingEnd),
+      "正式文本与阅读位置不一致。");
   }
   model.full = projection(full, a.mapping, "start", "end");
   model.reading = projection(visible, body, "readingStart", "readingEnd");
   return model;
 }
 
-// The straight-line producer emits an ordered list of fixed charges followed
-// by the terminal expression. Keep the one-to-one row and origin checks here.
-function checkLinearProjection(formal, resources, body, visibleLength) {
+// A closed path and the eliminated guard initializer both start with
+// individually mapped charges in a single canonical attribute.
+function checkFixedPrefix(formal, resources, visibleLength, count) {
   const cert = formal.certificate;
   const gasProblem = "资源检查点与证书行不一致。";
   const prefix = header + "@gas(";
   let pos = prefix.length;
   resources.sort((a, b) => a.step - b.step);
-  requireField(formal.text.startsWith(prefix) && resources.length === cert.rows.length,
+  requireField(formal.text.startsWith(prefix) && resources.length === count && count <= cert.rows.length,
     gasProblem);
   for (const [i, loc] of resources.entries()) {
     const row = cert.rows[i];
@@ -215,17 +219,13 @@ function checkLinearProjection(formal, resources, body, visibleLength) {
       loc.origins[0].kind === "gas-checkpoint" &&
       loc.readingStart === 0 && loc.readingEnd === visibleLength, gasProblem);
     pos = loc.end;
-    if (i + 1 < cert.rows.length) {
+    if (i + 1 < count) {
       requireField(formal.text.startsWith(", ", pos), gasProblem);
       pos += 2;
     }
   }
-  requireField(formal.text.slice(pos) === ") " + formal.reading,
-    "高级语言正文与正式文本不一致。");
-  const shift = pos + 2;
-  requireField(body.every(loc =>
-    loc.start === shift + loc.readingStart && loc.end === shift + loc.readingEnd),
-    "正式文本与阅读位置不一致。");
+  requireField(formal.text.startsWith(") ", pos), gasProblem);
+  return pos + 2;
 }
 
 // Branches have distinct metered subexpressions. Some costs are intrinsic
@@ -240,7 +240,8 @@ function checkMeteredProjection(formal, body, prefix, requireMeter) {
   let cursor = 0, byte = prefix.length, hidden = 0;
   const operand = "(?:0|[1-9][0-9]*|x(?:0|[1-9][0-9]*))";
   const payment = "(?:[0-9]+|exponent\\([0-9]+, " + operand + "\\)|memory\\([0-9]+, " +
-    operand + ", " + operand + ", [0-9]+\\))";
+    operand + ", " + operand + ", [0-9]+\\)|(?:ranges|reply_range|account_range)\\([0-9]+, " +
+    operand + ", " + operand + ", " + operand + ", [0-9]+\\))";
   const meter = "@gas\\(" + payment + "(?:, " + payment + ")*\\) ";
   // The canonical codec hides unit and never return types on loops and functions.
   const result = "(?:(?<=\\bloop)|(?<=^fn f[0-9]+\\([^\\n()]*\\))) -> (?:never|unit)(?= \\{)";
@@ -515,17 +516,15 @@ function mountArtifact(model, wire, elapsed, expected) {
     return item;
   }
 
-  function appendGuard(diagnostic, {limit, short, long, free, selectors}) {
+  function appendGuard(diagnostic, {limit, short, long, selectors}) {
     const target = (test, pc) => button(test + " · PC " + pc, "link-chip",
       () => reverse(sites[pcIndex.get(pc)], "pc"));
     // Navigation highlights a physical instruction without manufacturing a
     // certified high-level occurrence for either incomplete continuation.
-    const store = element("code", "", "evm.mstore(64, " + free + ")");
-    store.style.cssText = "display:block; overflow-wrap:anywhere; margin:8px 0 4px";
     const arms = element("span");
     arms.style.cssText = "display:flex; flex-wrap:wrap; gap:5px; margin-bottom:10px";
     arms.append(target("calldata 长度 < " + limit, short), target("calldata 长度 ≥ " + limit, long));
-    diagnostic.append(store, arms);
+    diagnostic.append(arms);
     if (!selectors?.length) return;
     const list = element("span", "selector-links");
     list.setAttribute("role", "group");
