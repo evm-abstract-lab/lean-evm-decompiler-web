@@ -1413,7 +1413,84 @@ test("raw input pages physical instructions and follows noncontiguous writers wi
   assert.deepEqual(errors, []);
 });
 
-test("WETH fills the reader and keeps its mapped selection across fullscreen changes",
+test("switching the gas context reloads the same runtime and exports the selected profile",
+    {timeout: 25000}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport: {width: 390, height: 844}});
+  const api = origin + "/api/artifact", source = "0x60015f5260205ff3";
+  const context = page.locator("#artifact-context");
+  const bad = await fetch(api + "?context=bad", {method: "POST", body: source});
+  assert.equal(bad.status, 400);
+  assert.equal((await bad.json()).error.code, "invalid_context");
+  for (const [index, profile] of ["evm64", "unrestricted", "evm64"].entries()) {
+    const pending = page.waitForResponse(r => r.url().startsWith(api));
+    if (!index) await page.goto(origin + "/decompiler?source=" + source);
+    else await context.selectOption(profile);
+    const response = await pending;
+    assert.equal(response.url(), profile === "evm64" ? api : api + "?context=unrestricted");
+    assert.equal(response.request().method(), "POST");
+    assert.equal(response.request().postData(), source);
+    const {artifact} = await response.json();
+    assert.equal(artifact.source, source);
+    assert.equal(artifact.versions.profile, profile);
+    assert.equal(artifact.formal.certificate.profile, profile);
+    assert.equal(artifact.formal.text.split("\n")[0], "evm-lang osaka message " + profile);
+    await page.locator("#formal-code").waitFor();
+    assert.ok(await context.isVisible());
+    assert.equal(await context.inputValue(), profile);
+    assert.ok(await page.locator("#artifact-time").isVisible());
+    assert.equal(await page.locator("#raw-source").inputValue(), source);
+    assert.equal(JSON.parse(await page.locator("#artifact-versions").textContent()).profile, profile);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    const download = page.waitForEvent("download");
+    await page.locator("#download-text").click();
+    assert.equal(await readFile(await (await download).path(), "utf8"), artifact.formal.text);
+  }
+  const back = page.waitForResponse(r => r.url() === api + "?context=unrestricted");
+  await page.goBack();
+  await back;
+  await page.locator("#formal-code").waitFor();
+  assert.equal(await context.inputValue(), "unrestricted");
+  await page.goto(origin + "/decompiler?source=0x34650400000000005200");
+  await page.locator("#formal-code").waitFor();
+  assert.match(await page.locator("#formal-status").textContent(), /1 个内存区间/);
+  await context.selectOption("unrestricted");
+  await page.locator("#formal-code").waitFor();
+  assert.doesNotMatch(await page.locator("#formal-status").textContent(), /内存区间/);
+});
+
+test("pinned language examples need no RPC and a gas change keeps the reading position",
+    {timeout: 30000}, async t => {
+  let reads = 0;
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => { reads++; return "0x"; });
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport: {width: 390, height: 844}});
+  const pane = page.locator("#formal-code");
+  const sample = "/decompiler?example=weth9";
+  await page.setViewportSize({width: 320, height: 568});
+  await page.goto(origin + sample);
+  await pane.waitFor();
+  assert.equal(await page.locator("#raw-source").inputValue(), "0x" + (await readFile(core + fixture, "utf8")).trim());
+  const topBar = await page.locator("#artifact-status").boundingBox();
+  assert.ok(topBar.height < 40, JSON.stringify(topBar));
+  assert.ok(await page.locator("#artifact-time").isVisible());
+  await page.locator("#toggle-gas").click();
+  const top = await pane.evaluate(el => { el.scrollTop = el.scrollHeight / 2; return el.scrollTop; });
+  assert.ok(top > 0);
+  await page.locator("#artifact-context").selectOption("unrestricted");
+  await pane.waitFor();
+  assert.match(await pane.textContent(), /^evm-lang osaka message unrestricted\n/);
+  assert.equal(await pane.evaluate(el => el.scrollTop), top);
+  assert.equal(page.url(), origin + sample + "&context=unrestricted");
+  await page.locator("#raw-source").fill("0x00");
+  assert.ok(!new URL(page.url()).searchParams.has("example"));
+  assert.equal(reads, 0);
+});
+
+test("WETH keeps a full-width reader, mapped selection and source drawer across fullscreen changes",
     {timeout: 45000}, async t => {
   const source = "0x" + (await readFile(core + fixture, "utf8")).trim();
   const port = await startWorkbench(t, account => account === weth ? source : "0x");
@@ -1424,37 +1501,98 @@ test("WETH fills the reader and keeps its mapped selection across fullscreen cha
   await page.locator("#inspect-address").click();
   const code = page.locator("#formal-code");
   const toggle = page.locator("#toggle-fullscreen");
+  const drawer = page.locator("#source-panel");
+  const close = page.locator("#close-source");
   await code.waitFor();
   const reading = await code.textContent();
   const word = code.locator(".role-value").filter({hasText: "evm.sload("}).last();
-  for (const [width, height] of [[1440, 900], [390, 844]]) {
+  for (const [width, height] of [[1440, 900], [390, 844], [320, 568]]) {
     await page.setViewportSize({width, height});
     const panel = await code.boundingBox();
-    assert.ok(panel.width >= width * (width === 390 ? 0.9 : 0.55));
-    assert.ok(panel.height >= height * 0.6);
+    assert.ok(await drawer.isHidden());
+    assert.ok(panel.width >= width * 0.98);
+    assert.ok(panel.height >= height * 0.73);
+    assert.equal(await code.evaluate(el => getComputedStyle(el).whiteSpace), "pre");
     await word.click();
-    const before = await code.evaluate(pane => pane.scrollTop);
-    assert.ok(before > 0);
+    assert.ok(await drawer.isVisible());
+    const pane = await code.boundingBox(), details = await drawer.boundingBox();
+    assert.equal(pane.width, panel.width);
+    assert.ok(pane.y + pane.height <= details.y + 1);
+    assert.ok((await close.boundingBox()).x < width);
     const sourceRows = await page.locator("#physical-rows .linked").count();
     assert.ok(sourceRows > 0);
+    await close.click();
+    const before = await code.evaluate(el => ({top: el.scrollTop, left: el.scrollLeft}));
+    assert.ok(before.top > 0);
     await toggle.click();
     const full = await code.boundingBox();
     assert.ok(full.width >= width * 0.98 && full.height >= height * 0.9);
     assert.equal(await code.textContent(), reading);
     assert.ok(await word.evaluate(e => e.classList.contains("linked")));
+    await code.press("Alt+j");
+    assert.ok(await drawer.isVisible());
+    assert.equal(await page.locator("#physical-rows .linked").count(), sourceRows);
+    await page.keyboard.press("Escape");
+    assert.ok(await drawer.isHidden());
+    assert.ok(await page.locator("#formal-fullscreen").isVisible());
     if (width === 390) await toggle.click();
     else await page.keyboard.press("Escape");
     assert.ok(await page.locator("#formal-fullscreen").isHidden());
     assert.ok(await toggle.evaluate(e => document.activeElement === e));
-    assert.ok(Math.abs(await code.evaluate(pane => pane.scrollTop) - before) < 50);
+    assert.ok(Math.abs(await code.evaluate(el => el.scrollTop) - before.top) < 50);
+    assert.ok(Math.abs(await code.evaluate(el => el.scrollLeft) - before.left) < 5);
     assert.equal(await page.locator("#physical-rows .linked").count(), sourceRows);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   }
   await toggle.click();
   await page.locator("#toggle-gas").click();
-  assert.match(await code.textContent(), /^evm-lang osaka message/);
+  assert.match(await code.textContent(), /^evm-lang osaka message evm64\n/);
   await page.keyboard.press("Escape");
   assert.ok(await word.evaluate(e => e.classList.contains("linked")));
+});
+
+test("horizontal panning, wrap and source navigation remain independent on a narrow screen",
+    {timeout: 25000}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport: {width: 320, height: 568}, hasTouch: true});
+  const code = page.locator("#formal-code"), wrap = page.locator("#toggle-wrap");
+  const drawer = page.locator("#source-panel");
+  await page.goto(origin + "/decompiler?source=0x346040526002605efd");
+  await code.waitFor();
+  const reading = await code.textContent();
+  const scrollLeft = await code.evaluate(el => {
+    el.scrollLeft = el.scrollWidth;
+    return el.scrollLeft;
+  });
+  assert.ok(scrollLeft > 0);
+  await wrap.tap();
+  assert.equal(await wrap.getAttribute("aria-pressed"), "true");
+  assert.ok(await code.evaluate(el => el.scrollWidth === el.clientWidth));
+  assert.equal(await code.textContent(), reading);
+  await code.press("Alt+z");
+  assert.equal(await wrap.getAttribute("aria-pressed"), "false");
+  assert.equal(await code.evaluate(el => el.scrollLeft), scrollLeft);
+
+  await page.locator("#toggle-source").tap();
+  assert.ok(await drawer.isVisible());
+  await page.locator('[data-pc="0"] .asm-link').click();
+  const value = code.locator(".role-value.linked").first();
+  assert.ok(await value.evaluate(el => {
+    const box = el.getBoundingClientRect(), pane = el.closest("pre").getBoundingClientRect();
+    return box.left >= pane.left && box.right <= pane.right && box.bottom <= pane.bottom;
+  }));
+  await page.locator("#close-source").tap();
+  assert.ok(await drawer.isHidden());
+  assert.equal(await code.textContent(), reading);
+  await code.press("Alt+j");
+  assert.ok(await page.locator("#close-source").evaluate(el => document.activeElement === el));
+  await page.keyboard.press("Escape");
+  assert.ok(await drawer.isHidden());
+  assert.ok(await page.locator("#toggle-source").evaluate(el => document.activeElement === el));
+  await page.locator("#edit-input").click();
+  assert.ok(await page.locator("#raw-source").evaluate(el => el === document.activeElement));
 });
 
 // Hit actual glyphs, including words sharing a single mapped text node.
@@ -1565,6 +1703,9 @@ test("language help follows exact tokens across reading, metered, fullscreen and
   await gas.click();
   assert.ok(await card.isHidden());
   assert.equal(await code.textContent(), nested.formal.reading);
+  assert.ok(await page.locator("#source-panel").isVisible());
+  await page.keyboard.press("Escape");
+  assert.ok(await page.locator("#source-panel").isHidden());
   await page.keyboard.press("Escape");
   assert.ok(await page.locator("#formal-fullscreen").isHidden());
   const download = page.waitForEvent("download");
@@ -1574,6 +1715,22 @@ test("language help follows exact tokens across reading, metered, fullscreen and
   await open("0x60026003015f5360015ff3");
   await hover("uint8", /^pack_bytes<uint8>/);
   await hover("+", /\+/);
+  // A DOM-only lexer fixture. Every token inside the quotes would otherwise
+  // have a dictionary entry. Hover and keyboard navigation must skip them.
+  await open("0x61ab");
+  await code.evaluate(pane => {
+    pane.textContent = 'return abi.error_copy_window(buffer, 0, ascii"evm.slt + x0 == overlay", 0, len(buffer))';
+  });
+  for (const text of ["evm.slt", "+", "==", "overlay"]) {
+    await hover("return", /^return/);
+    const point = await termPoint(code, text);
+    await page.mouse.move(point.x, point.y);
+    await card.waitFor({state: "hidden", timeout: 2500});
+  }
+  await hover("len", /^len\(/);
+  await page.keyboard.press("F2");
+  await page.keyboard.press("ArrowLeft");
+  assert.match(await signature.textContent(), /^(?:ascii|buffer)/);
   await open("0x345f1215600a575f5ffd5b00");
   await hover("evm.slt", "evm.slt");
   await page.keyboard.press("Escape");
@@ -1925,7 +2082,7 @@ test("SSA language exports show conditional message calls and dynamic fees", {ti
     assert.ok(await page.locator("#origin-links button").count() > 0);
     await page.locator("#toggle-gas").click();
     assert.equal(await code.textContent(), artifact.formal.text);
-    assert.ok(artifact.formal.text.startsWith('evm-lang osaka message\n@code(hex"' + source.slice(2) + '")'));
+    assert.ok(artifact.formal.text.startsWith('evm-lang osaka message evm64\n@code(hex"' + source.slice(2) + '")'));
     if (operation === "evm.exp") assert.match(artifact.formal.text, /exponent\(/);
     if (operation === "evm.delegatecall_into") {
       assert.match(artifact.formal.reading, /slice\(evm\.returndata\(\),/);
@@ -1975,9 +2132,22 @@ test("Router02 loads both complete projections and links its source with no RPC"
   await page.keyboard.press("Escape");
   await code.locator(".role-value").first().click();
   assert.ok(await page.locator("#origin-links button").count() > 0);
+  assert.ok(await page.locator("#source-panel").isVisible());
+  await page.locator("#toggle-abi").click();
+  assert.ok(await page.locator("#source-panel").isHidden());
+  await page.locator("#abi-jump").click();
+  await page.locator("#toggle-abi").click();
+  // Scrolling away from the selection should not snap back to either
+  // the last inspected source occurrence or the ABI function on expansion.
+  const position = await code.evaluate(pane => {
+    pane.scrollTop = pane.scrollHeight / 2;
+    return pane.scrollTop;
+  });
   await page.locator("#toggle-gas").click();
   assert.equal(await code.textContent(), artifact.formal.text);
-  await code.evaluate(pane => { pane.scrollTop = 0; });
+  assert.ok(Math.abs(await code.evaluate(pane => pane.scrollTop) - position) < 100);
+  assert.ok(await code.evaluate(pane => pane.scrollWidth > pane.clientWidth));
+  await code.evaluate(pane => pane.scrollTo(0, 0));
   const point = await termPoint(code, "@code");
   await page.mouse.move(point.x, point.y);
   await page.locator("#term-signature").filter({hasText: /^@code/}).waitFor();

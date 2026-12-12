@@ -1,7 +1,9 @@
 import {describeTerm, languageVersion} from "./lang-semantics.js";
 
 // The canonical codec keeps operators, layout arguments and qualified names
-// intact within a text node. Skip numeric literals and quoted code bytes.
+// intact within a text node. The codec prints ascii"..." and hex"..." without
+// escapes. Consume each quoted payload as one opaque match, including spaces,
+// identifiers, operators and punctuation that would otherwise be terms.
 // These offsets belong only to DOM text. They never enter the source map.
 const lexeme = /"[^"\n]*"|0x[\da-f]+|\d+|evm-lang|@?[a-zA-Z_][\w.]*(?:<\w+(?:, \w+)*>)?|\.\.<|==|!=|<<|>>|<=|>=|\+\+|\|\||&&|->|[!+*/%&|^<>=-]/g;
 const $ = id => document.getElementById(id);
@@ -13,7 +15,21 @@ function caretAt(x, y) {
   if (range) return {node: range.startContainer, offset: range.startOffset};
 }
 
+// Account for both axes without scrolling the document or resetting a
+// deliberate horizontal pan when the requested text is already visible.
+export function revealText(code, rect, center = false) {
+  if (!rect) return;
+  const pane = code.getBoundingClientRect();
+  if (center || rect.top < pane.top || rect.bottom > pane.top + code.clientHeight)
+    code.scrollTop += rect.top - pane.top - code.clientHeight / 3;
+  const left = rect.left - pane.left, right = rect.right - pane.left;
+  if (rect.width > code.clientWidth - 16 && !center && right > 0 && left < code.clientWidth) return;
+  if (left < 0 || right > code.clientWidth)
+    code.scrollLeft += Math.min(left - 8, Math.max(0, right - code.clientWidth + 8));
+}
+
 function termAt(node, match) {
+  if (match[0].startsWith('"')) return null;
   const entry = describeTerm(match[0]);
   if (!entry) return null;
   const range = new Range();
@@ -113,6 +129,7 @@ export function createTermHelp(code) {
       rect.bottom + 8 : rect.top - card.offsetHeight - 8;
     card.style.top = Math.max(12, Math.min(top, innerHeight - card.offsetHeight - 12)) + "px";
     active.scroll = code.scrollTop;
+    active.left = code.scrollLeft;
     active.page = scrollY;
   }
 
@@ -120,9 +137,7 @@ export function createTermHelp(code) {
     if (!hit) return;
     if (!returnFocus) returnFocus = card.contains(document.activeElement) ? code : document.activeElement;
     const rect = hit.range.getClientRects()[0];
-    const pane = code.getBoundingClientRect();
-    if (rect.top < pane.top || rect.bottom > pane.bottom)
-      code.scrollTop += rect.top - (pane.top + pane.bottom) / 2;
+    revealText(code, rect);
     const moved = hit.range.getClientRects()[0];
     if (moved.top < 0 || moved.bottom > innerHeight) code.scrollIntoView({block: "nearest"});
     show(hit);
@@ -170,9 +185,9 @@ export function createTermHelp(code) {
   code.addEventListener("pointermove", e => {
     if (e.pointerType === "touch" || e.buttons || returnFocus || button.hidden) return;
     clearTimeout(timer);
-    const scroll = code.scrollTop, page = scrollY;
+    const scroll = code.scrollTop, left = code.scrollLeft, page = scrollY;
     timer = setTimeout(() => {
-      if (code.scrollTop !== scroll || scrollY !== page) return;
+      if (code.scrollTop !== scroll || code.scrollLeft !== left || scrollY !== page) return;
       const hit = atPoint(e.clientX, e.clientY);
       if (!hit) return close();
       if (!active || hit.range.startContainer !== active.range.startContainer ||
@@ -188,7 +203,7 @@ export function createTermHelp(code) {
   card.addEventListener("pointerleave", leave);
   card.addEventListener("pointerenter", () => clearTimeout(timer));
   function onScroll() {
-    if (active && (code.scrollTop !== active.scroll || scrollY !== active.page)) close();
+    if (active && (code.scrollTop !== active.scroll || code.scrollLeft !== active.left || scrollY !== active.page)) close();
   }
   code.addEventListener("scroll", onScroll);
   window.addEventListener("scroll", onScroll);

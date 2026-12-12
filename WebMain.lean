@@ -5,7 +5,22 @@ import Std.Http.Server
 
 open Lean Std Std.Http Std.Async
 
-private def home := include_str "web" / "index.html"
+private def indexPage := include_str "web" / "index.html"
+
+/-- The demo uses the exact runtime from the pinned core regression, without
+    an RPC request or a second bytecode copy in the viewer repository. Only
+    the two explicit sample pages include a hex image. -/
+private def home (sample : Option String) : String :=
+  let src := match sample with
+    | some "router02" =>
+      include_str ".lake" / "packages" / "lean_evm_decompiler" / "Tests" / "Fixtures" / "router02.hex"
+    | some "weth9" =>
+      include_str ".lake" / "packages" / "lean_evm_decompiler" / "Tests" / "Fixtures" / "weth9.hex"
+    | _ => ""
+  let hex := src.trimAscii.toString
+  if hex.isEmpty || !(hex.toList.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')) then indexPage
+  else indexPage.replace "</textarea>" ("0x" ++ hex ++ "</textarea>")
+
 private def style := include_str "web" / "viewer.css"
 private def script := include_str "web" / "viewer.js"
 private def explorer := include_str "web" / "artifact.js"
@@ -27,7 +42,8 @@ private def handle (service : Viewer.Service) (signatures : ByteArray) (req : Re
     return ← (Response.new.status .methodNotAllowed
       |>.header! "Allow" (if isArtifact then "GET, POST" else "GET") |>.text "Method not allowed")
   match path with
-  | "/" | "/decompiler" => respond .ok "text/html; charset=utf-8" home
+  | "/" | "/decompiler" =>
+    respond .ok "text/html; charset=utf-8" (home (req.line.uri.query.get "example"))
   | "/viewer.css" => respond .ok "text/css; charset=utf-8" style
   | "/viewer.js" => respond .ok "text/javascript; charset=utf-8" script
   | "/artifact.js" => respond .ok "text/javascript; charset=utf-8" explorer
@@ -39,6 +55,8 @@ private def handle (service : Viewer.Service) (signatures : ByteArray) (req : Re
     respond .ok "application/json; charset=utf-8" (Viewer.Signatures.resolve signatures keys).compress
   | "/api/artifact" =>
     let query := req.line.uri.query
+    let some profile := Decompiler.Reading.Profile.parse ((query.get "context").getD "evm64") |
+      return ← problem .badRequest "invalid_context" "入口 gas 策略必须为 evm64 或 unrestricted。"
     -- The HTTP parser caps URIs at 8 KiB. A bounded, UTF-8 POST body supports
     -- complete runtime code without putting pasted bytes into URL history.
     let posted := req.line.method == .post
@@ -68,7 +86,7 @@ private def handle (service : Viewer.Service) (signatures : ByteArray) (req : Re
           | _,some a,some h => do Viewer.requireMainnet service.rpc; Viewer.codeAt service.rpc a h
           | _,_,_ => throw (IO.userError "invalid source")
         let start ← IO.monoNanosNow
-        let data := (Decompiler.High.artifact bytes).compress
+        let data := (Decompiler.High.artifactWith profile bytes).compress
         let elapsed ← Viewer.measureArtifact start data
         return "{\"analysisMs\":" ++ toString elapsed ++ ",\"artifact\":" ++ data ++ "}")
       let body ← Async.ofAsyncTask work

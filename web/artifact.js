@@ -1,6 +1,6 @@
 // A pinned artifact supplies every source location. The analysis views' SSA
 // labels, line numbers and symbol tooltips are never used as location hints.
-import {createTermHelp} from "./lang-help.js";
+import {createTermHelp, revealText} from "./lang-help.js";
 
 const $ = id => document.getElementById(id);
 const encoder = new TextEncoder();
@@ -9,7 +9,7 @@ const nat = n => Number.isSafeInteger(n) && n >= 0;
 const hexBytes = s => typeof s === "string" && /^0x(?:[0-9a-f]{2})*$/.test(s);
 const range = (a, b) => "[" + a + ", " + b + ")";
 const perPage = 96;
-const header = "evm-lang osaka message\n";
+const fileHeader = profile => "evm-lang osaka message " + profile + "\n";
 
 function requireField(condition, message) {
   if (!condition) throw new Error(message);
@@ -110,7 +110,9 @@ function checkGuardDiagnostic(guard, sites, pcIndex) {
 function inspectArtifact(a, expected) {
   requireField(a?.versions?.schema === "evm-decompiler-artifact" &&
     a.versions.producer === "lean-evm-decompiler" &&
-    a.versions.fork === "Osaka" && a.versions.profile === "unrestricted-message",
+    a.versions.fork === "Osaka" && a.versions.profile === expected.profile &&
+    a.versions.entryGasLimitExclusive === (expected.profile === "evm64" ? "18446744073709551616" : null) &&
+    a.versions.memoryEndLimitExclusive === (expected.profile === "evm64" ? "4398046511104" : null),
     "产物版本或执行上下文不兼容。");
   requireField(hexBytes(a.source) && a.source === expected.runtime && a.hir?.source === a.source &&
     /^0x[0-9a-f]{64}$/.test(a.sourceKeccak256) &&
@@ -143,6 +145,7 @@ function inspectArtifact(a, expected) {
     return model;
   }
   const cert = formal?.certificate;
+  const header = fileHeader(expected.profile);
   requireField(formal?.status === "certified" && typeof formal.text === "string" &&
     typeof formal.reading === "string" && formal.reading.length > 0 &&
     cert?.source === a.source && cert.fork === a.versions.fork && cert.profile === a.versions.profile &&
@@ -229,7 +232,7 @@ function inspectArtifact(a, expected) {
 function checkFixedPrefix(formal, resources, visibleLength, count) {
   const cert = formal.certificate;
   const gasProblem = "资源检查点与证书行不一致。";
-  const prefix = header + "@gas(";
+  const prefix = fileHeader(cert.profile) + "@gas(";
   let pos = prefix.length;
   resources.sort((a, b) => a.step - b.step);
   requireField(formal.text.startsWith(prefix) && resources.length === count && count <= cert.rows.length,
@@ -287,8 +290,10 @@ function checkMeteredProjection(formal, body, prefix, requireMeter) {
   const meter = "@gas\\(" + payment + "(?:, " + payment + ")*\\) ";
   // The canonical codec hides unit and never return types on loops and functions.
   const result = "(?:(?<=\\bloop)|(?<=^fn f[0-9]+\\([^\\n()]*\\))) -> (?:never|unit)(?= \\{)";
-  const annotation = new RegExp(requireMeter ? meter : meter + "|" + result, "gm");
+  // Quoted bytes may themselves spell a loop annotation.
+  const annotation = new RegExp('"[^"\\n]*"|' + (requireMeter ? meter : meter + "|" + result), "gm");
   const reading = text.replace(annotation, (attribute, index) => {
+    if (attribute.startsWith('"')) return attribute;
     byte += encoder.encode(text.slice(cursor, index)).length;
     hidden += attribute.length;
     cuts.push({start: byte, end: byte + attribute.length, hidden,
@@ -433,6 +438,16 @@ function resetLayouts() {
   $("abi-rows").replaceChildren();
 }
 
+// The two inspectors share the available height. Neither covers the code.
+function showSource(open) {
+  if (open) {
+    $("abi-layouts").hidden = true;
+    $("toggle-abi").setAttribute("aria-expanded", "false");
+  }
+  $("source-panel").hidden = !open;
+  $("toggle-source").setAttribute("aria-expanded", String(open));
+}
+
 function mountLayouts(model, elements, isFull, termHelp, signal) {
   const {layouts} = model;
   if (!layouts?.length) return;
@@ -502,16 +517,16 @@ function mountLayouts(model, elements, isFull, termHelp, signal) {
     CSS.highlights?.delete("abi-target");
   }
 
-  function locate(item, button) {
+  function locate(item, button, navigate = true) {
     termHelp.close();
     clear();
-    active = {item, button};
     button.setAttribute("aria-current", "true");
     const target = isFull() ? layoutRange(model.full, code, elements, item.start, item.end) :
       layoutRange(model.reading, code, elements, item.readingStart, item.readingEnd);
+    active = {item, button, target};
     if (CSS.highlights) CSS.highlights.set("abi-target", new Highlight(target));
-    code.scrollTop += target.getBoundingClientRect().top - code.getBoundingClientRect().top -
-      code.clientHeight / 3;
+    if (!navigate) return;
+    revealText(code, target.getClientRects()[0], true);
     $("formal-panel").scrollIntoView({block: "nearest"});
   }
 
@@ -568,13 +583,24 @@ function mountLayouts(model, elements, isFull, termHelp, signal) {
     termHelp.close();
     panel.hidden = !panel.hidden;
     toggle.setAttribute("aria-expanded", String(!panel.hidden));
+    if (!panel.hidden) showSource(false);
     if (!panel.hidden && !requested) {
       requested = true;
       showParams();
       lookupSignatures();
     }
   };
-  return {clear, restore() { if (active) locate(active.item, active.button); }};
+  // Rebuild the highlight on a projection change without jumping back to
+  // an old ABI target when the reader has since scrolled elsewhere.
+  function remember() {
+    if (!active) return;
+    const {item, button, target} = active;
+    const pane = code.getBoundingClientRect(), rect = target.getClientRects()[0];
+    const visible = rect && rect.top < pane.bottom && rect.bottom > pane.top &&
+      rect.left < pane.right && rect.right > pane.left;
+    return () => locate(item, button, !!visible);
+  }
+  return {clear, remember};
 }
 
 function saveFile(name, mime, text) {
@@ -599,7 +625,7 @@ async function readEnvelope(response) {
   return {artifact: body.artifact, analysisMs: body.analysisMs, wire: raw.slice(prefix[0].length, -1)};
 }
 
-function mountArtifact(model, wire, elapsed, expected, termHelp, signal) {
+function mountArtifact(model, wire, elapsed, expected, termHelp, signal, position) {
   const {a, sites, hir, byPC, byHIR, pcIndex, occurrences} = model;
   const formal = a.formal;
   const certified = formal.status === "certified";
@@ -611,20 +637,27 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal) {
   const selectedNodes = new Set();
   const nodeElements = new Map();
   const totalPages = Math.max(1, Math.ceil(sites.length / perPage));
-  $("formal-status").textContent = certified ? "正式文本 · 生成器报告已认证" :
-    formal.guard ? "仅入口前缀已验证 · 未生成正式文本" : "仅有 HIR · 未生成正式文本";
-  $("formal-status").dataset.accepted = String(certified);
-  $("mapping-status").textContent = !a.mapping.length ? "来源映射不可用" :
-    "来源 · 可重放的静态映射，尚未独立复核";
+  const status = $("formal-status");
+  status.dataset.accepted = String(certified);
+  if (certified) status.replaceChildren(element("span", "status-description", "生成器报告"), "已认证");
+  else status.textContent = formal.guard ? "仅入口前缀已验证 · 未生成正式文本" : "仅有 HIR · 未生成正式文本";
+  const mapping = $("mapping-status");
+  if (a.mapping.length)
+    mapping.replaceChildren(element("span", "mapping-description", "可重放的静态映射，"), "尚未独立复核");
+  else mapping.textContent = "来源映射不可用";
   $("artifact-time").textContent = "产物生成 " + elapsed.toLocaleString() + " 毫秒";
-  $("artifact-profile").textContent = a.versions.fork + " · 不限制入口 gas · " +
+  const blocked = formal.certificate?.excludedAccesses?.length || 0;
+  $("artifact-profile").textContent = a.versions.fork + " · " +
     hir.length.toLocaleString() + " 字节 · " + sites.length.toLocaleString() + " 条物理指令";
+  if (blocked) {
+    status.append(" · " + blocked + " 个内存区间超出 gas 上限");
+  }
   $("artifact-input").textContent = expected.address ?
     expected.address + " @ " + expected.blockHash : "直接输入的运行时代码";
   $("artifact-hash").textContent = a.sourceKeccak256;
   $("artifact-bytes").textContent = a.source;
   $("artifact-versions").textContent = JSON.stringify(a.versions, null, 2);
-  const fileBase = "evm-" + a.sourceKeccak256.slice(2, 14);
+  const fileBase = "evm-" + a.sourceKeccak256.slice(2, 14) + "-" + expected.profile;
   $("download-json").onclick = () => saveFile(fileBase + ".json", "application/json", wire);
   $("download-text").disabled = !certified;
   $("download-text").onclick = certified ?
@@ -652,7 +685,7 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal) {
       // Omit repeated namespace qualifiers in the table. The full action
       // remains available in the tooltip, evidence view and JSON download.
       const shortName = instruction.action.replaceAll("Decompiler.IR.", "")
-        .replaceAll("EvmSemantics.Operation.", "");
+        .replaceAll("EvmSemantics.Operation.", "").replace(/^Action\./, "");
       const slot = button(shortName, "hir-link", () => reverse(site, "hir"));
       slot.dataset.hirIndex = site.pc;
       slot.title = "HIR[" + site.pc + "] · " + instruction.action + "\n基础 gas " + instruction.baseGas +
@@ -685,7 +718,7 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal) {
     const row = parentRows.querySelector('[data-pc="' + pc + '"]');
     if (!row) return;
     const scroller = row.closest(".physical-scroll");
-    scroller.scrollTop = Math.max(0, row.offsetTop - scroller.clientHeight / 3);
+    scroller.scrollTop = Math.max(0, row.offsetTop - Math.max(30, scroller.clientHeight / 3));
   }
 
   function select(ids, revealHidden = true) {
@@ -706,9 +739,7 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal) {
       }
     }
     const first = selectedNodes.values().next().value;
-    if (first) {
-      formalPane.scrollTop = Math.max(0, first.offsetTop - formalPane.clientHeight / 3);
-    }
+    if (first && revealHidden) revealText(formalPane, first.getClientRects()[0], !active.loc);
   }
 
   function currentEdges() {
@@ -720,6 +751,8 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal) {
   }
 
   function showSelection() {
+    showSource(true);
+    document.querySelector(".trace-detail").scrollTop = 0;
     const all = currentEdges();
     const filter = $("origin-filter").value;
     const edges = all.filter(({o}) => filter === "all" || relation(o.kind) === filter);
@@ -759,7 +792,7 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal) {
       (active.mode === "byte" ? "字节 " + active.offset + " · " :
         active.mode === "hir" ? "HIR[" + active.site.pc + "] · " : "") + "PC " + active.site.pc;
     $("selection-info").textContent = subject + "　" + (edges.length ?
-      marked.size + " 个指令位置 · " + ids.size + " 个高级节点 · 字节范围为左闭右开" :
+      marked.size + " 条指令 · " + ids.size + " 个高级节点" :
       all.length ? "没有符合筛选条件的来源。" : "没有关联的高级位置。");
     const rows = formal.certificate?.rows ?? [];
     const selectedRows = new Set(edges.map(({loc}) => loc.step));
@@ -845,6 +878,7 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal) {
     diagnostic.hidden = certified;
     formalPane.hidden = !certified;
     $("toggle-gas").hidden = !certified;
+    $("toggle-wrap").hidden = !certified;
     $("toggle-fullscreen").hidden = !certified;
     if (!certified) {
       diagnostic.textContent = (formal.pc === null ? "" : "PC " + formal.pc + " · ") +
@@ -880,11 +914,14 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal) {
   $("origin-filter").onchange = () => { if (active) showSelection(); };
   $("origin-filter").disabled = !a.mapping.length;
   $("toggle-gas").onclick = () => {
+    const anchor = projectionAnchor(formalPane);
+    const restoreLayout = layouts?.remember();
     renderFormal(!expanded);
     // Keep selected resource ids across a manual fold. The same items are
     // highlighted again on expansion without replaying a navigation event.
     select(selection, false);
-    layouts?.restore();
+    if (anchor) restoreAnchor(formalPane, nodeElements.get(anchor.id), anchor);
+    restoreLayout?.();
   };
   $("prev-page").onclick = () => { if (currentPage > 0) { currentPage--; renderPhysical(); } };
   $("next-page").onclick = () => { if (currentPage + 1 < totalPages) { currentPage++; renderPhysical(); } };
@@ -894,31 +931,75 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal) {
   $("occurrence-links").replaceChildren();
   $("evidence-data").textContent = "";
   $("selection-info").textContent = "点击高级语句、数值、HIR、反汇编或任意字节查看对应来源。";
-  renderFormal();
+  renderFormal(!!position?.full);
+  showSource(!certified);
+  formalPane.scrollTo(position?.left ?? 0, position?.top ?? 0);
+  document.querySelector(".physical-scroll").scrollTo(0, 0);
   if (!certified && pcIndex.has(formal.pc)) reverse(sites[pcIndex.get(formal.pc)], "pc");
   else renderPhysical();
+}
+
+// A meter can move a line by thousands of pixels in wrapped mode. Anchor
+// the viewport to the nearest surviving occurrence, even after scrolling
+// away from an old selection. Never derive a source PC from a screen offset.
+function projectionAnchor(code) {
+  if (!code.scrollTop && !code.scrollLeft) return;
+  const pane = code.getBoundingClientRect();
+  const caret = document.caretPositionFromPoint?.(pane.left + 13, pane.top + 13);
+  const node = caret?.offsetNode;
+  if (!node || !code.contains(node)) return;
+  let anchor = node.parentElement.closest(".occurrence:not(.role-resource)");
+  if (!anchor) {
+    const walker = document.createTreeWalker(code, NodeFilter.SHOW_ELEMENT);
+    walker.currentNode = node;
+    do { anchor = walker.nextNode(); } while (anchor?.classList.contains("role-resource"));
+  }
+  const rect = anchor?.getClientRects()[0];
+  if (rect) return {id: anchor.dataset.occurrence, top: rect.top - pane.top, left: rect.left - pane.left};
+}
+
+function restoreAnchor(code, anchor, position) {
+  const rect = anchor?.getClientRects()[0];
+  if (!rect) return;
+  const pane = code.getBoundingClientRect();
+  code.scrollTop += rect.top - pane.top - position.top;
+  if (code.scrollLeft) code.scrollLeft += rect.left - pane.left - position.left;
 }
 
 export function createExplorer(listing, showReader, suspendReader) {
   let controller = null;
   let sourceMode = false;
   const rawInput = $("raw-source");
+  const context = $("artifact-context");
   const panel = $("formal-panel");
   const placeholder = document.createElement("div");
   const code = $("formal-code");
   const termHelp = createTermHelp(code);
   const dialog = $("formal-fullscreen");
   const fullscreen = $("toggle-fullscreen");
+  const wrap = $("toggle-wrap"), source = $("toggle-source"), drawer = $("source-panel");
+
+  // Keep the same text under the top edge on either side of a reflow.
+  function reflow(change) {
+    termHelp.close();
+    const {left, top} = code.getBoundingClientRect();
+    const caret = document.caretPositionFromPoint?.(left + 13, top + 13);
+    const rect = caret && code.contains(caret.offsetNode) ? caret.getClientRect?.() : null;
+    const x = code.scrollLeft, y = code.scrollTop;
+    const progress = code.scrollTop / Math.max(1, code.scrollHeight - code.clientHeight);
+    change();
+    const next = rect && caret.getClientRect?.();
+    const pane = code.getBoundingClientRect();
+    // A taller fullscreen pane clamps the last screen to a smaller scrollTop.
+    // Reopening the shorter pane must keep the last line in view.
+    code.scrollTop = progress >= 1 ? code.scrollHeight : y && next ?
+      code.scrollTop + next.top - pane.top - (rect.top - top) :
+      progress * (code.scrollHeight - code.clientHeight);
+    code.scrollLeft = next ? code.scrollLeft + next.left - pane.left - (rect.left - left) : x;
+  }
 
   function setFullscreen(open) {
-    termHelp.close();
-    // Reuse the mapped nodes. Anchor the first visible text across line wrapping.
-    const {left, top} = code.getBoundingClientRect();
-    const caret = document.caretPositionFromPoint?.(left + 24, top + 24);
-    const offset = caret && code.contains(caret.offsetNode) ? caret.getClientRect?.()?.top - top : null;
-    const progress = code.scrollTop / Math.max(1, code.scrollHeight - code.clientHeight);
     if (open) {
-      // Keep the source table and the page scroll position in place behind the dialog.
       placeholder.style.height = panel.offsetHeight + "px";
       panel.replaceWith(placeholder);
       dialog.append(panel);
@@ -927,20 +1008,63 @@ export function createExplorer(listing, showReader, suspendReader) {
       dialog.close();
       placeholder.replaceWith(panel);
     }
-    fullscreen.textContent = open ? "退出全屏" : "全屏阅读";
+    const label = open ? "退出全屏" : "全屏阅读";
+    fullscreen.querySelector("span").textContent = label;
+    fullscreen.title = label;
+    fullscreen.setAttribute("aria-label", label);
     (open ? code : fullscreen).focus({preventScroll: true});
-    const next = caret?.getClientRect?.()?.top - code.getBoundingClientRect().top;
-    code.scrollTop = Number.isFinite(offset) && Number.isFinite(next)
-      ? code.scrollTop + next - offset : progress * (code.scrollHeight - code.clientHeight);
   }
 
-  fullscreen.onclick = () => setFullscreen(!dialog.open);
+  let unwrapped;
+  wrap.onclick = () => {
+    const wrapNow = !code.classList.contains("wrapped");
+    const before = {top: code.scrollTop, left: code.scrollLeft, first: code.firstChild};
+    reflow(() => {
+      code.classList.toggle("wrapped", wrapNow);
+      wrap.setAttribute("aria-pressed", String(wrapNow));
+    });
+    if (wrapNow) unwrapped = {...before, wrappedTop: code.scrollTop};
+    else if (unwrapped?.first === before.first && unwrapped.wrappedTop === before.top)
+      code.scrollTo(unwrapped.left, unwrapped.top);
+    if (!wrapNow) unwrapped = null;
+  };
+  fullscreen.onclick = () => reflow(() => setFullscreen(!dialog.open));
   dialog.oncancel = event => {
     event.preventDefault();
-    setFullscreen(false);
+    reflow(() => setFullscreen(false));
+  };
+  function toggleSource(focus) {
+    termHelp.close();
+    const open = drawer.hidden;
+    showSource(open);
+    if (focus) (open ? $("close-source") : source).focus({preventScroll: true});
+  }
+  source.onclick = event => toggleSource(event.detail === 0);
+  $("close-source").onclick = () => toggleSource(true);
+  document.addEventListener("keydown", event => {
+    if (event.defaultPrevented || $("artifact-result").hidden ||
+        (!panel.contains(event.target) && event.target !== document.body && event.target !== $("artifact-title"))) return;
+    if (event.key === "Escape" && !drawer.hidden) {
+      event.preventDefault();
+      toggleSource(true);
+    } else if (event.altKey && !event.ctrlKey && !event.metaKey) {
+      if (event.code === "KeyJ") {
+        event.preventDefault();
+        toggleSource(true);
+      } else if (event.code === "KeyZ" && !wrap.hidden) {
+        event.preventDefault();
+        wrap.click();
+      }
+    }
+  });
+  $("edit-input").onclick = () => {
+    rawInput.focus({preventScroll: true});
+    $("raw-lookup").scrollIntoView({block: "nearest"});
   };
 
   function reset() {
+    unwrapped = null;
+    showSource(false);
     resetLayouts();
     termHelp.setVersion(null);
     code.onclick = code.onkeydown = null;
@@ -952,11 +1076,13 @@ export function createExplorer(listing, showReader, suspendReader) {
     $("artifact").setAttribute("aria-busy", "false");
     $("reading").hidden = sourceMode;
     $("artifact-progress").textContent = "";
+    document.querySelector(".artifact-version").open = false;
     $("raw-error").hidden = true;
     for (const id of ["download-json", "download-text",
       "toggle-gas", "next-page", "prev-page"])
       $(id).onclick = null;
     $("origin-filter").onchange = null;
+    context.onchange = null;
     for (const id of ["physical-rows", "formal-code", "formal-error", "origin-links", "occurrence-links", "evidence-data"])
       $(id).replaceChildren();
   }
@@ -978,30 +1104,53 @@ export function createExplorer(listing, showReader, suspendReader) {
     // A pasted contract belongs in the POST body. If the page was opened
     // through a sample link, avoid leaving its old bytes in the address bar.
     const url = new URL(location.href);
-    if (!url.searchParams.has("source")) return;
+    if (!url.searchParams.has("source") && !url.searchParams.has("example")) return;
+    url.searchParams.delete("example");
     url.searchParams.delete("source");
     history.replaceState(null, "", url);
   }
 
-  async function request(expected, url, opts) {
+  async function request(input, url, opts, profile, position = null) {
     reset();
+    const expected = {...input, profile};
+    context.value = profile;
+    const api = profile === "unrestricted" ?
+      url + (url.includes("?") ? "&" : "?") + "context=unrestricted" : url;
     const current = new AbortController();
     controller = current;
     $("reading").hidden = true;
     $("artifact").hidden = false;
     $("back-to-reading").hidden = sourceMode;
+    $("edit-input").hidden = !sourceMode;
     $("artifact-progress").textContent = "正在生成正式产物…";
     $("artifact").setAttribute("aria-busy", "true");
     try {
-      const response = await fetch(url, {...opts, signal: current.signal});
+      const response = await fetch(api, {...opts, signal: current.signal});
       const envelope = await readEnvelope(response);
       if (controller !== current) return;
       const model = inspectArtifact(envelope.artifact, expected);
       $("artifact-result").hidden = false;
-      mountArtifact(model, envelope.wire, envelope.analysisMs, expected, termHelp, current.signal);
+      mountArtifact(model, envelope.wire, envelope.analysisMs, expected, termHelp, current.signal, position);
+      context.onchange = () => {
+        const next = context.value;
+        const link = new URL(location.href);
+        // Only explicit sample links carry runtime data in history. Raw
+        // paste stays in the POST body, and an address keeps its block hash.
+        if (sourceMode && (link.searchParams.has("source") || link.searchParams.has("example"))) {
+          if (next === "evm64") link.searchParams.delete("context");
+          else link.searchParams.set("context", next);
+          history.pushState(null, "", link);
+        }
+        // Both policies use the same reading and one header line. Keep
+        // the viewport but build new occurrence maps for the selected file.
+        request(input, url, opts, next, {
+          top: code.scrollTop, left: code.scrollLeft,
+          full: $("toggle-gas").getAttribute("aria-pressed") === "true"
+        });
+      };
       $("artifact-progress").textContent = "";
       $("artifact-title").focus({preventScroll: true});
-      if (code.scrollHeight > code.clientHeight) $("artifact").scrollIntoView({block: "start"});
+      $("artifact").scrollIntoView({block: "start"});
     } catch (e) {
       if (controller !== current || current.signal.aborted) return;
       $("artifact-result").hidden = true;
@@ -1012,7 +1161,7 @@ export function createExplorer(listing, showReader, suspendReader) {
     }
   }
 
-  function openRaw(raw) {
+  function openRaw(raw, profile = context.value) {
     switchMode(true);
     rawInput.value = raw;
     const hex = raw.trim().replace(/^0x/i, "").replace(/\s+/g, "").toLowerCase();
@@ -1024,7 +1173,7 @@ export function createExplorer(listing, showReader, suspendReader) {
     }
     const runtime = "0x" + hex;
     request({runtime}, "/api/artifact", {method: "POST", body: runtime,
-      headers: {"Content-Type": "text/plain; charset=utf-8"}});
+      headers: {"Content-Type": "text/plain; charset=utf-8"}}, profile);
   }
 
   $("mode-source").onclick = () => { switchMode(true); rawInput.focus(); };
@@ -1043,7 +1192,7 @@ export function createExplorer(listing, showReader, suspendReader) {
     if (!current) return;
     const query = new URLSearchParams({address: current.address, blockHash: current.blockHash});
     request({address: current.address, blockHash: current.blockHash, runtime: current.runtime,
-      codeHash: current.listing.codeHash}, "/api/artifact?" + query, {});
+      codeHash: current.listing.codeHash}, "/api/artifact?" + query, {}, current.listing.readingContext);
   };
   return {reset, openAddress, openRaw};
 }
