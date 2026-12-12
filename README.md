@@ -50,6 +50,25 @@ revert slice_zero_padded(pack_bytes<uint256>(x0), 30, 2)
 
 粘贴核心仓库的 `Tests/Fixtures/router02.hex` 可直接查看完整 Router02 高级语言、资源检查点和双向来源。原始字节码通过 POST 上传，不受地址栏长度限制。页面的产物生成耗时由后端测量，浏览器解析 JSON 和排版另需时间。
 
+### 悬停查语义
+
+将鼠标放在高级语言正文或完整文本里的具体词上，可以查看说明、形式规则、示例和当前语言版本的 Lean 定义。触屏可以轻点。键盘使用 F2 打开词条，左右方向键切换，Esc 关闭。点击代码仍能定位来源，提示不会进入复制或下载的文本。
+
+例如 `overlay(hex"112233", 1, hex"ff")` 得到 `hex"11ff33"`。它返回新的字节串。写入点超过末尾时在空隙补零，写入空串时直接返回原值。`buffer = overlay(...)` 的赋值步骤才会替换当前绑定。词典按语言提交锁定，提交不匹配时停用提示，避免引用错误的语义。
+
+### ABI 布局和本地签名候选
+
+展开「ABI」可在选择器和参数位置间跳转。表格同时显示掩码、相对偏移、长度、步长和边界检查等依据。头部按 32 字节的字编号。推断的数组和元组字段是分析提示。正式文件中 `abi.head(i)`、`abi.element(data, i)` 和 `abi.field(base, i)` 的确切执行语义可悬停查看。
+
+签名字典是可选的。服务启动时读取 `EVM_SIGNATURES_FILE`，默认使用 `$XDG_DATA_HOME/lean-evm-decompiler-web/PublicFunctionSignature.facts`，未配置数据目录时使用 `~/.local/share`。空字符串禁用。可直接指向 [Gigahorse 的有序签名表](https://github.com/nevillegrech/gigahorse-toolchain/blob/96a8bb7a419851396835f0f568bc8070c1dd18b7/PublicFunctionSignature.facts)。在已有的 Gigahorse 源码目录中选择该文件即可，无需向任何第三方发送字节码。
+
+```sh
+EVM_SIGNATURES_FILE=/path/to/gigahorse-toolchain/PublicFunctionSignature.facts \
+  .lake/build/bin/decompile-web 127.0.0.1 8787
+```
+
+词典每行是小写四字节十六进制选择器、制表符和规范函数签名，按选择器升序排列。展开面板时网页才会发起同源查询，每批至多 64 个选择器。服务二分查找并重新计算每条候选的 Keccak 前四字节。多条签名可能共用一个选择器。歧义、证据冲突或无法按字对齐时，页面不补全类型。字典结果不参与正式语言、产物复核或下载。
+
 ### 入口条件和选择器导航
 
 试用 [两条分支都已证明的程序](http://127.0.0.1:8787/decompiler?source=0x60606040526004361061000e57005b5f5ffd)。短输入执行 `revert`，长输入执行 `stop`。分支证书行依次列出入口、短输入分支和长输入分支。点击条件与两个分支即可分别定位对应的源指令。展开资源能看到各个表达式的附加费用，原生 EVM 操作仍按其语义计费。

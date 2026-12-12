@@ -158,6 +158,118 @@ html:has(#formal-fullscreen[open]) { overflow: hidden; }
   display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100%; border-radius: 0;
 }
 #formal-fullscreen #formal-code { height: 100%; font-size: 16px; }
+/* The inferred layout is separate from both the code and certified origin links. */
+#toggle-abi { color: #f4d7a0; border-color: #756548; }
+#toggle-abi[aria-expanded="true"] { background: #57492f; color: #fff0d4; }
+#abi-layouts {
+  flex: 1 0 100%; min-width: 0; padding-top: 8px; border-top: 1px solid #394861;
+  color: #dce5f4; font-size: 12px;
+}
+.abi-controls { display: flex; gap: 8px; align-items: center; }
+.abi-controls :is(h4, button) { flex: none; }
+#abi-heading { margin: 0 auto 0 0; font-size: 13px; color: #f4d7a0; font-weight: 600; }
+#abi-selector {
+  min-width: 0; max-width: 55%; height: 29px; padding: 0 6px; text-overflow: ellipsis;
+  font: 13px var(--mono); background: #172134; color: #e2eaf9;
+  border: 1px solid #50617f; border-radius: 5px;
+}
+#abi-signatures {
+  margin-top: 6px; max-height: min(14dvh, 86px); overflow: auto;
+  color: #f4d7a0; overflow-wrap: anywhere; scrollbar-color: #586e91 transparent;
+}
+#abi-signatures code { display: block; font: 13px/1.5 var(--mono); color: #ffdf96; }
+#abi-signatures:empty { display: none; }
+#abi-note, #abi-empty { margin: 5px 0; color: #bac7dc; }
+#abi-params { max-height: min(24dvh, 180px); overflow: auto; scroll-padding-top: 26px; scrollbar-color: #586e91 transparent; }
+#abi-params table { width: 100%; border-collapse: separate; border-spacing: 0; text-align: left; }
+#abi-params th, #abi-params td {
+  padding: 3px 8px; vertical-align: top; border-bottom: 1px solid #354360;
+  font-weight: 400; overflow-wrap: anywhere;
+}
+#abi-params thead th { position: sticky; top: 0; color: #acbdd6; background: #182439; }
+#abi-params th:first-child { width: 23%; }
+#abi-params th:nth-child(2) { width: 24%; }
+#abi-params code { color: #98e4cf; font: 13px/1.5 var(--mono); }
+#abi-params button {
+  background: transparent; border: 0; padding: 0; font: 13px/1.5 var(--mono); color: #b4ceff;
+}
+#abi-params button:hover { text-decoration: underline; text-underline-offset: 3px; }
+#abi-params small { display: block; font-size: 12px; color: #b2c1d8; }
+#abi-params .abi-suggestion { color: #f4d7a0; }
+#abi-params tr:has([aria-current="true"]) { background: #3c4050; }
+#abi-layouts [aria-current="true"] { color: #ffdf96; }
+#formal-code::highlight(abi-target) { color: #fff6da; background: #755427; }
+@media (min-width: 700px) {
+  #abi-params th small, #abi-params code + small { display: inline; margin-left: 7px; }
+}
+@media (min-width: 921px) {
+  .trace-grid #formal-panel:has(#abi-layouts:not([hidden])) {
+    display: flex; flex-direction: column; height: calc(var(--pane-height) + 48px);
+  }
+  .trace-grid #formal-panel:has(#abi-layouts:not([hidden])) #formal-code { flex: 1; min-height: 0; }
+}
+@media (max-width: 920px) {
+  .trace-grid #formal-panel:has(#abi-layouts:not([hidden])) #formal-code { max-height: 52dvh; }
+}
+@media (max-width: 520px) {
+  #toggle-abi span:first-child { display: none; }
+  #abi-layouts { padding-top: 6px; }
+  #abi-params th, #abi-params td { padding: 4px; }
+  #abi-params th:first-child { width: 28%; }
+  #abi-params th:nth-child(2) { width: 28%; }
+  #abi-params code, #abi-params button { font-size: 12px; }
+  .abi-controls { gap: 4px; }
+}
+@media (max-width: 389px) {
+  #abi-count { display: none; }
+  #formal-panel h3 { font-size: 13px; }
+  #formal-panel .row-controls { gap: 3px; }
+  #formal-panel .row-controls .copy { padding-inline: 3px; font-size: 12px; }
+}
+@media (max-width: 370px) {
+  .abi-controls { flex-wrap: wrap; }
+  #abi-heading { width: 100%; }
+  #abi-selector { flex: 1; max-width: 100%; }
+}
+/* A single highlight and a single card leave both source projections intact. */
+.term-hint { display: none; margin-right: auto; color: #afbdd2; font-size: 12px; }
+@media (hover: hover) and (min-width: 1024px) {
+  .term-hint:has(+ .row-controls #term-help:not([hidden])) { display: inline; }
+}
+#term-help { color: #a3ecda; border-color: #476b71; }
+#term-help kbd { font: 11px var(--mono); color: #bccce2; }
+#formal-code::highlight(lang-term) { color: #fff; background: #316a77; text-decoration: underline; }
+#term-card {
+  position: fixed; z-index: 2; margin: 0; padding: 15px 16px 10px;
+  width: min(448px, 100vw - 24px); overflow: auto; overscroll-behavior: contain;
+  background: #233149; color: #ebf1fc; border: 1px solid #576b8a; border-radius: 10px;
+  box-shadow: 0 8px 24px #07101f4d, 0 2px 6px #07101f38;
+  font: 14px/1.65 var(--sans); overflow-wrap: anywhere; outline-offset: -3px;
+  scrollbar-color: #586e91 transparent;
+}
+#term-signature { display: block; padding-right: 27px; font: 600 14px/1.45 var(--mono); color: #9aecd5; }
+#term-summary { margin-top: 10px; }
+#term-rule { margin-top: 6px; font-size: 13px; color: #c0cde2; }
+.term-sample {
+  margin: 12px 0 8px; padding: 8px 11px 10px; background: #152137;
+  font-size: 12px; color: #b1c0db; border-radius: 6px;
+}
+#term-example { margin: 3px 0 0; white-space: pre-wrap; font: 13px/1.6 var(--mono); color: #f4d7a0; }
+#term-card footer { display: flex; align-items: center; gap: 6px; }
+#term-source { margin-right: auto; font-size: 12px; color: #b6cdff; text-decoration: none; }
+#term-source:hover { text-decoration: underline; text-underline-offset: 3px; }
+#term-card button {
+  color: #cfdaef; padding: 0; width: 32px; height: 30px; font: 18px/1 var(--sans);
+  background: transparent; border: 1px solid #50617f; border-radius: 5px;
+}
+#term-card button:hover:not(:disabled) { color: #fff; background: #394e6c; }
+#term-card button:disabled { cursor: default; opacity: .45; }
+#term-card #term-close { position: absolute; right: 7px; top: 8px; font-size: 22px; border: 0; }
+@media (max-width: 420px) {
+  #formal-panel .trace-heading { gap: 5px; padding: 8px; }
+  #formal-panel .copy { padding-inline: 6px; }
+  #term-help kbd { display: none; }
+}
 .occurrence { cursor: pointer; border-radius: 3px; padding-block: 2px; }
 .occurrence:hover { box-shadow: 0 1px #b1c5ff; }
 .occurrence:focus-visible { outline-offset: 1px; }

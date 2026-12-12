@@ -1,4 +1,5 @@
 import Viewer
+import Viewer.Signatures
 import Decompiler.High.Artifact
 import Std.Http.Server
 
@@ -8,6 +9,8 @@ private def home := include_str "web" / "index.html"
 private def style := include_str "web" / "viewer.css"
 private def script := include_str "web" / "viewer.js"
 private def explorer := include_str "web" / "artifact.js"
+private def langHelp := include_str "web" / "lang-help.js"
+private def langSemantics := include_str "web" / "lang-semantics.js"
 
 private def respond (status : Status) (mime body : String) : ContextAsync (Response Body.Any) :=
   (Response.new.status status |>.header! "Content-Type" mime |>.header! "Cache-Control" "no-store"
@@ -17,7 +20,7 @@ private def problem (status : Status) (code message : String) : ContextAsync (Re
   respond status "application/json; charset=utf-8"
     (Json.mkObj [("error",Json.mkObj [("code",toJson code),("message",toJson message)])]).compress
 
-private def handle (service : Viewer.Service) (req : Request Body.Stream) : ContextAsync (Response Body.Any) := do
+private def handle (service : Viewer.Service) (signatures : ByteArray) (req : Request Body.Stream) : ContextAsync (Response Body.Any) := do
   let path := toString req.line.uri.path
   let isArtifact := path == "/api/artifact"
   unless req.line.method == .get || (isArtifact && req.line.method == .post) do
@@ -28,6 +31,12 @@ private def handle (service : Viewer.Service) (req : Request Body.Stream) : Cont
   | "/viewer.css" => respond .ok "text/css; charset=utf-8" style
   | "/viewer.js" => respond .ok "text/javascript; charset=utf-8" script
   | "/artifact.js" => respond .ok "text/javascript; charset=utf-8" explorer
+  | "/lang-help.js" => respond .ok "text/javascript; charset=utf-8" langHelp
+  | "/lang-semantics.js" => respond .ok "text/javascript; charset=utf-8" langSemantics
+  | "/api/signatures" =>
+    let some keys := Viewer.Signatures.keys? ((req.line.uri.query.get "selectors").getD "")
+      | return ← problem .badRequest "invalid_selector" "请选择 1 到 64 个四字节选择器。"
+    respond .ok "application/json; charset=utf-8" (Viewer.Signatures.resolve signatures keys).compress
   | "/api/artifact" =>
     let query := req.line.uri.query
     -- The HTTP parser caps URIs at 8 KiB. A bounded, UTF-8 POST body supports
@@ -102,8 +111,9 @@ def main (args : List String) : IO UInt32 := do
   unless n ≤ 65535 do IO.eprintln "Invalid port"; return 2
   let rpc := (← IO.getEnv "ETH_RPC_URL").getD "http://127.0.0.1:8545"
   let service ← Viewer.Service.new (Viewer.httpRpc rpc)
+  let signatures ← Viewer.Signatures.load
   Async.block do
-    let server ← Server.serve (.v4 ⟨ip,n.toUInt16⟩) (Server.Handler.ofFn (handle service)) {maxConnections := 64, maxBodySize := 98306}
+    let server ← Server.serve (.v4 ⟨ip,n.toUInt16⟩) (Server.Handler.ofFn (handle service signatures)) {maxConnections := 64, maxBodySize := 98306}
     IO.println s!"Lean EVM HTTP listening on {server.localAddr.get!}"
     (← IO.getStdout).flush
     server.waitShutdown

@@ -124,14 +124,51 @@
           <section id="formal-panel" class="trace-panel" aria-labelledby="formal-heading">
             <div class="trace-heading">
               <h3 id="formal-heading">高级语言</h3>
+              <span class="term-hint" aria-hidden="true">悬停查词，点击查看来源</span>
               <div class="row-controls">
+                <button id="toggle-abi" type="button" class="copy" aria-controls="abi-layouts"
+                  aria-expanded="false" title="推断的 ABI 布局" hidden>ABI<span> 布局</span> <span id="abi-count"></span></button>
+                <button id="term-help" type="button" class="copy" aria-controls="term-card" aria-haspopup="dialog"
+                  aria-describedby="term-tip" aria-keyshortcuts="F2" hidden>语义示例 <kbd>F2</kbd></button>
                 <button id="toggle-gas" type="button" class="copy" aria-controls="formal-code"
                   aria-pressed="false">展开资源</button>
                 <button id="toggle-fullscreen" type="button" class="copy" aria-controls="formal-fullscreen">全屏阅读</button>
               </div>
+              <section id="abi-layouts" aria-labelledby="abi-heading" hidden>
+                <div class="abi-controls">
+                  <h4 id="abi-heading">推断的 ABI 布局</h4>
+                  <select id="abi-selector" aria-label="函数选择器" aria-controls="abi-params"></select>
+                  <button id="abi-jump" type="button" class="copy" aria-controls="formal-code">定位条件 ↗</button>
+                </div>
+                <div id="abi-signatures" role="status"></div>
+                <p id="abi-note">代码推断未经认证。arg 按头部字编号，字节偏移含 4 字节选择器。</p>
+                <div id="abi-params" tabindex="0">
+                  <table aria-label="推断的参数与证据" aria-describedby="abi-note">
+                    <thead><tr><th>参数 <span id="abi-words"></span></th><th>候选类型</th><th>数据流依据</th></tr></thead>
+                    <tbody id="abi-rows"></tbody>
+                  </table>
+                  <p id="abi-empty" hidden>未识别出参数，仍可能有输入。</p>
+                </div>
+              </section>
             </div>
             <p id="formal-error" class="trace-muted" hidden></p>
-            <pre id="formal-code" tabindex="0" aria-label="高级语言正文"></pre>
+            <span id="term-tip" class="sr-only">悬停或轻点词条查看语义和示例。聚焦代码后按 F2 查词，按左右方向键切换词条，按 Esc 关闭。</span>
+            <pre id="formal-code" tabindex="0" aria-label="高级语言正文" aria-describedby="term-tip" aria-keyshortcuts="F2"></pre>
+            <aside id="term-card" role="dialog" tabindex="-1" aria-labelledby="term-signature"
+              aria-describedby="term-summary term-rule term-example" hidden>
+              <button type="button" id="term-close" aria-label="关闭语义示例" title="关闭 (Esc)">×</button>
+              <div aria-live="polite" aria-atomic="true">
+                <code id="term-signature"></code>
+                <p id="term-summary"></p>
+                <p id="term-rule"></p>
+                <div class="term-sample">示例<pre id="term-example"></pre></div>
+              </div>
+              <footer>
+                <a id="term-source" target="_blank" rel="noopener noreferrer"></a>
+                <button type="button" id="term-prev" aria-label="上一个词条" title="上一个词条 (←)">←</button>
+                <button type="button" id="term-next" aria-label="下一个词条" title="下一个词条 (→)">→</button>
+              </footer>
+            </aside>
           </section>
           <section class="trace-panel" aria-labelledby="source-heading">
             <div class="trace-heading">

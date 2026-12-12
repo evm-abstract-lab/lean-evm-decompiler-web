@@ -1,5 +1,7 @@
 // A pinned artifact supplies every source location. The analysis views' SSA
 // labels, line numbers and symbol tooltips are never used as location hints.
+import {createTermHelp} from "./lang-help.js";
+
 const $ = id => document.getElementById(id);
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", {fatal: true});
@@ -38,7 +40,8 @@ const kinds = {
   immediate: "立即数", zero: "零值来源", "memory-writer": "内存写入",
   "memory-reader": "内存读取", "memory-copy": "内存复制",
   "computed-value": "值计算", "stack-copy": "栈复制",
-  "stack-permutation": "栈重排", "memory-extent": "内存范围", keccak: "Keccak 运算"
+  "stack-permutation": "栈重排", "memory-extent": "内存范围", keccak: "Keccak 运算",
+  "byte-writer": "字节写入"
 };
 const reasonText = {
   "operand stack underflow in effectful instruction": "带有可观察效果的指令缺少操作数",
@@ -179,24 +182,37 @@ function inspectArtifact(a, expected) {
     /(?:^|\n)stop$/.test(formal.reading) &&
     a.mapping.some(loc => loc.step === cert.rows.length - 1);
   requireField(body.some(loc => loc.role === "statement") || implicitStop, "缺少高级语句位置。");
+  let project;
   if (cert.kind === "guard") {
     requireField(cert.rows[7]?.opcode === 0x57 && cert.rows[7].pc === sites[7]?.pc,
       "入口条件与证书行不一致。");
-    checkMeteredProjection(formal, body, header, true);
+    project = checkMeteredProjection(formal, body, header, true).project;
     checkFixedPrefix(formal, model.resources, visible.length, 4);
   } else if (cert.kind === "structured") {
     const prefix = header + '@code(hex"' + a.source.slice(2) + '")\n';
-    const cuts = checkMeteredProjection(formal, body, prefix, false);
+    const metered = checkMeteredProjection(formal, body, prefix, false);
+    project = metered.project;
+    // Several identical charges can surround the same visible expression.
+    // Their spans must still follow the order of its certificate steps.
+    model.resources.sort((left, right) => left.step - right.step);
+    let previous;
     for (const loc of model.resources) {
       const r = cert.rows[loc.step];
-      const cut = cuts.get(loc.start - 5);
-      requireField(cut && nat(r.gas) && loc.end === loc.start + String(r.gas).length &&
-        formal.text.startsWith("@gas(" + r.gas + ") ", cut.start) &&
+      const cut = metered.cuts.get(loc.start - 5);
+      requireField(cut && loc.start === cut.start + 5 && loc.end === cut.end - 2 &&
+        structuredCharge(r, cut.fee) &&
+        loc.readingStart === cut.end - prefix.length - cut.hidden &&
+        nat(loc.readingEnd) && loc.readingStart < loc.readingEnd && loc.readingEnd <= visible.length &&
+        (!previous || (previous.step < loc.step &&
+          (previous.readingStart !== loc.readingStart || previous.end <= loc.start))) &&
         loc.origins.length === 1 && loc.origins[0].pc === r.pc && loc.origins[0].kind === "gas-checkpoint",
         "资源检查点与证书行不一致。");
+      metered.cuts.delete(cut.start);
+      previous = loc;
     }
   } else {
     const shift = checkFixedPrefix(formal, model.resources, visible.length, cert.rows.length);
+    project = position => position - shift;
     requireField(formal.text.slice(shift) === formal.reading, "高级语言正文与正式文本不一致。");
     requireField(body.every(loc =>
       loc.start === shift + loc.readingStart && loc.end === shift + loc.readingEnd),
@@ -204,6 +220,7 @@ function inspectArtifact(a, expected) {
   }
   model.full = projection(full, a.mapping, "start", "end");
   model.reading = projection(visible, body, "readingStart", "readingEnd");
+  model.layouts = inferredLayouts(model, project);
   return model;
 }
 
@@ -237,6 +254,23 @@ function checkFixedPrefix(formal, resources, visibleLength, count) {
   return pos + 2;
 }
 
+const operand = "(?:0|[1-9][0-9]*|x(?:0|[1-9][0-9]*))";
+const memoryCharge = new RegExp("^memory\\(3, (" + operand + "), (" + operand + "), ([03])\\)$");
+
+// A forwarded memory operation still pays its expansion fee. The certificate
+// records base gas, while the mapped lexeme covers the entire memory(...).
+function structuredCharge(row, fee) {
+  if (!nat(row.gas)) return false;
+  if (![0x39, 0x51, 0x52].includes(row.opcode)) return fee === String(row.gas);
+  const match = memoryCharge.exec(fee);
+  const word = s => s.startsWith("x") || (s.length <= 78 && BigInt(s) < 2n ** 256n);
+  if (!match || row.width !== 1 || row.gas !== 3 || !word(match[1])) return false;
+  // CODECOPY copies a variable byte count at 3 gas per word. MLOAD and
+  // MSTORE always cover one word, with no additional copy charge.
+  return row.opcode === 0x39 ? word(match[2]) && match[3] === "3" :
+    match[2] === "32" && match[3] === "0";
+}
+
 // Branches have distinct metered subexpressions. Some costs are intrinsic
 // to primitives, so certificate rows cannot be zipped with printed charges.
 // Validate both ends of each span against the exact bytes hidden up to that
@@ -247,7 +281,6 @@ function checkMeteredProjection(formal, body, prefix, requireMeter) {
   const text = formal.text.slice(prefix.length);
   const cuts = [];
   let cursor = 0, byte = prefix.length, hidden = 0;
-  const operand = "(?:0|[1-9][0-9]*|x(?:0|[1-9][0-9]*))";
   const payment = "(?:[0-9]+|exponent\\([0-9]+, " + operand + "\\)|memory\\([0-9]+, " +
     operand + ", " + operand + ", [0-9]+\\)|(?:ranges|reply_range|account_range)\\([0-9]+, " +
     operand + ", " + operand + ", " + operand + ", [0-9]+\\))";
@@ -258,7 +291,8 @@ function checkMeteredProjection(formal, body, prefix, requireMeter) {
   const reading = text.replace(annotation, (attribute, index) => {
     byte += encoder.encode(text.slice(cursor, index)).length;
     hidden += attribute.length;
-    cuts.push({start: byte, end: byte + attribute.length, hidden});
+    cuts.push({start: byte, end: byte + attribute.length, hidden,
+      fee: attribute.startsWith("@gas(") ? attribute.slice(5, -2) : null});
     byte += attribute.length;
     cursor = index + attribute.length;
     return "";
@@ -277,7 +311,7 @@ function checkMeteredProjection(formal, body, prefix, requireMeter) {
   };
   requireField(body.every(loc => project(loc.start) === loc.readingStart &&
     project(loc.end) === loc.readingEnd), "正式文本与阅读位置不一致。");
-  return new Map(cuts.map(cut => [cut.start, cut]));
+  return {project, cuts: new Map(cuts.map(cut => [cut.start, cut]))};
 }
 
 // Validate both projections before displaying either one. A nested interval
@@ -300,7 +334,247 @@ function projection(bytes, locations, start, end) {
     parent.children.push(child);
     stack.push(child);
   }
-  return {root, slice};
+  return {root, slice, boundary};
+}
+
+// Layouts are optional observations. Only enable links with intact ranges in
+// both renderings. Never derive a PC, a source occurrence or a name from them.
+function inferredLayouts({a, full, reading}, project) {
+  if (!Array.isArray(a.layouts)) return [];
+  const inside = (view, start, end) => nat(start) && nat(end) && start < end &&
+    end <= view.root.hi && view.boundary(start) && view.boundary(end);
+  const positioned = item => item && inside(full, item.start, item.end) &&
+    inside(reading, item.readingStart, item.readingEnd) &&
+    project(item.start) === item.readingStart && project(item.end) === item.readingEnd &&
+    full.slice(item.start, item.end) === reading.slice(item.readingStart, item.readingEnd);
+  const optional = n => n == null || nat(n);
+  const field = f => f && nat(f.offset) && typeof f.candidate === "string" &&
+    optional(f.local) && optional(f.bits);
+  const param = p => positioned(p) && field(p) && nat(p.word) && p.offset === 4 + p.word * 32 &&
+    ["word", "array", "bytes", "tuple", "unknown"].includes(p.kind) &&
+    optional(p.base) && optional(p.length) && optional(p.stride) &&
+    Array.isArray(p.fields) && p.fields.every(field) && Array.isArray(p.evidence) &&
+    p.evidence.every(e => typeof e === "string");
+  return a.layouts.filter(f => positioned(f) && typeof f.selector === "string" &&
+    /^0x[0-9a-f]{8}$/.test(f.selector) && Array.isArray(f.params) && f.params.every(param));
+}
+
+// Descend through the same disjoint sibling ranges used by renderFormal.
+// Between two children the renderer appends a single text node. Only that
+// node's prefix needs to be converted from UTF-8 bytes to a DOM character count.
+function layoutRange(view, code, elements, start, end) {
+  function point(offset, last) {
+    const byte = last ? offset - 1 : offset;
+    let span = view.root;
+    while (true) {
+      const children = span.children;
+      let lo = 0, hi = children.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (children[mid].hi <= byte) lo = mid + 1; else hi = mid;
+      }
+      if (children[lo]?.lo <= byte) {
+        span = children[lo];
+        continue;
+      }
+      const prev = children[lo - 1];
+      const node = prev ? elements.get(prev.loc.id).nextSibling :
+        (span.loc ? elements.get(span.loc.id) : code).firstChild;
+      return [node, view.slice(prev?.hi ?? span.lo, offset).length];
+    }
+  }
+  const target = new Range();
+  target.setStart(...point(start, false));
+  target.setEnd(...point(end, true));
+  return target;
+}
+
+const abiEvidence = {
+  head: "读头部", mask: "掩码", boolean: "布尔检查", base: "动态偏移",
+  length: "读长度", bounds: "边界检查", copy: "复制", index: "索引",
+  fields: "固定字段偏移", conflict: "证据冲突"
+};
+
+// A signature is an independent dictionary hint. Only align one-word heads
+// with a complete, ordered set of observed reads. Fixed arrays and tuples
+// can span multiple words, so never infer a slot index by splitting them.
+function signatureTypes(signature, params) {
+  const args = signature.slice(signature.indexOf("(") + 1, -1);
+  if (/[()]|\[\d|\]\[/.test(args)) return null;
+  const types = args ? args.split(",") : [];
+  if (types.length !== params.length) return null;
+  const compatible = params.every((p, i) => {
+    if (p.word !== i || p.offset !== 4 + 32 * i || !p.evidence.includes("head") ||
+        p.evidence.includes("conflict") || p.fields.length) return false;
+    const type = types[i];
+    if (p.kind === "bytes") return type === "bytes" && p.candidate === "bytes" && p.stride === 1;
+    const array = type.endsWith("[]");
+    if (array ? p.kind !== "array" || p.stride !== 32 :
+        p.kind !== "word" || p.base != null || p.length != null || p.stride != null) return false;
+    const base = array ? type.slice(0, -2) : type;
+    const integer = /^u?int([1-9]\d{0,2})$/.exec(base);
+    const width = integer ? Number(integer[1]) : base === "address" ? 160 : null;
+    if (width == null ? !/^(?:bool|bytes(?:[1-9]|[12]\d|3[0-2]))$/.test(base) :
+        width > 256 || width % 8 !== 0) return false;
+    if ((p.bits != null && p.bits !== width) || (p.evidence.includes("boolean") && base !== "bool")) return false;
+    return p.candidate === type || p.candidate === (array ? "unknown[]" : "unknown");
+  });
+  return compatible ? types : null;
+}
+
+function resetLayouts() {
+  CSS.highlights?.delete("abi-target");
+  $("abi-layouts").hidden = $("toggle-abi").hidden = true;
+  $("toggle-abi").setAttribute("aria-expanded", "false");
+  $("toggle-abi").onclick = $("abi-jump").onclick = $("abi-selector").onchange = null;
+  $("abi-jump").removeAttribute("aria-current");
+  $("abi-selector").replaceChildren();
+  $("abi-signatures").replaceChildren();
+  $("abi-rows").replaceChildren();
+}
+
+function mountLayouts(model, elements, isFull, termHelp, signal) {
+  const {layouts} = model;
+  if (!layouts?.length) return;
+  const panel = $("abi-layouts"), toggle = $("toggle-abi"), code = $("formal-code");
+  const selector = $("abi-selector"), jump = $("abi-jump"), rows = $("abi-rows");
+  toggle.hidden = false;
+  toggle.setAttribute("aria-label", "推断的 ABI 布局，共 " + layouts.length + " 个选择器");
+  $("abi-count").textContent = "(" + layouts.length + ")";
+  for (const layout of layouts) selector.append(new Option(layout.selector, layout.selector));
+  let active;
+  const signatures = new Map();
+  const typeCells = [];
+  let requested = false;
+
+  function showSignatures() {
+    const layout = layouts[selector.selectedIndex];
+    const candidates = signatures.get(layout.selector);
+    const info = $("abi-signatures");
+    for (const cell of typeCells) cell.querySelector(".abi-suggestion")?.remove();
+    info.replaceChildren();
+    if (candidates === undefined) info.textContent = "正在查询签名字典…";
+    else if (candidates === null) info.textContent = "签名字典暂不可用，仅显示代码推断。";
+    else if (candidates.length) {
+      const types = candidates.length === 1 ? signatureTypes(candidates[0], layout.params) : null;
+      info.textContent = candidates.length > 1 ? "签名字典命中多个候选，选择器碰撞，未补全类型。" :
+        types ? "本地签名字典候选 · Keccak 前 4 字节匹配，仍可能碰撞" :
+          "签名字典候选 · 选择器可能碰撞，类型或布局无法对应，未补全类型。";
+      for (const signature of candidates) info.append(element("code", "", signature));
+      types?.forEach((type, i) => {
+        if (layout.params[i].candidate !== type)
+          typeCells[i].append(element("small", "abi-suggestion", "字典建议 " + type));
+      });
+    }
+  }
+
+  async function lookupSignatures() {
+    const keys = [...new Set(layouts.map(layout => layout.selector))];
+    for (let first = 0; first < keys.length; first += 64) {
+      const batch = keys.slice(first, first + 64);
+      try {
+        const response = await fetch("/api/signatures?selectors=" + batch.join(","),
+          {signal, mode: "same-origin", redirect: "error"});
+        if (!response.ok) throw new Error("signature lookup failed");
+        const result = await response.json();
+        for (const key of batch) {
+          const entries = result[key] ?? [];
+          const valid = Array.isArray(entries) && entries.every(s =>
+            typeof s === "string" && /^[A-Za-z_$][\w$]*\([\w$()[\],]*\)$/.test(s));
+          signatures.set(key, valid ? [...new Set(entries)] : null);
+        }
+      } catch {
+        for (const key of batch) signatures.set(key, null);
+      }
+      if (signal.aborted) return;
+      for (const option of selector.options) {
+        const list = signatures.get(option.value);
+        if (list?.length) option.textContent = option.value + " · " +
+          (list.length === 1 ? list[0].split("(")[0] + "（候选）" : list.length + " 个候选");
+      }
+      showSignatures();
+    }
+  }
+
+  function clear() {
+    active?.button.removeAttribute("aria-current");
+    active = null;
+    CSS.highlights?.delete("abi-target");
+  }
+
+  function locate(item, button) {
+    termHelp.close();
+    clear();
+    active = {item, button};
+    button.setAttribute("aria-current", "true");
+    const target = isFull() ? layoutRange(model.full, code, elements, item.start, item.end) :
+      layoutRange(model.reading, code, elements, item.readingStart, item.readingEnd);
+    if (CSS.highlights) CSS.highlights.set("abi-target", new Highlight(target));
+    code.scrollTop += target.getBoundingClientRect().top - code.getBoundingClientRect().top -
+      code.clientHeight / 3;
+    $("formal-panel").scrollIntoView({block: "nearest"});
+  }
+
+  function showParams() {
+    const layout = layouts[selector.selectedIndex];
+    rows.replaceChildren();
+    typeCells.length = 0;
+    $("abi-params").scrollTop = 0;
+    $("abi-words").textContent = "(" + layout.params.length + ")";
+    $("abi-empty").hidden = !!layout.params.length;
+    rows.closest("table").hidden = !layout.params.length;
+    for (const p of layout.params) {
+      const row = element("tr");
+      const key = element("th");
+      key.scope = "row";
+      const link = button("arg" + p.word + " ↗", "", () => locate(p, link));
+      link.title = "定位参数读取";
+      link.setAttribute("aria-controls", "formal-code");
+      key.append(link, element("small", "", "+" + p.offset + (p.local == null ? "" : " · x" + p.local)));
+      const type = element("td");
+      typeCells.push(type);
+      type.append(element("code", "", p.candidate));
+      const shape = p.kind === "array" ? "数组" : p.kind === "tuple" ? "元组 / 结构体" :
+        p.kind === "bytes" ? "字节串" : "";
+      if (shape) type.append(element("small", "", shape));
+      const clues = p.evidence.filter(e => Object.hasOwn(abiEvidence, e)).map(e =>
+        e === "mask" && p.bits != null ? p.bits + " 位掩码" : abiEvidence[e]);
+      const evidence = element("td", "", clues.join("、") || "—");
+      const attrs = [];
+      if (p.base != null) attrs.push("起点 x" + p.base);
+      if (p.length != null) attrs.push("长度 x" + p.length);
+      if (p.stride != null) attrs.push("步长 " + p.stride + " 字节");
+      if (attrs.length) evidence.append(element("small", "", attrs.join(" · ")));
+      row.append(key, type, evidence);
+      rows.append(row);
+      for (const f of p.fields) {
+        const field = element("tr");
+        const candidate = element("td");
+        candidate.append(element("code", "", f.candidate));
+        const base = p.base == null ? "起点" : "x" + p.base;
+        let info = base + " + " + f.offset;
+        if (f.local != null) info += " → x" + f.local;
+        if (f.bits != null) info += " · " + f.bits + " 位";
+        field.append(element("th", "", "↳ 字段"), candidate, element("td", "", info));
+        rows.append(field);
+      }
+    }
+    showSignatures();
+  }
+
+  jump.onclick = () => locate(layouts[selector.selectedIndex], jump);
+  selector.onchange = () => { showParams(); locate(layouts[selector.selectedIndex], jump); };
+  toggle.onclick = () => {
+    termHelp.close();
+    panel.hidden = !panel.hidden;
+    toggle.setAttribute("aria-expanded", String(!panel.hidden));
+    if (!panel.hidden && !requested) {
+      requested = true;
+      showParams();
+      lookupSignatures();
+    }
+  };
+  return {clear, restore() { if (active) locate(active.item, active.button); }};
 }
 
 function saveFile(name, mime, text) {
@@ -325,7 +599,7 @@ async function readEnvelope(response) {
   return {artifact: body.artifact, analysisMs: body.analysisMs, wire: raw.slice(prefix[0].length, -1)};
 }
 
-function mountArtifact(model, wire, elapsed, expected) {
+function mountArtifact(model, wire, elapsed, expected, termHelp, signal) {
   const {a, sites, hir, byPC, byHIR, pcIndex, occurrences} = model;
   const formal = a.formal;
   const certified = formal.status === "certified";
@@ -356,6 +630,7 @@ function mountArtifact(model, wire, elapsed, expected) {
   $("download-text").onclick = certified ?
     () => saveFile(fileBase + ".evm", "text/plain;charset=utf-8", formal.text) : null;
   let expanded = false;
+  const layouts = mountLayouts(model, nodeElements, () => expanded, termHelp, signal);
 
   function placeOnPage(pc) {
     if (!pcIndex.has(pc)) return;
@@ -414,6 +689,7 @@ function mountArtifact(model, wire, elapsed, expected) {
   }
 
   function select(ids, revealHidden = true) {
+    if (revealHidden) layouts?.clear();
     selection = ids;
     // A hidden resource on its own must be revealed for reverse navigation.
     // When the instruction also contributes data, keep the reading visible
@@ -513,17 +789,30 @@ function mountArtifact(model, wire, elapsed, expected) {
     item.dataset.occurrence = loc.id;
     item.setAttribute("role", "button");
     item.tabIndex = 0;
-    item.title = roles[loc.role] + " · " + loc.id;
-    item.addEventListener("click", e => { e.stopPropagation(); forward(loc); });
-    item.addEventListener("keydown", e => {
-      if (e.key !== "Enter" && e.key !== " ") return;
-      e.preventDefault();
-      e.stopPropagation();
-      forward(loc);
-    });
+    item.setAttribute("aria-description", roles[loc.role] + " · " + loc.id);
     nodeElements.set(loc.id, item);
     return item;
   }
+
+  // Keep the innermost source occurrence as the click/Enter target. A text
+  // selection must survive the click fired at the end of a drag.
+  formalPane.onclick = e => {
+    const selected = window.getSelection();
+    if (!selected.isCollapsed && selected.containsNode(formalPane, true)) return;
+    const touch = e.pointerType === "touch" && termHelp.atPoint(e.clientX, e.clientY);
+    const item = e.target.closest(".occurrence");
+    if (item) forward(occurrences.get(item.dataset.occurrence));
+    // Source navigation can scroll the pane. Position the card afterwards.
+    if (touch) termHelp.show(touch);
+  };
+  formalPane.onkeydown = e => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const item = e.target.closest(".occurrence");
+    if (!item) return;
+    e.preventDefault();
+    termHelp.close();
+    forward(occurrences.get(item.dataset.occurrence));
+  };
 
   function appendGuard(diagnostic, {limit, short, long, selectors}) {
     const target = (test, pc) => button(test + " · PC " + pc, "link-chip",
@@ -546,6 +835,7 @@ function mountArtifact(model, wire, elapsed, expected) {
   }
 
   function renderFormal(full = false) {
+    termHelp.setVersion(certified ? a.versions.language : null);
     expanded = full;
     formalPane.replaceChildren();
     nodeElements.clear();
@@ -594,6 +884,7 @@ function mountArtifact(model, wire, elapsed, expected) {
     // Keep selected resource ids across a manual fold. The same items are
     // highlighted again on expansion without replaying a navigation event.
     select(selection, false);
+    layouts?.restore();
   };
   $("prev-page").onclick = () => { if (currentPage > 0) { currentPage--; renderPhysical(); } };
   $("next-page").onclick = () => { if (currentPage + 1 < totalPages) { currentPage++; renderPhysical(); } };
@@ -615,10 +906,12 @@ export function createExplorer(listing, showReader, suspendReader) {
   const panel = $("formal-panel");
   const placeholder = document.createElement("div");
   const code = $("formal-code");
+  const termHelp = createTermHelp(code);
   const dialog = $("formal-fullscreen");
   const fullscreen = $("toggle-fullscreen");
 
   function setFullscreen(open) {
+    termHelp.close();
     // Reuse the mapped nodes. Anchor the first visible text across line wrapping.
     const {left, top} = code.getBoundingClientRect();
     const caret = document.caretPositionFromPoint?.(left + 24, top + 24);
@@ -648,6 +941,9 @@ export function createExplorer(listing, showReader, suspendReader) {
   };
 
   function reset() {
+    resetLayouts();
+    termHelp.setVersion(null);
+    code.onclick = code.onkeydown = null;
     if (dialog.open) setFullscreen(false);
     controller?.abort();
     controller = null;
@@ -702,7 +998,7 @@ export function createExplorer(listing, showReader, suspendReader) {
       if (controller !== current) return;
       const model = inspectArtifact(envelope.artifact, expected);
       $("artifact-result").hidden = false;
-      mountArtifact(model, envelope.wire, envelope.analysisMs, expected);
+      mountArtifact(model, envelope.wire, envelope.analysisMs, expected, termHelp, current.signal);
       $("artifact-progress").textContent = "";
       $("artifact-title").focus({preventScroll: true});
       if (code.scrollHeight > code.clientHeight) $("artifact").scrollIntoView({block: "start"});
