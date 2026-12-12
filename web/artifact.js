@@ -1,5 +1,7 @@
 // A pinned artifact supplies every source location. The analysis views' SSA
 // labels, line numbers and symbol tooltips are never used as location hints.
+import {createTermHelp, revealText} from "./lang-help.js";
+
 const $ = id => document.getElementById(id);
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", {fatal: true});
@@ -7,7 +9,7 @@ const nat = n => Number.isSafeInteger(n) && n >= 0;
 const hexBytes = s => typeof s === "string" && /^0x(?:[0-9a-f]{2})*$/.test(s);
 const range = (a, b) => "[" + a + ", " + b + ")";
 const perPage = 96;
-const header = "evm-lang osaka message\n";
+const fileHeader = profile => "evm-lang osaka message " + profile + "\n";
 
 function requireField(condition, message) {
   if (!condition) throw new Error(message);
@@ -38,11 +40,15 @@ const kinds = {
   immediate: "立即数", zero: "零值来源", "memory-writer": "内存写入",
   "memory-reader": "内存读取", "memory-copy": "内存复制",
   "computed-value": "值计算", "stack-copy": "栈复制",
-  "stack-permutation": "栈重排", "memory-extent": "内存范围", keccak: "Keccak 运算"
+  "stack-permutation": "栈重排", "memory-extent": "内存范围", keccak: "Keccak 运算",
+  "byte-writer": "字节写入"
 };
 const reasonText = {
-  "truncated PUSH immediate": "PUSH 的立即数不完整",
-  "missing explicit terminal instruction": "缺少显式终止指令",
+  "operand stack underflow in effectful instruction": "带有可观察效果的指令缺少操作数",
+  "structured search work limit": "结构化分析达到搜索上限",
+  "structured instruction budget exhausted": "程序展开达到指令上限",
+  "unresolved jump destination": "无法确定跳转目标",
+  "candidate crosses an enclosing continuation": "多个控制流区域的出口重叠",
   "invalid or unavailable Osaka opcode": "该指令无效或不适用于 Osaka",
   "opcode outside certified fragment": "该指令尚未纳入正式文本证明范围",
   "instruction budget": "已达到证明生成的指令预算",
@@ -104,7 +110,9 @@ function checkGuardDiagnostic(guard, sites, pcIndex) {
 function inspectArtifact(a, expected) {
   requireField(a?.versions?.schema === "evm-decompiler-artifact" &&
     a.versions.producer === "lean-evm-decompiler" &&
-    a.versions.fork === "Osaka" && a.versions.profile === "unrestricted-message",
+    a.versions.fork === "Osaka" && a.versions.profile === expected.profile &&
+    a.versions.entryGasLimitExclusive === (expected.profile === "evm64" ? "18446744073709551616" : null) &&
+    a.versions.memoryEndLimitExclusive === (expected.profile === "evm64" ? "4398046511104" : null),
     "产物版本或执行上下文不兼容。");
   requireField(hexBytes(a.source) && a.source === expected.runtime && a.hir?.source === a.source &&
     /^0x[0-9a-f]{64}$/.test(a.sourceKeccak256) &&
@@ -137,6 +145,7 @@ function inspectArtifact(a, expected) {
     return model;
   }
   const cert = formal?.certificate;
+  const header = fileHeader(expected.profile);
   requireField(formal?.status === "certified" && typeof formal.text === "string" &&
     typeof formal.reading === "string" && formal.reading.length > 0 &&
     cert?.source === a.source && cert.fork === a.versions.fork && cert.profile === a.versions.profile &&
@@ -169,40 +178,62 @@ function inspectArtifact(a, expected) {
   const full = encoder.encode(formal.text);
   const visible = encoder.encode(formal.reading);
   const body = a.mapping.filter(loc => loc.role !== "resource");
-  requireField(body.some(loc => loc.role === "statement"), "缺少高级语句位置。");
+  // Falling off the image has no physical STOP byte. A sequence of pushes
+  // may have only resource links. A final value can also be unused.
+  const last = cert.rows.at(-1);
+  const implicitStop = cert.kind === "structured" && last?.pc + last?.width === inputSize &&
+    /(?:^|\n)stop$/.test(formal.reading) &&
+    a.mapping.some(loc => loc.step === cert.rows.length - 1);
+  requireField(body.some(loc => loc.role === "statement") || implicitStop, "缺少高级语句位置。");
+  let project;
   if (cert.kind === "guard") {
-    requireField(cert.rows[7]?.opcode === 0x57 && cert.rows[7].pc === sites[7]?.pc &&
-      model.resources.length === 0,
+    requireField(cert.rows[7]?.opcode === 0x57 && cert.rows[7].pc === sites[7]?.pc,
       "入口条件与证书行不一致。");
-    checkMeteredProjection(formal, body, header, true);
+    project = checkMeteredProjection(formal, body, header, true, visible).project;
+    checkFixedPrefix(formal, model.resources, visible.length, 4);
   } else if (cert.kind === "structured") {
     const prefix = header + '@code(hex"' + a.source.slice(2) + '")\n';
-    const cuts = checkMeteredProjection(formal, body, prefix, false);
+    const metered = checkMeteredProjection(formal, body, prefix, false, visible);
+    project = metered.project;
+    // Only the formal spans follow the order of the certificate steps.
+    // Adjacent charges can have equal or reversed anchors after inlining.
+    model.resources.sort((left, right) => left.step - right.step);
+    let previous;
     for (const loc of model.resources) {
       const r = cert.rows[loc.step];
-      const cut = cuts.get(loc.start - 5);
-      requireField(cut && nat(r.gas) && loc.end === loc.start + String(r.gas).length &&
-        formal.text.startsWith("@gas(" + r.gas + ") ", cut.start) &&
+      const cut = metered.cuts.get(loc.start - 5);
+      requireField(cut && loc.start === cut.start + 5 && loc.end === cut.end - 2 &&
+        structuredCharge(r, cut.fee) &&
+        nat(loc.readingStart) && loc.readingStart === cut.readingStart &&
+        nat(loc.readingEnd) && loc.readingStart < loc.readingEnd && loc.readingEnd <= visible.length &&
+        (!previous || (previous.step < loc.step && previous.end <= loc.start)) &&
         loc.origins.length === 1 && loc.origins[0].pc === r.pc && loc.origins[0].kind === "gas-checkpoint",
         "资源检查点与证书行不一致。");
+      previous = loc;
     }
   } else {
-    checkLinearProjection(formal, model.resources, body, visible.length);
+    const shift = checkFixedPrefix(formal, model.resources, visible.length, cert.rows.length);
+    project = position => position - shift;
+    requireField(formal.text.slice(shift) === formal.reading, "高级语言正文与正式文本不一致。");
+    requireField(body.every(loc =>
+      loc.start === shift + loc.readingStart && loc.end === shift + loc.readingEnd),
+      "正式文本与阅读位置不一致。");
   }
   model.full = projection(full, a.mapping, "start", "end");
   model.reading = projection(visible, body, "readingStart", "readingEnd");
+  model.layouts = inferredLayouts(model, project);
   return model;
 }
 
-// The straight-line producer emits an ordered list of fixed charges followed
-// by the terminal expression. Keep the one-to-one row and origin checks here.
-function checkLinearProjection(formal, resources, body, visibleLength) {
+// A closed path and the eliminated guard initializer both start with
+// individually mapped charges in a single canonical attribute.
+function checkFixedPrefix(formal, resources, visibleLength, count) {
   const cert = formal.certificate;
   const gasProblem = "资源检查点与证书行不一致。";
-  const prefix = header + "@gas(";
+  const prefix = fileHeader(cert.profile) + "@gas(";
   let pos = prefix.length;
   resources.sort((a, b) => a.step - b.step);
-  requireField(formal.text.startsWith(prefix) && resources.length === cert.rows.length,
+  requireField(formal.text.startsWith(prefix) && resources.length === count && count <= cert.rows.length,
     gasProblem);
   for (const [i, loc] of resources.entries()) {
     const row = cert.rows[i];
@@ -215,46 +246,183 @@ function checkLinearProjection(formal, resources, body, visibleLength) {
       loc.origins[0].kind === "gas-checkpoint" &&
       loc.readingStart === 0 && loc.readingEnd === visibleLength, gasProblem);
     pos = loc.end;
-    if (i + 1 < cert.rows.length) {
+    if (i + 1 < count) {
       requireField(formal.text.startsWith(", ", pos), gasProblem);
       pos += 2;
     }
   }
-  requireField(formal.text.slice(pos) === ") " + formal.reading,
-    "高级语言正文与正式文本不一致。");
-  const shift = pos + 2;
-  requireField(body.every(loc =>
-    loc.start === shift + loc.readingStart && loc.end === shift + loc.readingEnd),
-    "正式文本与阅读位置不一致。");
+  requireField(formal.text.startsWith(") ", pos), gasProblem);
+  return pos + 2;
+}
+
+const operand = "(?:0|[1-9][0-9]*|x(?:0|[1-9][0-9]*))";
+const memoryCharge = new RegExp("^memory\\(3, (" + operand + "), (" + operand + "), ([03])\\)$");
+
+// A forwarded memory operation still pays its expansion fee. The certificate
+// records base gas, while the mapped lexeme covers the entire memory(...).
+function structuredCharge(row, fee) {
+  if (!nat(row.gas)) return false;
+  if (![0x39, 0x51, 0x52].includes(row.opcode)) return fee === String(row.gas);
+  const match = memoryCharge.exec(fee);
+  const word = s => s.startsWith("x") || (s.length <= 78 && BigInt(s) < 2n ** 256n);
+  if (!match || row.width !== 1 || row.gas !== 3 || !word(match[1])) return false;
+  // CODECOPY copies a variable byte count at 3 gas per word. MLOAD and
+  // MSTORE always cover one word, with no additional copy charge.
+  return row.opcode === 0x39 ? word(match[2]) && match[3] === "3" :
+    match[2] === "32" && match[3] === "0";
+}
+
+// A frame names the stages used to build a single Error(string) payload.
+// The copy form skips @delta. ASCII literals exclude quotes, @ and escapes.
+const errorFrame = new RegExp(
+  String.raw`@frame\(x(?:0|[1-9]\d*)\) (?<roles>@base @arg @size @data @reload (?<delta>@delta )?@length )` +
+  String.raw`revert (?<payload>abi\.error_(?<kind>words|copy)\(buffer, ` +
+  String.raw`(?:ascii"[\x20-\x21\x23-\x3f\x41-\x5b\x5d-\x7e]*"|hex"(?:[\da-f]{2})*")\))(?=;|\n|$)`, "y");
+
+// Inline definitions move text, so a cumulative shift no longer suffices.
+// Resolve a group of adjacent definitions and its first visible line at a
+// time. Each use consumes an earlier definition once. No cycles or repeated
+// expansion, even for an untrusted document or a very deep chain of aliases.
+function compactProjection(text, expected, conflict, markers, frames) {
+  const bytes = encoder.encode(text);
+  const positions = new Uint32Array(bytes.length + 1);
+  let cursor = 0, output = 0, unit = 0, byte = 0;
+  // The codec normally emits ASCII. On non-ASCII input, convert boundaries
+  // as the scanner encounters them in source order, before rearranging them.
+  function offset(i) {
+    if (text.length === bytes.length) return i;
+    byte += encoder.encode(text.slice(unit, i)).length;
+    unit = i;
+    return byte;
+  }
+  const literal = (start, end) => ({lo: offset(start), hi: offset(end)});
+  function copy({lo, hi}) {
+    // Zero is reserved for the interiors of erased markers. Empty fragments
+    // on either side of a use still record its two exact boundary positions.
+    positions[lo] = output + 1;
+    for (let i = lo; i < hi; i++) {
+      if (bytes[i] !== expected[output]) throw new Error(conflict);
+      output++;
+      positions[i + 1] = output + 1;
+    }
+  }
+
+  const definition = /(@inline (x(?:0|[1-9]\d*)) = )([^;"\r\n]+);\n */y;
+  const token = /"[^"\n]*"|(?<![\w.])@use\((x(?:0|[1-9]\d*))\)(?![\w.])|@|\bx\d+\b|[;{}]/g;
+  const pending = new Map(), names = new Set();
+  function expression(start, end) {
+    const pieces = [];
+    let from = start;
+    for (const match of text.slice(start, end).matchAll(token)) {
+      if (match[0].startsWith('"')) continue;
+      if (match[1]) {
+        const value = pending.get(match[1]);
+        requireField(value, conflict);
+        pending.delete(match[1]);
+        const at = start + match.index;
+        pieces.push(literal(from, at), value);
+        from = at + match[0].length;
+      } else {
+        requireField(match[0] !== "@" && !names.has(match[0]), conflict);
+        if (/[;{}]/.test(match[0])) requireField(!pending.size, conflict);
+      }
+    }
+    pieces.push(literal(from, end));
+    return pieces;
+  }
+
+  while (cursor < text.length) {
+    const at = text.indexOf("@", cursor);
+    if (at < 0) break;
+    requireField(/^ *$/.test(text.slice(text.lastIndexOf("\n", at) + 1, at)), conflict);
+    copy(literal(cursor, at));
+    cursor = at;
+    if (text.startsWith("@frame(", at)) {
+      errorFrame.lastIndex = at;
+      const frame = errorFrame.exec(text)?.groups;
+      requireField(frame && !!frame.delta === (frame.kind === "words"), conflict);
+      const first = offset(at);
+      const payload = output + "revert ".length;
+      cursor = errorFrame.lastIndex - frame.payload.length - "revert ".length;
+      let start = cursor - frame.roles.length;
+      for (const word of frame.roles.trimEnd().split(" ")) {
+        const {lo, hi} = literal(start, start + word.length);
+        positions[lo] = payload + 1;
+        positions[hi] = payload + frame.payload.length + 1;
+        markers.set(lo, hi);
+        markers.set(hi, lo);
+        start += word.length + 1;
+      }
+      const revert = offset(cursor);
+      frames.push({first, revert, end: revert + "revert ".length + frame.payload.length});
+      continue; // Copy the visible revert and payload as ordinary text.
+    }
+    do {
+      definition.lastIndex = cursor;
+      const binding = definition.exec(text);
+      requireField(binding && !names.has(binding[2]) && binding[3] === binding[3].trim(), conflict);
+      positions[offset(cursor)] = output + 1;
+      const start = cursor + binding[1].length;
+      names.add(binding[2]);
+      pending.set(binding[2], expression(start, start + binding[3].length));
+      cursor = definition.lastIndex;
+    } while (text.startsWith("@inline ", cursor));
+    const newline = text.indexOf("\n", cursor);
+    const end = newline < 0 ? text.length : newline;
+    const stack = expression(cursor, end);
+    requireField(!pending.size, conflict);
+    names.clear();
+    stack.reverse();
+    while (stack.length) {
+      const piece = stack.pop();
+      if (!Array.isArray(piece)) copy(piece);
+      else for (let i = piece.length - 1; i >= 0; i--) stack.push(piece[i]);
+    }
+    cursor = end;
+  }
+  copy(literal(cursor, text.length));
+  requireField(output === expected.length, conflict);
+  return position => positions[position] ? positions[position] - 1 : null;
 }
 
 // Branches have distinct metered subexpressions. Some costs are intrinsic
 // to primitives, so certificate rows cannot be zipped with printed charges.
 // Validate both ends of each span against the exact bytes hidden up to that
 // point. Comparing just the span text would confuse two identical arms.
-function checkMeteredProjection(formal, body, prefix, requireMeter) {
+function checkMeteredProjection(formal, body, prefix, requireMeter, visible) {
   const conflict = "高级语言正文与正式文本不一致。";
   requireField(formal.text.startsWith(prefix), conflict);
   const text = formal.text.slice(prefix.length);
   const cuts = [];
   let cursor = 0, byte = prefix.length, hidden = 0;
-  const operand = "(?:0|[1-9][0-9]*|x(?:0|[1-9][0-9]*))";
   const payment = "(?:[0-9]+|exponent\\([0-9]+, " + operand + "\\)|memory\\([0-9]+, " +
-    operand + ", " + operand + ", [0-9]+\\))";
+    operand + ", " + operand + ", [0-9]+\\)|(?:ranges|reply_range|account_range)\\([0-9]+, " +
+    operand + ", " + operand + ", " + operand + ", [0-9]+\\))";
   const meter = "@gas\\(" + payment + "(?:, " + payment + ")*\\) ";
   // The canonical codec hides unit and never return types on loops and functions.
   const result = "(?:(?<=\\bloop)|(?<=^fn f[0-9]+\\([^\\n()]*\\))) -> (?:never|unit)(?= \\{)";
-  const annotation = new RegExp(requireMeter ? meter : meter + "|" + result, "gm");
-  const reading = text.replace(annotation, (attribute, index) => {
-    byte += encoder.encode(text.slice(cursor, index)).length;
+  // Quoted bytes may themselves spell a loop annotation.
+  const annotation = new RegExp('"[^"\\n]*"|' + (requireMeter ? meter : meter + "|" + result), "gm");
+  const ascii = !/[^\x00-\x7f]/.test(text);
+  const unmetered = text.replace(annotation, (attribute, index) => {
+    if (attribute.startsWith('"')) {
+      requireField(!attribute.includes("@"), conflict);
+      return attribute;
+    }
+    byte += ascii ? index - cursor : encoder.encode(text.slice(cursor, index)).length;
     hidden += attribute.length;
-    cuts.push({start: byte, end: byte + attribute.length, hidden});
+    cuts.push({start: byte, end: byte + attribute.length, hidden,
+      fee: attribute.startsWith("@gas(") ? attribute.slice(5, -2) : null});
     byte += attribute.length;
     cursor = index + attribute.length;
     return "";
   });
-  requireField((!requireMeter || cuts.length > 0) && !reading.includes("@gas") && reading === formal.reading, conflict);
-  const project = position => {
+  requireField(!requireMeter || cuts.length > 0, conflict);
+  let expand = position => position;
+  const markers = new Map(), frames = [];
+  if (unmetered.includes("@")) expand = compactProjection(unmetered, visible, conflict, markers, frames);
+  else requireField(unmetered === formal.reading, conflict);
+  const strip = position => {
     if (!nat(position) || position < prefix.length) return null;
     let lo = 0, hi = cuts.length;
     while (lo < hi) {
@@ -265,9 +433,31 @@ function checkMeteredProjection(formal, body, prefix, requireMeter) {
     if (cut && position < cut.end) return null;
     return position - prefix.length - (cut?.hidden || 0);
   };
-  requireField(body.every(loc => project(loc.start) === loc.readingStart &&
-    project(loc.end) === loc.readingEnd), "正式文本与阅读位置不一致。");
-  return new Map(cuts.map(cut => [cut.start, cut]));
+  requireField(body.every(loc => {
+    const start = strip(loc.start), end = strip(loc.end);
+    if (start == null || end == null) return false;
+    // Shared payload coordinates must not authorize a span over several
+    // markers or a marker together with one of its invisible fees.
+    if (markers.has(start) || markers.has(end)) {
+      if (loc.role !== "value" || markers.get(start) !== end || loc.end - loc.start !== end - start)
+        return false;
+    }
+    return expand(start) === loc.readingStart && expand(end) === loc.readingEnd;
+  }), "正式文本与阅读位置不一致。");
+  const charges = new Map();
+  let i = 0;
+  for (const cut of cuts) {
+    const at = cut.end - prefix.length - cut.hidden;
+    while (i < frames.length && frames[i].end <= at) i++;
+    const frame = frames[i];
+    // Within a frame charges may appear only before a role or the exit.
+    if (frame && at > frame.first && at !== frame.revert)
+      requireField(markers.get(at) > at, conflict);
+    cut.readingStart = expand(at);
+    requireField(cut.readingStart != null, conflict);
+    charges.set(cut.start, cut);
+  }
+  return {project: position => expand(strip(position)), cuts: charges};
 }
 
 // Validate both projections before displaying either one. A nested interval
@@ -290,7 +480,272 @@ function projection(bytes, locations, start, end) {
     parent.children.push(child);
     stack.push(child);
   }
-  return {root, slice};
+  return {root, slice, boundary};
+}
+
+// Layouts are optional observations. Only enable links with intact ranges in
+// both renderings. Never derive a PC, a source occurrence or a name from them.
+function inferredLayouts({a, full, reading}, project) {
+  if (!Array.isArray(a.layouts)) return [];
+  const inside = (view, start, end) => nat(start) && nat(end) && start < end &&
+    end <= view.root.hi && view.boundary(start) && view.boundary(end);
+  const positioned = item => {
+    if (!item || !inside(full, item.start, item.end) || !inside(reading, item.readingStart, item.readingEnd) ||
+        project(item.start) !== item.readingStart || project(item.end) !== item.readingEnd) return false;
+    // A condition may contain @use. The expanded bytes have already been
+    // compared and its two endpoints checked against this exact occurrence.
+    const source = full.slice(item.start, item.end);
+    return /@(?:use\(|inline )/.test(source) || source === reading.slice(item.readingStart, item.readingEnd);
+  };
+  const optional = n => n == null || nat(n);
+  const field = f => f && nat(f.offset) && typeof f.candidate === "string" &&
+    optional(f.local) && optional(f.bits);
+  const param = p => positioned(p) && field(p) && nat(p.word) && p.offset === 4 + p.word * 32 &&
+    ["word", "array", "bytes", "tuple", "unknown"].includes(p.kind) &&
+    optional(p.base) && optional(p.length) && optional(p.stride) &&
+    Array.isArray(p.fields) && p.fields.every(field) && Array.isArray(p.evidence) &&
+    p.evidence.every(e => typeof e === "string");
+  return a.layouts.filter(f => positioned(f) && typeof f.selector === "string" &&
+    /^0x[0-9a-f]{8}$/.test(f.selector) && Array.isArray(f.params) && f.params.every(param));
+}
+
+// Descend through the same disjoint sibling ranges used by renderFormal.
+// Between two children the renderer appends a single text node. Only that
+// node's prefix needs to be converted from UTF-8 bytes to a DOM character count.
+function layoutRange(view, code, elements, start, end) {
+  function point(offset, last) {
+    const byte = last ? offset - 1 : offset;
+    let span = view.root;
+    while (true) {
+      const children = span.children;
+      let lo = 0, hi = children.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (children[mid].hi <= byte) lo = mid + 1; else hi = mid;
+      }
+      if (children[lo]?.lo <= byte) {
+        span = children[lo];
+        continue;
+      }
+      const prev = children[lo - 1];
+      const node = prev ? elements.get(prev.loc.id).nextSibling :
+        (span.loc ? elements.get(span.loc.id) : code).firstChild;
+      return [node, view.slice(prev?.hi ?? span.lo, offset).length];
+    }
+  }
+  const target = new Range();
+  target.setStart(...point(start, false));
+  target.setEnd(...point(end, true));
+  return target;
+}
+
+const abiEvidence = {
+  head: "读头部", mask: "掩码", boolean: "布尔检查", base: "动态偏移",
+  length: "读长度", bounds: "边界检查", copy: "复制", index: "索引",
+  fields: "固定字段偏移", conflict: "证据冲突"
+};
+
+// A signature is an independent dictionary hint. Only align one-word heads
+// with a complete, ordered set of observed reads. Fixed arrays and tuples
+// can span multiple words, so never infer a slot index by splitting them.
+function signatureTypes(signature, params) {
+  const args = signature.slice(signature.indexOf("(") + 1, -1);
+  if (/[()]|\[\d|\]\[/.test(args)) return null;
+  const types = args ? args.split(",") : [];
+  if (types.length !== params.length) return null;
+  const compatible = params.every((p, i) => {
+    if (p.word !== i || p.offset !== 4 + 32 * i || !p.evidence.includes("head") ||
+        p.evidence.includes("conflict") || p.fields.length) return false;
+    const type = types[i];
+    if (p.kind === "bytes") return type === "bytes" && p.candidate === "bytes" && p.stride === 1;
+    const array = type.endsWith("[]");
+    if (array ? p.kind !== "array" || p.stride !== 32 :
+        p.kind !== "word" || p.base != null || p.length != null || p.stride != null) return false;
+    const base = array ? type.slice(0, -2) : type;
+    const integer = /^u?int([1-9]\d{0,2})$/.exec(base);
+    const width = integer ? Number(integer[1]) : base === "address" ? 160 : null;
+    if (width == null ? !/^(?:bool|bytes(?:[1-9]|[12]\d|3[0-2]))$/.test(base) :
+        width > 256 || width % 8 !== 0) return false;
+    if ((p.bits != null && p.bits !== width) || (p.evidence.includes("boolean") && base !== "bool")) return false;
+    return p.candidate === type || p.candidate === (array ? "unknown[]" : "unknown");
+  });
+  return compatible ? types : null;
+}
+
+function resetLayouts() {
+  CSS.highlights?.delete("abi-target");
+  $("abi-layouts").hidden = $("toggle-abi").hidden = true;
+  $("toggle-abi").setAttribute("aria-expanded", "false");
+  $("toggle-abi").onclick = $("abi-jump").onclick = $("abi-selector").onchange = null;
+  $("abi-jump").removeAttribute("aria-current");
+  $("abi-selector").replaceChildren();
+  $("abi-signatures").replaceChildren();
+  $("abi-rows").replaceChildren();
+}
+
+// The two inspectors share the available height. Neither covers the code.
+function showSource(open) {
+  if (open) {
+    $("abi-layouts").hidden = true;
+    $("toggle-abi").setAttribute("aria-expanded", "false");
+  }
+  $("source-panel").hidden = !open;
+  $("toggle-source").setAttribute("aria-expanded", String(open));
+}
+
+function mountLayouts(model, elements, isFull, termHelp, signal) {
+  const {layouts} = model;
+  if (!layouts?.length) return;
+  const panel = $("abi-layouts"), toggle = $("toggle-abi"), code = $("formal-code");
+  const selector = $("abi-selector"), jump = $("abi-jump"), rows = $("abi-rows");
+  toggle.hidden = false;
+  toggle.setAttribute("aria-label", "推断的 ABI 布局，共 " + layouts.length + " 个选择器");
+  $("abi-count").textContent = "(" + layouts.length + ")";
+  for (const layout of layouts) selector.append(new Option(layout.selector, layout.selector));
+  let active;
+  const signatures = new Map();
+  const typeCells = [];
+  let requested = false;
+
+  function showSignatures() {
+    const layout = layouts[selector.selectedIndex];
+    const candidates = signatures.get(layout.selector);
+    const info = $("abi-signatures");
+    for (const cell of typeCells) cell.querySelector(".abi-suggestion")?.remove();
+    info.replaceChildren();
+    if (candidates === undefined) info.textContent = "正在查询签名字典…";
+    else if (candidates === null) info.textContent = "签名字典暂不可用，仅显示代码推断。";
+    else if (candidates.length) {
+      const types = candidates.length === 1 ? signatureTypes(candidates[0], layout.params) : null;
+      info.textContent = candidates.length > 1 ? "签名字典命中多个候选，选择器碰撞，未补全类型。" :
+        types ? "本地签名字典候选 · Keccak 前 4 字节匹配，仍可能碰撞" :
+          "签名字典候选 · 选择器可能碰撞，类型或布局无法对应，未补全类型。";
+      for (const signature of candidates) info.append(element("code", "", signature));
+      types?.forEach((type, i) => {
+        if (layout.params[i].candidate !== type)
+          typeCells[i].append(element("small", "abi-suggestion", "字典建议 " + type));
+      });
+    }
+  }
+
+  async function lookupSignatures() {
+    const keys = [...new Set(layouts.map(layout => layout.selector))];
+    for (let first = 0; first < keys.length; first += 64) {
+      const batch = keys.slice(first, first + 64);
+      try {
+        const response = await fetch("/api/signatures?selectors=" + batch.join(","),
+          {signal, mode: "same-origin", redirect: "error"});
+        if (!response.ok) throw new Error("signature lookup failed");
+        const result = await response.json();
+        for (const key of batch) {
+          const entries = result[key] ?? [];
+          const valid = Array.isArray(entries) && entries.every(s =>
+            typeof s === "string" && /^[A-Za-z_$][\w$]*\([\w$()[\],]*\)$/.test(s));
+          signatures.set(key, valid ? [...new Set(entries)] : null);
+        }
+      } catch {
+        for (const key of batch) signatures.set(key, null);
+      }
+      if (signal.aborted) return;
+      for (const option of selector.options) {
+        const list = signatures.get(option.value);
+        if (list?.length) option.textContent = option.value + " · " +
+          (list.length === 1 ? list[0].split("(")[0] + "（候选）" : list.length + " 个候选");
+      }
+      showSignatures();
+    }
+  }
+
+  function clear() {
+    active?.button.removeAttribute("aria-current");
+    active = null;
+    CSS.highlights?.delete("abi-target");
+  }
+
+  function locate(item, button, navigate = true) {
+    termHelp.close();
+    clear();
+    button.setAttribute("aria-current", "true");
+    const target = isFull() ? layoutRange(model.full, code, elements, item.start, item.end) :
+      layoutRange(model.reading, code, elements, item.readingStart, item.readingEnd);
+    active = {item, button, target};
+    if (CSS.highlights) CSS.highlights.set("abi-target", new Highlight(target));
+    if (!navigate) return;
+    revealText(code, target.getClientRects()[0], true);
+    $("formal-panel").scrollIntoView({block: "nearest"});
+  }
+
+  function showParams() {
+    const layout = layouts[selector.selectedIndex];
+    rows.replaceChildren();
+    typeCells.length = 0;
+    $("abi-params").scrollTop = 0;
+    $("abi-words").textContent = "(" + layout.params.length + ")";
+    $("abi-empty").hidden = !!layout.params.length;
+    rows.closest("table").hidden = !layout.params.length;
+    for (const p of layout.params) {
+      const row = element("tr");
+      const key = element("th");
+      key.scope = "row";
+      const link = button("arg" + p.word + " ↗", "", () => locate(p, link));
+      link.title = "定位参数读取";
+      link.setAttribute("aria-controls", "formal-code");
+      key.append(link, element("small", "", "+" + p.offset + (p.local == null ? "" : " · x" + p.local)));
+      const type = element("td");
+      typeCells.push(type);
+      type.append(element("code", "", p.candidate));
+      const shape = p.kind === "array" ? "数组" : p.kind === "tuple" ? "元组 / 结构体" :
+        p.kind === "bytes" ? "字节串" : "";
+      if (shape) type.append(element("small", "", shape));
+      const clues = p.evidence.filter(e => Object.hasOwn(abiEvidence, e)).map(e =>
+        e === "mask" && p.bits != null ? p.bits + " 位掩码" : abiEvidence[e]);
+      const evidence = element("td", "", clues.join("、") || "—");
+      const attrs = [];
+      if (p.base != null) attrs.push("起点 x" + p.base);
+      if (p.length != null) attrs.push("长度 x" + p.length);
+      if (p.stride != null) attrs.push("步长 " + p.stride + " 字节");
+      if (attrs.length) evidence.append(element("small", "", attrs.join(" · ")));
+      row.append(key, type, evidence);
+      rows.append(row);
+      for (const f of p.fields) {
+        const field = element("tr");
+        const candidate = element("td");
+        candidate.append(element("code", "", f.candidate));
+        const base = p.base == null ? "起点" : "x" + p.base;
+        let info = base + " + " + f.offset;
+        if (f.local != null) info += " → x" + f.local;
+        if (f.bits != null) info += " · " + f.bits + " 位";
+        field.append(element("th", "", "↳ 字段"), candidate, element("td", "", info));
+        rows.append(field);
+      }
+    }
+    showSignatures();
+  }
+
+  jump.onclick = () => locate(layouts[selector.selectedIndex], jump);
+  selector.onchange = () => { showParams(); locate(layouts[selector.selectedIndex], jump); };
+  toggle.onclick = () => {
+    termHelp.close();
+    panel.hidden = !panel.hidden;
+    toggle.setAttribute("aria-expanded", String(!panel.hidden));
+    if (!panel.hidden) showSource(false);
+    if (!panel.hidden && !requested) {
+      requested = true;
+      showParams();
+      lookupSignatures();
+    }
+  };
+  // Rebuild the highlight on a projection change without jumping back to
+  // an old ABI target when the reader has since scrolled elsewhere.
+  function remember() {
+    if (!active) return;
+    const {item, button, target} = active;
+    const pane = code.getBoundingClientRect(), rect = target.getClientRects()[0];
+    const visible = rect && rect.top < pane.bottom && rect.bottom > pane.top &&
+      rect.left < pane.right && rect.right > pane.left;
+    return () => locate(item, button, !!visible);
+  }
+  return {clear, remember};
 }
 
 function saveFile(name, mime, text) {
@@ -315,7 +770,7 @@ async function readEnvelope(response) {
   return {artifact: body.artifact, analysisMs: body.analysisMs, wire: raw.slice(prefix[0].length, -1)};
 }
 
-function mountArtifact(model, wire, elapsed, expected) {
+function mountArtifact(model, wire, elapsed, expected, termHelp, signal, position) {
   const {a, sites, hir, byPC, byHIR, pcIndex, occurrences} = model;
   const formal = a.formal;
   const certified = formal.status === "certified";
@@ -327,25 +782,33 @@ function mountArtifact(model, wire, elapsed, expected) {
   const selectedNodes = new Set();
   const nodeElements = new Map();
   const totalPages = Math.max(1, Math.ceil(sites.length / perPage));
-  $("formal-status").textContent = certified ? "正式文本 · 生成器报告已认证" :
-    formal.guard ? "仅入口前缀已验证 · 未生成正式文本" : "仅有 HIR · 未生成正式文本";
-  $("formal-status").dataset.accepted = String(certified);
-  $("mapping-status").textContent = !a.mapping.length ? "来源映射不可用" :
-    "来源 · 可重放的静态映射，尚未独立复核";
+  const status = $("formal-status");
+  status.dataset.accepted = String(certified);
+  if (certified) status.replaceChildren(element("span", "status-description", "生成器报告"), "已认证");
+  else status.textContent = formal.guard ? "仅入口前缀已验证 · 未生成正式文本" : "仅有 HIR · 未生成正式文本";
+  const mapping = $("mapping-status");
+  if (a.mapping.length)
+    mapping.replaceChildren(element("span", "mapping-description", "可重放的静态映射，"), "尚未独立复核");
+  else mapping.textContent = "来源映射不可用";
   $("artifact-time").textContent = "产物生成 " + elapsed.toLocaleString() + " 毫秒";
-  $("artifact-profile").textContent = a.versions.fork + " · 不限制入口 gas · " +
+  const blocked = formal.certificate?.excludedAccesses?.length || 0;
+  $("artifact-profile").textContent = a.versions.fork + " · " +
     hir.length.toLocaleString() + " 字节 · " + sites.length.toLocaleString() + " 条物理指令";
+  if (blocked) {
+    status.append(" · " + blocked + " 个内存区间超出 gas 上限");
+  }
   $("artifact-input").textContent = expected.address ?
     expected.address + " @ " + expected.blockHash : "直接输入的运行时代码";
   $("artifact-hash").textContent = a.sourceKeccak256;
   $("artifact-bytes").textContent = a.source;
   $("artifact-versions").textContent = JSON.stringify(a.versions, null, 2);
-  const fileBase = "evm-" + a.sourceKeccak256.slice(2, 14);
+  const fileBase = "evm-" + a.sourceKeccak256.slice(2, 14) + "-" + expected.profile;
   $("download-json").onclick = () => saveFile(fileBase + ".json", "application/json", wire);
   $("download-text").disabled = !certified;
   $("download-text").onclick = certified ?
     () => saveFile(fileBase + ".evm", "text/plain;charset=utf-8", formal.text) : null;
   let expanded = false;
+  const layouts = mountLayouts(model, nodeElements, () => expanded, termHelp, signal);
 
   function placeOnPage(pc) {
     if (!pcIndex.has(pc)) return;
@@ -367,7 +830,7 @@ function mountArtifact(model, wire, elapsed, expected) {
       // Omit repeated namespace qualifiers in the table. The full action
       // remains available in the tooltip, evidence view and JSON download.
       const shortName = instruction.action.replaceAll("Decompiler.IR.", "")
-        .replaceAll("EvmSemantics.Operation.", "");
+        .replaceAll("EvmSemantics.Operation.", "").replace(/^Action\./, "");
       const slot = button(shortName, "hir-link", () => reverse(site, "hir"));
       slot.dataset.hirIndex = site.pc;
       slot.title = "HIR[" + site.pc + "] · " + instruction.action + "\n基础 gas " + instruction.baseGas +
@@ -400,10 +863,11 @@ function mountArtifact(model, wire, elapsed, expected) {
     const row = parentRows.querySelector('[data-pc="' + pc + '"]');
     if (!row) return;
     const scroller = row.closest(".physical-scroll");
-    scroller.scrollTop = Math.max(0, row.offsetTop - scroller.clientHeight / 3);
+    scroller.scrollTop = Math.max(0, row.offsetTop - Math.max(30, scroller.clientHeight / 3));
   }
 
   function select(ids, revealHidden = true) {
+    if (revealHidden) layouts?.clear();
     selection = ids;
     // A hidden resource on its own must be revealed for reverse navigation.
     // When the instruction also contributes data, keep the reading visible
@@ -420,9 +884,7 @@ function mountArtifact(model, wire, elapsed, expected) {
       }
     }
     const first = selectedNodes.values().next().value;
-    if (first) {
-      formalPane.scrollTop = Math.max(0, first.offsetTop - formalPane.clientHeight / 3);
-    }
+    if (first && revealHidden) revealText(formalPane, first.getClientRects()[0], !active.loc);
   }
 
   function currentEdges() {
@@ -434,6 +896,8 @@ function mountArtifact(model, wire, elapsed, expected) {
   }
 
   function showSelection() {
+    showSource(true);
+    document.querySelector(".trace-detail").scrollTop = 0;
     const all = currentEdges();
     const filter = $("origin-filter").value;
     const edges = all.filter(({o}) => filter === "all" || relation(o.kind) === filter);
@@ -473,7 +937,7 @@ function mountArtifact(model, wire, elapsed, expected) {
       (active.mode === "byte" ? "字节 " + active.offset + " · " :
         active.mode === "hir" ? "HIR[" + active.site.pc + "] · " : "") + "PC " + active.site.pc;
     $("selection-info").textContent = subject + "　" + (edges.length ?
-      marked.size + " 个指令位置 · " + ids.size + " 个高级节点 · 字节范围为左闭右开" :
+      marked.size + " 条指令 · " + ids.size + " 个高级节点" :
       all.length ? "没有符合筛选条件的来源。" : "没有关联的高级位置。");
     const rows = formal.certificate?.rows ?? [];
     const selectedRows = new Set(edges.map(({loc}) => loc.step));
@@ -503,29 +967,40 @@ function mountArtifact(model, wire, elapsed, expected) {
     item.dataset.occurrence = loc.id;
     item.setAttribute("role", "button");
     item.tabIndex = 0;
-    item.title = roles[loc.role] + " · " + loc.id;
-    item.addEventListener("click", e => { e.stopPropagation(); forward(loc); });
-    item.addEventListener("keydown", e => {
-      if (e.key !== "Enter" && e.key !== " ") return;
-      e.preventDefault();
-      e.stopPropagation();
-      forward(loc);
-    });
+    item.setAttribute("aria-description", roles[loc.role] + " · " + loc.id);
     nodeElements.set(loc.id, item);
     return item;
   }
 
-  function appendGuard(diagnostic, {limit, short, long, free, selectors}) {
+  // Keep the innermost source occurrence as the click/Enter target. A text
+  // selection must survive the click fired at the end of a drag.
+  formalPane.onclick = e => {
+    const selected = window.getSelection();
+    if (!selected.isCollapsed && selected.containsNode(formalPane, true)) return;
+    const touch = e.pointerType === "touch" && termHelp.atPoint(e.clientX, e.clientY);
+    const item = e.target.closest(".occurrence");
+    if (item) forward(occurrences.get(item.dataset.occurrence));
+    // Source navigation can scroll the pane. Position the card afterwards.
+    if (touch) termHelp.show(touch);
+  };
+  formalPane.onkeydown = e => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const item = e.target.closest(".occurrence");
+    if (!item) return;
+    e.preventDefault();
+    termHelp.close();
+    forward(occurrences.get(item.dataset.occurrence));
+  };
+
+  function appendGuard(diagnostic, {limit, short, long, selectors}) {
     const target = (test, pc) => button(test + " · PC " + pc, "link-chip",
       () => reverse(sites[pcIndex.get(pc)], "pc"));
     // Navigation highlights a physical instruction without manufacturing a
     // certified high-level occurrence for either incomplete continuation.
-    const store = element("code", "", "evm.mstore(64, " + free + ")");
-    store.style.cssText = "display:block; overflow-wrap:anywhere; margin:8px 0 4px";
     const arms = element("span");
     arms.style.cssText = "display:flex; flex-wrap:wrap; gap:5px; margin-bottom:10px";
     arms.append(target("calldata 长度 < " + limit, short), target("calldata 长度 ≥ " + limit, long));
-    diagnostic.append(store, arms);
+    diagnostic.append(arms);
     if (!selectors?.length) return;
     const list = element("span", "selector-links");
     list.setAttribute("role", "group");
@@ -538,6 +1013,7 @@ function mountArtifact(model, wire, elapsed, expected) {
   }
 
   function renderFormal(full = false) {
+    termHelp.setVersion(certified ? a.versions.language : null);
     expanded = full;
     formalPane.replaceChildren();
     nodeElements.clear();
@@ -547,6 +1023,7 @@ function mountArtifact(model, wire, elapsed, expected) {
     diagnostic.hidden = certified;
     formalPane.hidden = !certified;
     $("toggle-gas").hidden = !certified;
+    $("toggle-wrap").hidden = !certified;
     $("toggle-fullscreen").hidden = !certified;
     if (!certified) {
       diagnostic.textContent = (formal.pc === null ? "" : "PC " + formal.pc + " · ") +
@@ -582,10 +1059,14 @@ function mountArtifact(model, wire, elapsed, expected) {
   $("origin-filter").onchange = () => { if (active) showSelection(); };
   $("origin-filter").disabled = !a.mapping.length;
   $("toggle-gas").onclick = () => {
+    const anchor = projectionAnchor(formalPane, selectedNodes.values().next().value);
+    const restoreLayout = layouts?.remember();
     renderFormal(!expanded);
     // Keep selected resource ids across a manual fold. The same items are
     // highlighted again on expansion without replaying a navigation event.
     select(selection, false);
+    if (anchor) restoreAnchor(formalPane, nodeElements.get(anchor.id), anchor);
+    restoreLayout?.();
   };
   $("prev-page").onclick = () => { if (currentPage > 0) { currentPage--; renderPhysical(); } };
   $("next-page").onclick = () => { if (currentPage + 1 < totalPages) { currentPage++; renderPhysical(); } };
@@ -595,29 +1076,82 @@ function mountArtifact(model, wire, elapsed, expected) {
   $("occurrence-links").replaceChildren();
   $("evidence-data").textContent = "";
   $("selection-info").textContent = "点击高级语句、数值、HIR、反汇编或任意字节查看对应来源。";
-  renderFormal();
+  renderFormal(!!position?.full);
+  showSource(!certified);
+  formalPane.scrollTo(position?.left ?? 0, position?.top ?? 0);
+  document.querySelector(".physical-scroll").scrollTo(0, 0);
   if (!certified && pcIndex.has(formal.pc)) reverse(sites[pcIndex.get(formal.pc)], "pc");
   else renderPhysical();
+}
+
+// A meter can move a line by thousands of pixels in wrapped mode. Anchor
+// the viewport to the nearest surviving occurrence, even after scrolling
+// away from an old selection. Never derive a source PC from a screen offset.
+function projectionAnchor(code, selected) {
+  const pane = code.getBoundingClientRect();
+  // A role near the far end of a long @frame collapses to a short payload.
+  // Prefer the exact selected occurrence while it is still on screen.
+  const hit = selected?.getClientRects()[0];
+  if (hit && !selected.classList.contains("role-resource") && hit.bottom > pane.top &&
+      hit.top < pane.bottom && hit.right > pane.left && hit.left < pane.right)
+    return {id: selected.dataset.occurrence, selected: true, top: hit.top - pane.top, left: hit.left - pane.left};
+  if (!code.scrollTop && !code.scrollLeft) return;
+  const caret = document.caretPositionFromPoint?.(pane.left + 13, pane.top + 13);
+  const node = caret?.offsetNode;
+  if (!node || !code.contains(node)) return;
+  let anchor = node.parentElement.closest(".occurrence:not(.role-resource)");
+  if (!anchor) {
+    const walker = document.createTreeWalker(code, NodeFilter.SHOW_ELEMENT);
+    walker.currentNode = node;
+    do { anchor = walker.nextNode(); } while (anchor?.classList.contains("role-resource"));
+  }
+  const rect = anchor?.getClientRects()[0];
+  if (rect) return {id: anchor.dataset.occurrence, top: rect.top - pane.top, left: rect.left - pane.left};
+}
+
+function restoreAnchor(code, anchor, position) {
+  const rect = anchor?.getClientRects()[0];
+  if (!rect) return;
+  const pane = code.getBoundingClientRect();
+  code.scrollTop += rect.top - pane.top - position.top;
+  if (code.scrollLeft) code.scrollLeft += rect.left - pane.left - position.left;
+  if (position.selected) revealText(code, anchor.getClientRects()[0]);
 }
 
 export function createExplorer(listing, showReader, suspendReader) {
   let controller = null;
   let sourceMode = false;
   const rawInput = $("raw-source");
+  const context = $("artifact-context");
   const panel = $("formal-panel");
   const placeholder = document.createElement("div");
   const code = $("formal-code");
+  const termHelp = createTermHelp(code);
   const dialog = $("formal-fullscreen");
   const fullscreen = $("toggle-fullscreen");
+  const wrap = $("toggle-wrap"), source = $("toggle-source"), drawer = $("source-panel");
+
+  // Keep the same text under the top edge on either side of a reflow.
+  function reflow(change) {
+    termHelp.close();
+    const {left, top} = code.getBoundingClientRect();
+    const caret = document.caretPositionFromPoint?.(left + 13, top + 13);
+    const rect = caret && code.contains(caret.offsetNode) ? caret.getClientRect?.() : null;
+    const x = code.scrollLeft, y = code.scrollTop;
+    const progress = code.scrollTop / Math.max(1, code.scrollHeight - code.clientHeight);
+    change();
+    const next = rect && caret.getClientRect?.();
+    const pane = code.getBoundingClientRect();
+    // A taller fullscreen pane clamps the last screen to a smaller scrollTop.
+    // Reopening the shorter pane must keep the last line in view.
+    code.scrollTop = progress >= 1 ? code.scrollHeight : y && next ?
+      code.scrollTop + next.top - pane.top - (rect.top - top) :
+      progress * (code.scrollHeight - code.clientHeight);
+    code.scrollLeft = next ? code.scrollLeft + next.left - pane.left - (rect.left - left) : x;
+  }
 
   function setFullscreen(open) {
-    // Reuse the mapped nodes. Anchor the first visible text across line wrapping.
-    const {left, top} = code.getBoundingClientRect();
-    const caret = document.caretPositionFromPoint?.(left + 24, top + 24);
-    const offset = caret && code.contains(caret.offsetNode) ? caret.getClientRect?.()?.top - top : null;
-    const progress = code.scrollTop / Math.max(1, code.scrollHeight - code.clientHeight);
     if (open) {
-      // Keep the source table and the page scroll position in place behind the dialog.
       placeholder.style.height = panel.offsetHeight + "px";
       panel.replaceWith(placeholder);
       dialog.append(panel);
@@ -626,20 +1160,66 @@ export function createExplorer(listing, showReader, suspendReader) {
       dialog.close();
       placeholder.replaceWith(panel);
     }
-    fullscreen.textContent = open ? "退出全屏" : "全屏阅读";
+    const label = open ? "退出全屏" : "全屏阅读";
+    fullscreen.querySelector("span").textContent = label;
+    fullscreen.title = label;
+    fullscreen.setAttribute("aria-label", label);
     (open ? code : fullscreen).focus({preventScroll: true});
-    const next = caret?.getClientRect?.()?.top - code.getBoundingClientRect().top;
-    code.scrollTop = Number.isFinite(offset) && Number.isFinite(next)
-      ? code.scrollTop + next - offset : progress * (code.scrollHeight - code.clientHeight);
   }
 
-  fullscreen.onclick = () => setFullscreen(!dialog.open);
+  let unwrapped;
+  wrap.onclick = () => {
+    const wrapNow = !code.classList.contains("wrapped");
+    const before = {top: code.scrollTop, left: code.scrollLeft, first: code.firstChild};
+    reflow(() => {
+      code.classList.toggle("wrapped", wrapNow);
+      wrap.setAttribute("aria-pressed", String(wrapNow));
+    });
+    if (wrapNow) unwrapped = {...before, wrappedTop: code.scrollTop};
+    else if (unwrapped?.first === before.first && unwrapped.wrappedTop === before.top)
+      code.scrollTo(unwrapped.left, unwrapped.top);
+    if (!wrapNow) unwrapped = null;
+  };
+  fullscreen.onclick = () => reflow(() => setFullscreen(!dialog.open));
   dialog.oncancel = event => {
     event.preventDefault();
-    setFullscreen(false);
+    reflow(() => setFullscreen(false));
+  };
+  function toggleSource(focus) {
+    termHelp.close();
+    const open = drawer.hidden;
+    showSource(open);
+    if (focus) (open ? $("close-source") : source).focus({preventScroll: true});
+  }
+  source.onclick = event => toggleSource(event.detail === 0);
+  $("close-source").onclick = () => toggleSource(true);
+  document.addEventListener("keydown", event => {
+    if (event.defaultPrevented || $("artifact-result").hidden ||
+        (!panel.contains(event.target) && event.target !== document.body && event.target !== $("artifact-title"))) return;
+    if (event.key === "Escape" && !drawer.hidden) {
+      event.preventDefault();
+      toggleSource(true);
+    } else if (event.altKey && !event.ctrlKey && !event.metaKey) {
+      if (event.code === "KeyJ") {
+        event.preventDefault();
+        toggleSource(true);
+      } else if (event.code === "KeyZ" && !wrap.hidden) {
+        event.preventDefault();
+        wrap.click();
+      }
+    }
+  });
+  $("edit-input").onclick = () => {
+    rawInput.focus({preventScroll: true});
+    $("raw-lookup").scrollIntoView({block: "nearest"});
   };
 
   function reset() {
+    unwrapped = null;
+    showSource(false);
+    resetLayouts();
+    termHelp.setVersion(null);
+    code.onclick = code.onkeydown = null;
     if (dialog.open) setFullscreen(false);
     controller?.abort();
     controller = null;
@@ -648,11 +1228,13 @@ export function createExplorer(listing, showReader, suspendReader) {
     $("artifact").setAttribute("aria-busy", "false");
     $("reading").hidden = sourceMode;
     $("artifact-progress").textContent = "";
+    document.querySelector(".artifact-version").open = false;
     $("raw-error").hidden = true;
     for (const id of ["download-json", "download-text",
       "toggle-gas", "next-page", "prev-page"])
       $(id).onclick = null;
     $("origin-filter").onchange = null;
+    context.onchange = null;
     for (const id of ["physical-rows", "formal-code", "formal-error", "origin-links", "occurrence-links", "evidence-data"])
       $(id).replaceChildren();
   }
@@ -674,30 +1256,53 @@ export function createExplorer(listing, showReader, suspendReader) {
     // A pasted contract belongs in the POST body. If the page was opened
     // through a sample link, avoid leaving its old bytes in the address bar.
     const url = new URL(location.href);
-    if (!url.searchParams.has("source")) return;
+    if (!url.searchParams.has("source") && !url.searchParams.has("example")) return;
+    url.searchParams.delete("example");
     url.searchParams.delete("source");
     history.replaceState(null, "", url);
   }
 
-  async function request(expected, url, opts) {
+  async function request(input, url, opts, profile, position = null) {
     reset();
+    const expected = {...input, profile};
+    context.value = profile;
+    const api = profile === "unrestricted" ?
+      url + (url.includes("?") ? "&" : "?") + "context=unrestricted" : url;
     const current = new AbortController();
     controller = current;
     $("reading").hidden = true;
     $("artifact").hidden = false;
     $("back-to-reading").hidden = sourceMode;
+    $("edit-input").hidden = !sourceMode;
     $("artifact-progress").textContent = "正在生成正式产物…";
     $("artifact").setAttribute("aria-busy", "true");
     try {
-      const response = await fetch(url, {...opts, signal: current.signal});
+      const response = await fetch(api, {...opts, signal: current.signal});
       const envelope = await readEnvelope(response);
       if (controller !== current) return;
       const model = inspectArtifact(envelope.artifact, expected);
       $("artifact-result").hidden = false;
-      mountArtifact(model, envelope.wire, envelope.analysisMs, expected);
+      mountArtifact(model, envelope.wire, envelope.analysisMs, expected, termHelp, current.signal, position);
+      context.onchange = () => {
+        const next = context.value;
+        const link = new URL(location.href);
+        // Only explicit sample links carry runtime data in history. Raw
+        // paste stays in the POST body, and an address keeps its block hash.
+        if (sourceMode && (link.searchParams.has("source") || link.searchParams.has("example"))) {
+          if (next === "evm64") link.searchParams.delete("context");
+          else link.searchParams.set("context", next);
+          history.pushState(null, "", link);
+        }
+        // Both policies use the same reading and one header line. Keep
+        // the viewport but build new occurrence maps for the selected file.
+        request(input, url, opts, next, {
+          top: code.scrollTop, left: code.scrollLeft,
+          full: $("toggle-gas").getAttribute("aria-pressed") === "true"
+        });
+      };
       $("artifact-progress").textContent = "";
       $("artifact-title").focus({preventScroll: true});
-      if (code.scrollHeight > code.clientHeight) $("artifact").scrollIntoView({block: "start"});
+      $("artifact").scrollIntoView({block: "start"});
     } catch (e) {
       if (controller !== current || current.signal.aborted) return;
       $("artifact-result").hidden = true;
@@ -708,7 +1313,7 @@ export function createExplorer(listing, showReader, suspendReader) {
     }
   }
 
-  function openRaw(raw) {
+  function openRaw(raw, profile = context.value) {
     switchMode(true);
     rawInput.value = raw;
     const hex = raw.trim().replace(/^0x/i, "").replace(/\s+/g, "").toLowerCase();
@@ -720,7 +1325,7 @@ export function createExplorer(listing, showReader, suspendReader) {
     }
     const runtime = "0x" + hex;
     request({runtime}, "/api/artifact", {method: "POST", body: runtime,
-      headers: {"Content-Type": "text/plain; charset=utf-8"}});
+      headers: {"Content-Type": "text/plain; charset=utf-8"}}, profile);
   }
 
   $("mode-source").onclick = () => { switchMode(true); rawInput.focus(); };
@@ -739,7 +1344,7 @@ export function createExplorer(listing, showReader, suspendReader) {
     if (!current) return;
     const query = new URLSearchParams({address: current.address, blockHash: current.blockHash});
     request({address: current.address, blockHash: current.blockHash, runtime: current.runtime,
-      codeHash: current.listing.codeHash}, "/api/artifact?" + query, {});
+      codeHash: current.listing.codeHash}, "/api/artifact?" + query, {}, current.listing.readingContext);
   };
   return {reset, openAddress, openRaw};
 }
