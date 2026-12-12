@@ -1295,6 +1295,8 @@ test("a certified branch preserves both source projections and an unsupported WE
   };
   await reject({...artifact, formal: {...artifact.formal,
     reading: artifact.formal.reading.replace("stop", "invalid")}}, "高级语言正文与正式文本不一致");
+  await reject({...artifact, formal: {...artifact.formal,
+    text: artifact.formal.text.replace("3, 3, 12, 3", "3, 3, 13, 3")}}, "资源检查点与证书行不一致");
   const [first, second] = artifact.mapping.slice(-2);
   await reject({...artifact, mapping: artifact.mapping.map(loc => loc === first ?
     {...loc, readingStart: second.readingStart, readingEnd: second.readingEnd} : loc)},

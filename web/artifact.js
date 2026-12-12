@@ -173,8 +173,8 @@ function inspectArtifact(a, expected) {
   if (cert.kind === "guard") {
     requireField(cert.rows[7]?.opcode === 0x57 && cert.rows[7].pc === sites[7]?.pc,
       "入口条件与证书行不一致。");
-    checkFixedPrefix(formal, model.resources, visible.length, 4);
     checkMeteredProjection(formal, body, header, true);
+    checkFixedPrefix(formal, model.resources, visible.length, 4);
   } else if (cert.kind === "structured") {
     const prefix = header + '@code(hex"' + a.source.slice(2) + '")\n';
     const cuts = checkMeteredProjection(formal, body, prefix, false);
