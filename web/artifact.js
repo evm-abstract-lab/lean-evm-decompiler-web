@@ -41,8 +41,11 @@ const kinds = {
   "stack-permutation": "栈重排", "memory-extent": "内存范围", keccak: "Keccak 运算"
 };
 const reasonText = {
-  "truncated PUSH immediate": "PUSH 的立即数不完整",
-  "missing explicit terminal instruction": "缺少显式终止指令",
+  "operand stack underflow in effectful instruction": "带有可观察效果的指令缺少操作数",
+  "structured search work limit": "结构化分析达到搜索上限",
+  "structured instruction budget exhausted": "程序展开达到指令上限",
+  "unresolved jump destination": "无法确定跳转目标",
+  "candidate crosses an enclosing continuation": "多个控制流区域的出口重叠",
   "invalid or unavailable Osaka opcode": "该指令无效或不适用于 Osaka",
   "opcode outside certified fragment": "该指令尚未纳入正式文本证明范围",
   "instruction budget": "已达到证明生成的指令预算",
@@ -169,7 +172,13 @@ function inspectArtifact(a, expected) {
   const full = encoder.encode(formal.text);
   const visible = encoder.encode(formal.reading);
   const body = a.mapping.filter(loc => loc.role !== "resource");
-  requireField(body.some(loc => loc.role === "statement"), "缺少高级语句位置。");
+  // Falling off the image has no physical STOP byte. A sequence of pushes
+  // may have only resource links. A final value can also be unused.
+  const last = cert.rows.at(-1);
+  const implicitStop = cert.kind === "structured" && last?.pc + last?.width === inputSize &&
+    /(?:^|\n)stop$/.test(formal.reading) &&
+    a.mapping.some(loc => loc.step === cert.rows.length - 1);
+  requireField(body.some(loc => loc.role === "statement") || implicitStop, "缺少高级语句位置。");
   if (cert.kind === "guard") {
     requireField(cert.rows[7]?.opcode === 0x57 && cert.rows[7].pc === sites[7]?.pc,
       "入口条件与证书行不一致。");

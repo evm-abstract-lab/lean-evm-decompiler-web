@@ -1173,15 +1173,23 @@ test("formal and HIR-only artifacts preserve identity, source ranges and downloa
   await page.locator("#mode-source").click();
   await page.setViewportSize({width: 390, height: 844});
   await page.locator('[data-runtime="0x61ab"]').click();
+  await code.waitFor();
+  assert.equal(await code.textContent(), "stop");
+  assert.ok(await page.locator("#download-text").isEnabled());
+  assert.equal(await page.locator("#physical-rows tr").count(), 1);
+  assert.deepEqual(await page.locator(".byte-link").allTextContents(), ["61", "ab"]);
+  await gas.click();
+  assert.match(await code.textContent(), /@gas\(3\) stop$/);
+  assert.equal(await page.locator(".role-resource").count(), 1);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.locator("#raw-source").fill("0xf1");
+  await page.locator("#raw-lookup .submit").click();
   await page.locator("#formal-error").waitFor();
-  assert.match(await page.locator("#formal-error").textContent(), /PC 0.*PUSH/);
+  assert.match(await page.locator("#formal-error").textContent(), /PC 0.*缺少操作数/);
   assert.ok(await gas.isHidden());
   assert.ok(await page.locator("#toggle-fullscreen").isHidden());
   assert.ok(await page.locator("#download-text").isDisabled());
-  assert.equal(await page.locator("#physical-rows tr").count(), 1);
-  assert.deepEqual(await page.locator(".byte-link").allTextContents(), ["61", "ab"]);
   assert.equal(await page.locator("[data-occurrence]").count(), 0);
-  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await page.locator("#raw-source").fill("0x61a");
   await page.locator("#raw-lookup .submit").click();
   assert.ok(await page.locator("#raw-error").isVisible());
@@ -1463,6 +1471,11 @@ test("SSA language exports show conditional message calls and dynamic fees", {ti
     ["0x363d3d373d3d3d363d73" + "11".repeat(20) + "5af43d82803e903d91602b57fd5bf3", "evm.delegatecall_into"],
     ["0x5f355f3560020a5f5260205ff3", "evm.exp"],
     ["0x345000", "evm.callvalue"],
+    ["0x346007575f5ffd5b00", "revert"],
+    ["0x5f5f5ff000", "evm.create_from"],
+    ["0x5f5f5f5ff500", "evm.create2_from"],
+    ["0x5fff", "evm.selfdestruct"],
+    ["0x5000", "evm.stack_underflow"],
     ["0x3460805260206080fd", "pack_bytes"],
     ["0x345f525f515f5260205ff3", "unpack_bytes<uint256>"],
     ["0x345f52601f5f60015e60205ff3", "overlay"],
@@ -1493,5 +1506,40 @@ test("SSA language exports show conditional message calls and dynamic fees", {ti
       assert.ok(!artifact.formal.reading.includes("evm.mstore"));
     }
   }
+  assert.deepEqual(errors, []);
+});
+
+test("Router02 loads both complete projections and links its source with no RPC",
+    {timeout: 60000}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  const source = "0x" + (await readFile(core + "Tests/Fixtures/router02.hex", "utf8")).trim();
+  await page.goto(origin + "/decompiler?source=0x00");
+  const code = page.locator("#formal-code");
+  await code.waitFor();
+  await page.locator("#raw-source").fill(source);
+  const response = page.waitForResponse(origin + "/api/artifact");
+  await page.locator("#raw-lookup .submit").click();
+  assert.ok((await response).ok());
+  await page.waitForFunction(() => document.querySelector("#formal-code").textContent.includes("evm.staticcall_into("));
+  // The JSON is larger than Chromium's inspector response cache. Check
+  // the actual download that the reader exposes to its users.
+  const download = page.waitForEvent("download");
+  await page.locator("#download-json").click();
+  const artifact = JSON.parse(await readFile(await (await download).path(), "utf8"));
+  assert.equal(artifact.formal.status, "certified");
+  assert.equal(artifact.source, source);
+  assert.equal(new Set(artifact.mapping.map(row => row.step)).size, artifact.formal.certificate.rows.length);
+  assert.match(await page.locator("#artifact-time").textContent(), /[1-9][\d,]* 毫秒/);
+  assert.equal(await code.textContent(), artifact.formal.reading);
+  assert.ok(artifact.formal.reading.includes("unless "));
+  await code.locator(".role-value").first().click();
+  assert.ok(await page.locator("#origin-links button").count() > 0);
+  await page.locator("#toggle-gas").click();
+  assert.equal(await code.textContent(), artifact.formal.text);
   assert.deepEqual(errors, []);
 });
