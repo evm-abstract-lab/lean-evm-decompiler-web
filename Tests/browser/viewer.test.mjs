@@ -2137,6 +2137,135 @@ test("array fields keep their element indices and offsets in both projections",
   assert.deepEqual(errors, []);
 });
 
+test("large artifacts preserve the CLI byte stream across response pieces and connections",
+    {timeout: 30000}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const input = (await readFile(core + fixture, "utf8")).trim();
+  const canonical = await new Promise((ok, fail) =>
+    execFile(core + ".lake/build/bin/decompile", ["--artifact", input],
+      {cwd: core, encoding: "utf8", maxBuffer: 16 * 1024 * 1024},
+      (err, stdout) => err ? fail(err) : ok(stdout.trimEnd())));
+  assert.ok(Buffer.byteLength(canonical) > 32768 + 1048576);
+  for (const headers of [{Connection:"close"}, {}, {}]) {
+    const response = await fetch(origin + "/api/artifact", {method:"POST", body:"0x" + input, headers});
+    assert.equal(response.status, 200);
+    const raw = await response.text();
+    assert.equal(Number(response.headers.get("content-length")), Buffer.byteLength(raw));
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const start = /^\{"analysisMs":\d+,"artifact":/.exec(raw);
+    assert.ok(start && raw.endsWith("}"));
+    assert.ok(raw.slice(start[0].length, -1) === canonical);
+  }
+});
+
+test("the declaration card follows a chain of operands in both views and returns to the original use",
+    {timeout: 30000}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:390,height:820},hasTouch:true});
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  const reply = page.waitForResponse(origin + "/api/artifact");
+  await page.goto(origin + "/decompiler?source=0x3480548054800101015f5260205ff3");
+  const {artifact} = await (await reply).json();
+  const code = page.locator("#formal-code"), card = page.locator("#term-card");
+  const sample = card.locator("#term-example");
+  const selected = () => code.evaluate(el => {
+    const range = CSS.highlights.get("lang-term").values().next().value;
+    const before = new Range();
+    before.selectNodeContents(el);
+    before.setEnd(range.startContainer, range.startOffset);
+    return [before.toString().length,range.toString()];
+  });
+  await code.waitFor();
+  for (const mode of ["reading", "text"]) {
+    if (mode === "text") await page.locator("#toggle-gas").click();
+    const content = artifact.formal[mode];
+    assert.equal(await code.textContent(), content);
+    await code.evaluate(el => {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let chosen;
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        const site = node.data.lastIndexOf("x2");
+        if (site < 0) continue;
+        chosen = new Range();
+        chosen.setStart(node,site);
+        chosen.setEnd(node,site+2);
+      }
+      el.focus();
+      getSelection().removeAllRanges();
+      getSelection().addRange(chosen);
+    });
+    await page.keyboard.press("F2");
+    await sample.filter({hasText:"evm.sload(x1)"}).waitFor();
+    const original = await selected();
+    assert.deepEqual(original,[content.lastIndexOf("x2"),"x2"]);
+    await card.getByRole("button", {name:"跟踪引用 x1"}).tap();
+    assert.match(await sample.textContent(),/evm\.sload\(x0\)/);
+    const middle = await selected();
+    assert.equal(middle[1],"x1");
+    await card.getByRole("button", {name:"跟踪引用 x0"}).click();
+    assert.match(await sample.textContent(),/evm\.callvalue\(\)/);
+    assert.equal((await selected())[1],"x0");
+    assert.ok(await card.evaluate(e => e.scrollWidth <= e.clientWidth));
+    await card.getByRole("button", {name:"回到上一层 x1"}).click();
+    assert.deepEqual(await selected(),middle);
+    await card.getByRole("button", {name:"回到上一层 x2"}).click();
+    assert.deepEqual(await selected(),original);
+    await page.keyboard.press("Escape");
+    assert.ok(await card.isHidden());
+    assert.equal(await code.textContent(),content);
+  }
+  assert.deepEqual(errors, []);
+});
+
+test("shared reply slices and nested decisions keep distinct caller locations",
+    {timeout: 30000}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:1180, height:780}});
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  const api = origin + "/api/artifact";
+  const code = page.locator("#formal-code"), menu = page.locator("#section-select");
+  const actions = page.locator("#section-jump");
+  const selected = () => page.evaluate(() => CSS.highlights.get("section-target").values().next().value.toString());
+  for (const [file, label, count] of [["decisions","条件选择",12], ["replies","转发调用返回数据",10]]) {
+    const input = (await readFile(core + "Tests/Fixtures/shared-" + file + ".hex", "utf8")).trim();
+    const response = page.waitForResponse(api);
+    await page.goto(origin + "/decompiler?source=0x" + input);
+    const {artifact} = await (await response).json();
+    await code.waitFor();
+    assert.equal(await code.textContent(), artifact.formal.reading);
+    const opt = menu.locator("option").filter({hasText:label}).first();
+    const name = await opt.getAttribute("value");
+    await menu.selectOption(name);
+    assert.equal(await actions.locator("option").count(), count + 1);
+    if (file === "replies") assert.match(await code.textContent(), /slice\(x1, 0, x0\)/);
+    else assert.match(await code.textContent(), /if \(x1 != 0\)[^]*let x4 = if \(x3 != 0\)/);
+    await page.locator("#toggle-gas").click();
+    if (file === "replies") assert.match(await code.textContent(), /reply_range\(3, 0, 0, x0, 3\)/);
+    else assert.match(await code.textContent(), /memory\(3, x2, 32, 0\)/);
+    const def = artifact.formal.certificate.functions.find(f => "f" + f.id === name);
+    await actions.selectOption(String(count - 1));
+    const last = def.calls.at(-1);
+    assert.equal(await selected(), artifact.formal.text.slice(last.start, last.end));
+    if (file === "replies") {
+      const edit = s => s.replace("slice(x1, 0, x0)", "slice(x1, 1, x0)");
+      artifact.formal.reading = edit(artifact.formal.reading);
+      artifact.formal.text = edit(artifact.formal.text);
+      await page.route(api, route => route.fulfill({json:{analysisMs:1,artifact}}), {times:1});
+      await page.reload();
+      await page.locator("#artifact-progress").filter({hasText:"函数声明、调用位置与正文不一致"}).waitFor();
+      assert.ok(await page.locator("#artifact-result").isHidden());
+    }
+  }
+  assert.deepEqual(errors, []);
+});
+
 test("shared prefixed words keep their literal arguments and all call sites",
     {timeout: 30000}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
@@ -2386,6 +2515,28 @@ test("dynamic element fields and conditional head reads navigate their own spans
   assert.match(await rows.first().textContent(), /uint256.*无符号运算.*调用金额/);
   await load(prefix + "801515908034029004015f5260205ff3");
   assert.match(await rows.first().textContent(), /uint256.*位宽未校验.*非零检测.*原值参与算术/);
+
+  const signed = await load(prefix + "80601c575f5ffd5b5f135f5260205ff3");
+  assert.match(await rows.first().textContent(), /int256.*按原值的运算推断.*与零比较.*有符号运算/);
+  await rows.first().locator(".abi-uses button").last().click();
+  assert.equal(await selected(), "evm.sgt(0, x2)");
+  await page.locator("#toggle-gas").click();
+  assert.equal(await selected(), "evm.sgt(0, x2)");
+  const argument = signed.layouts[0].params[0];
+  const sign = argument.uses.find(u => u.role === "signed");
+  const zero = argument.uses.find(u => u.role === "zero");
+  Object.assign(zero, {start:sign.start, end:sign.end, readingStart:sign.readingStart, readingEnd:sign.readingEnd});
+  await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact:signed}}), {times:1});
+  await load(signed.source);
+  assert.match(await rows.first().textContent(), /unknown/);
+  await load(prefix + "80602435106020575f5ffd5b5f5500");
+  assert.match(await rows.first().textContent(), /uint256.*无符号运算.*存储写入值/);
+  await rows.first().locator(".abi-uses button").last().click();
+  assert.equal(await selected(), "evm.sstore(0, x2)");
+  await load(prefix + "80602435106020575f5ffd5b5f905500");
+  assert.match(await rows.first().textContent(), /unknown.*存储槽/);
+  await load(prefix + "80600702600860098309015f5260205ff3");
+  assert.match(await rows.first().textContent(), /uint256.*算术.*模运算/);
 
   await load(prefix + "60020b5f5260205ff3");
   assert.match(await rows.nth(0).textContent(), /int24.*仅观察到用法.*24 位符号扩展/);

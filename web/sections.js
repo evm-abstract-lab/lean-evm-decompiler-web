@@ -71,6 +71,7 @@ function labelOf(body, message) {
     const test = body.slice(3, body.indexOf(" {\n"));
     return "条件选择 · " + (test.length > 78 ? test.slice(0,75) + "…" : test);
   }
+  if (body === "slice(x1, 0, x0)") return "转发调用返回数据";
   if (body.includes("slot.mapping(")) return "映射槽计算";
   if (body.includes("slot.array(")) return "数组槽计算";
   if (body.includes("evm.keccak256(")) return "编码与 Keccak";

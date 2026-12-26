@@ -180,7 +180,7 @@
             <span id="section-context" role="status"></span>
           </nav>
           <p id="formal-error" class="trace-muted" hidden></p>
-          <span id="term-tip" class="sr-only">悬停或轻点词条查看语义和示例。选中变量后按 F2 可查看声明，并高亮该变量出现的位置。聚焦代码后按 F2 查词，按左右方向键切换词条，按 Esc 关闭。</span>
+          <span id="term-tip" class="sr-only">悬停或轻点词条查看语义和示例。选中变量后按 F2 可查看声明，并高亮该变量出现的位置。可在卡片中继续跟踪声明首行的变量引用。聚焦代码后按 F2 查词，按左右方向键切换词条，按 Esc 关闭。</span>
           <pre id="formal-code" tabindex="0" aria-label="高级语言正文" aria-describedby="term-tip" aria-keyshortcuts="F2"></pre>
           <aside id="term-card" role="dialog" tabindex="-1" aria-labelledby="term-signature"
             aria-describedby="term-summary term-rule term-example" hidden>
@@ -191,6 +191,7 @@
               <p id="term-rule"></p>
               <div class="term-sample"><span id="term-sample-label">示例</span><pre id="term-example"></pre></div>
             </div>
+            <div id="term-inputs" role="group" aria-label="追踪变量声明中的引用" hidden></div>
             <footer>
               <a id="term-source" target="_blank" rel="noopener noreferrer"></a>
               <button type="button" id="term-jump" hidden>查看声明</button>

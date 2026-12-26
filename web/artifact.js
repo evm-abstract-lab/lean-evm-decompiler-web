@@ -300,20 +300,27 @@ function functionsIn(formal, full, visible, prefix, project) {
     const scalar = /^fn f(\d+)\((x0: uint256(?:, x\d+: uint256){0,5})\) -> [a-z0-9*(), ]+ \{\n  $/.exec(header);
     const params = scalar?.[2].split(", ") ?? [];
     const select = params.length && decoder.decode(visible.subarray(p.readingStart, p.readingStart + 3)) === "if ";
+    const reply = header === "fn f" + i + "(x0: uint256, x1: bytes) -> bytes {\n  ";
     const word = !select && header === "fn f" + i + "(x0: uint256) -> bytes {\n  ";
     requireField(header === decoder.decode(visible.subarray(readingAt, p.readingStart)) &&
-      (word || (select && scalar[1] === String(i) && params.every((s,n) => s === "x" + n + ": uint256")) ||
+      (word || reply || (select && scalar[1] === String(i) && params.every((s,n) => s === "x" + n + ": uint256")) ||
         header.startsWith("fn f" + i + "(x0: bytes")) && header.endsWith(" {\n  ") &&
       !header.slice(0, -3).includes("\n") &&
       decoder.decode(full.subarray(p.end, p.end + 4)) === "\n}\n\n" &&
       decoder.decode(visible.subarray(p.readingEnd, p.readingEnd + 4)) === "\n}\n\n", conflict);
+    if (reply) {
+      const body = decoder.decode(visible.subarray(p.readingStart, p.readingEnd));
+      const priced = decoder.decode(full.subarray(p.start, p.end));
+      requireField(body === "slice(x1, 0, x0)" &&
+        /^@gas\([23], [23], reply_range\(3, 0, 0, x0, 3\), 2, [23], memory\(0, 0, x0, 0\)\) slice\(x1, 0, x0\)$/.test(priced), conflict);
+    }
     if (word) {
       const body = decoder.decode(visible.subarray(p.readingStart, p.readingEnd));
       requireField(/^\(hex"(?:[0-9a-f]{2})*" \+\+ pack_bytes<uint256>\(x0\)\)$/.test(body) &&
         body === decoder.decode(full.subarray(p.start, p.end)), conflict);
     }
     index.push({...def, start: at, readingStart: readingAt, header: header.trimEnd(),
-      word, inputs:select ? params.length : 0});
+      word, reply, inputs:select ? params.length : 0});
     at = p.end + 4;
     readingAt = p.readingEnd + 4;
   }
@@ -325,6 +332,7 @@ function functionsIn(formal, full, visible, prefix, project) {
       const call = decoder.decode(visible.subarray(use.readingStart, use.readingEnd));
       const literal = def.word && /^f\d+\((0|[1-9]\d{0,4}|0x[1-9a-f][0-9a-f]{4,63})\)$/.exec(call);
       const valid = def.word ? literal && (literal[1].startsWith("0x") || Number(literal[1]) < 65536) :
+        def.reply ? call === "f" + def.id + "(evm.returndatasize(), evm.returndata())" :
         def.inputs ? /^f\d+\(x\d+(?:, x\d+)*\)$/.test(call) && call.split(", ").length === def.inputs :
           /^f\d+\(buffer(?:, x\d+)*\)$/.test(call);
       requireField(valid && call.startsWith("f" + def.id + "(") &&
@@ -340,7 +348,7 @@ function functionsIn(formal, full, visible, prefix, project) {
   const main = decoder.decode(visible.subarray(readingAt));
   // Each full invocation has already been checked against its declaration.
   // Visit every unquoted function token and require exactly one anchor.
-  for (const hit of main.matchAll(/"[^"\n]*"|\bf(\d+)\((?:(?:(?:buffer|x\d+)(?:, x\d+)*|0x[0-9a-f]+|\d+)\))?/g)) {
+  for (const hit of main.matchAll(/"[^"\n]*"|\bf(\d+)\((?:(?:(?:buffer|x\d+)(?:, x\d+)*|evm\.returndatasize\(\), evm\.returndata\(\)|0x[0-9a-f]+|\d+)\))?/g)) {
     if (!hit[1]) continue;
     pos += encoder.encode(main.slice(unit, hit.index)).length;
     const call = calls[i++];
@@ -686,6 +694,9 @@ const operandUses = {
   signed: ["有符号运算", "evm.slt", "evm.sgt", "evm.sdiv", "evm.smod"],
   unsigned: ["无符号运算", "<", ">", "<=", ">=", "/", "%"],
   arithmetic: ["算术", "+", "-", "*"],
+  zero: ["与零比较", "==", "!="],
+  modular: ["模运算", "evm.addmod", "evm.mulmod"],
+  stored: ["存储写入值", "evm.sstore", "evm.tstore"],
   gas: ["调用 gas", "evm.call_into", "evm.callcode_into", "evm.delegatecall_into", "evm.staticcall_into"],
   account: ["账户", "evm.call_into", "evm.callcode_into", "evm.delegatecall_into", "evm.staticcall_into",
     "evm.balance", "evm.extcodesize", "evm.extcodehash", "evm.accountCode", "evm.selfdestruct"],
@@ -753,24 +764,46 @@ function inferredLayouts({a, full, reading}, project) {
     if (b.wordFirst ? term.endsWith(" " + b.operation + " " + literal + ")") :
         term.startsWith("(" + literal + " " + b.operation + " ")) return b;
   }
+  const againstZero = u => {
+    const term = reading.slice(u.readingStart, u.readingEnd);
+    // A single-arm guard can invert == into != in the reading.
+    if (u.role === "zero") return /^\(0 [!=]= | [!=]= 0\)$/.test(term);
+    return ["evm.sgt", "evm.slt"].includes(u.operation) &&
+      (term.startsWith(u.operation + "(0, ") || (term.startsWith(u.operation + "(") && term.endsWith(", 0)")));
+  };
+  function numericSupport(candidate, uses) {
+    const different = (u, v) => (u.start !== v.start || u.end !== v.end) &&
+      (u.readingStart !== v.readingStart || u.readingEnd !== v.readingEnd);
+    if (candidate === "int256")
+      return uses.every(u => ["zero", "signed"].includes(u.role)) &&
+        uses.some(u => u.role === "signed" && againstZero(u) &&
+          uses.some(v => v.role === "zero" && different(u, v)));
+    if (candidate !== "uint256" || uses.some(u => ["signed", "account", "slot"].includes(u.role)))
+      return false;
+    return uses.some(u => uses.some(v => different(u, v) && (
+      (u.role === "unsigned" && (["arithmetic", "value", "stored"].includes(v.role) ||
+        (["mappingKey", "zero"].includes(v.role) && ["/", "%"].includes(u.operation)))) ||
+      (u.role === "modular" && v.role === "arithmetic") ||
+      (u.role === "value" && ["arithmetic", "zero"].includes(v.role))
+    )));
+  }
   function withUses(p) {
     if (p.uses === undefined && p.upperBound === undefined && !p.evidence.includes("byUse")) return p;
     const uses = [];
     if (Array.isArray(p.uses)) for (const use of p.uses) {
       if (use && typeof use.role === "string" && Object.hasOwn(operandUses, use.role) &&
           operandUses[use.role].indexOf(use.operation) > 0 && corresponding(use) &&
+          (use.role !== "zero" || againstZero(use)) &&
+          (!["stored", "modular"].includes(use.role) ||
+            reading.slice(use.readingStart, use.readingEnd).startsWith(use.operation + "(")) &&
           !uses.some(other => other.role === use.role)) uses.push(use);
     }
     const upperBound = checkedBound(p.upperBound);
-    const paired = uses.some(u => u.role === "unsigned" && uses.some(v =>
-      (u.start !== v.start || u.end !== v.end) &&
-      (v.role === "arithmetic" || v.role === "value" ||
-        (v.role === "mappingKey" && ["/", "%"].includes(u.operation)))));
     if (p.evidence.includes("byUse") &&
-        (p.kind !== "word" || p.candidate !== "uint256" || p.bits != null || p.upperBound ||
+        (p.kind !== "word" || p.bits != null || p.upperBound ||
          p.evidence.some(e => !["head","conditional","byUse","nonzero","arithmetic"].includes(e)) ||
-         p.evidence.includes("nonzero") !== p.evidence.includes("arithmetic") || !paired ||
-         uses.some(u => ["signed","account","slot"].includes(u.role)))) {
+         p.evidence.includes("nonzero") !== p.evidence.includes("arithmetic") ||
+         uses.length !== p.uses?.length || !numericSupport(p.candidate, uses))) {
       return {...p, uses, upperBound, candidate:"unknown", evidence:p.evidence.filter(e => e !== "byUse")};
     }
     return {...p, uses, upperBound};

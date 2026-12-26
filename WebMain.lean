@@ -28,9 +28,58 @@ private def sections := include_str "web" / "sections.js"
 private def langHelp := include_str "web" / "lang-help.js"
 private def langSemantics := include_str "web" / "lang-semantics.js"
 
-private def respond (status : Status) (mime body : String) : ContextAsync (Response Body.Any) :=
-  (Response.new.status status |>.header! "Content-Type" mime |>.header! "Cache-Control" "no-store"
-    |>.header! "X-Content-Type-Options" "nosniff" |>.fromBytes body.toUTF8)
+/-- A small first write lets the connection start draining while the remaining
+    bytes are pulled in larger pieces. The size advertised stays exact. -/
+private def responsePiece (data : ByteArray) (start : Nat) : ByteArray × Nat :=
+  let stop := min data.size (start + if start == 0 then 32768 else 1048576)
+  (data.extract start stop, stop)
+
+private theorem responsePiece_spec (data : ByteArray) (start : Nat) (h : start < data.size) :
+    let (part, stop) := responsePiece data start
+    start < stop ∧ stop ≤ data.size ∧ part.size = stop - start ∧
+      part ++ data.extract stop data.size = data.extract start data.size := by
+  unfold responsePiece
+  dsimp only
+  generalize hk : (if start == 0 then 32768 else 1048576 : Nat) = k
+  have : 0 < k := by split at hk <;> omega
+  refine ⟨by omega, by omega, ?_, ?_⟩
+  · rw [ByteArray.size_extract]
+    omega
+  · exact (ByteArray.extract_eq_extract_append_extract _ (by omega) (by omega)).symm
+
+/-- Pull directly from the immutable result without starting a producer task.
+    The selector consumes bytes only after it wins the race. -/
+private def responseBody (data : ByteArray) : Async Body.Any := do
+  let cursor ← Mutex.new (0 : Nat)
+  let take : Async (Option Chunk) := cursor.atomically do
+    let start ← get
+    if start ≥ data.size then return none
+    let (part, stop) := responsePiece data start
+    set stop
+    return some (.ofByteArray part)
+  let ready : Selector (Option Chunk) := {
+    tryFn := some <$> take
+    registerFn := fun waiter => waiter.race (pure ()) fun promise => do
+      promise.resolve (.ok (← take))
+    unregisterFn := pure ()
+  }
+  return {
+    recv := take
+    close := cursor.atomically (set data.size)
+    isClosed := cursor.atomically do return (← get) ≥ data.size
+    tryRecv := some <$> take
+    recvSelector := ready
+    getKnownSize := cursor.atomically do return some (.fixed (data.size - (← get)))
+    setKnownSize := fun _ => pure ()
+  }
+
+
+private def respond (status : Status) (mime body : String) : ContextAsync (Response Body.Any) := do
+  let base := Response.new.status status |>.header! "Content-Type" mime |>.header! "Cache-Control" "no-store"
+    |>.header! "X-Content-Type-Options" "nosniff"
+  let data := body.toUTF8
+  if data.size ≤ 65536 then return ← base.fromBytes data
+  return base.body (← responseBody data)
 
 private def problem (status : Status) (code message : String) : ContextAsync (Response Body.Any) :=
   respond status "application/json; charset=utf-8"

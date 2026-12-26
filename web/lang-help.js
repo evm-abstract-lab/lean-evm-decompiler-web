@@ -83,6 +83,27 @@ function sectionLines(excerpt, text) {
   return {start, lines};
 }
 
+// Offer the references on the initializer's first line. This is a
+// lexical link, including price operands in the metered view. Never
+// claim an enclosing tuple depends on every name used by its producer.
+function initializerLinks(line, offset) {
+  const links = [], seen = new Set();
+  const at = line.indexOf(" = ");
+  if (at < 0) return links;
+  const rhs = line.slice(at + 3);
+  for (const hit of rhs.matchAll(/"[^"\n]*"|[{};]|\bx\d+(?:\.\.x\d+)?\b/g)) {
+    const name = hit[0];
+    if (name.startsWith('"')) continue;
+    if (!name.startsWith("x")) break;
+    if (name.includes("..") || seen.has(name)) continue;
+    seen.add(name);
+    const start = offset + at + 3 + hit.index;
+    links.push({name, start, end:start + name.length});
+    if (links.length === 6) break;
+  }
+  return links;
+}
+
 function bindingAt(text, name, at, external = false) {
   const value = Number(name.slice(1));
   if (!Number.isSafeInteger(value) || text.slice(at, at + name.length) !== name) return;
@@ -170,7 +191,8 @@ function bindingAt(text, name, at, external = false) {
       "这里显示声明。其他分支可以重复使用同一个编号。",
     example: shortened
   };
-  return {entry, start, end, line, refs, atDefinition: at >= start && at < end};
+  const links = kind === "parameter" ? [] : initializerLinks(row, lineStart);
+  return {entry, start, end, line, refs, links, atDefinition: at >= start && at < end};
 }
 
 // Walk the existing text nodes once. Adding ranges never changes the
@@ -207,7 +229,7 @@ function termAt(node, match) {
 
 export function createTermHelp(code) {
   const button = $("term-help"), card = $("term-card");
-  const jump = $("term-jump");
+  const jump = $("term-jump"), inputs = $("term-inputs");
   const prev = $("term-prev"), next = $("term-next");
   let active = null, returnFocus = null, timer, excerpt;
   button.title = $("term-tip").textContent;
@@ -259,6 +281,7 @@ export function createTermHelp(code) {
     clearTimeout(timer);
     if (!active) return;
     card.hidden = true;
+    inputs.replaceChildren();
     CSS.highlights?.delete("lang-term");
     CSS.highlights?.delete("lang-refs");
     active = returnFocus = null;
@@ -268,6 +291,46 @@ export function createTermHelp(code) {
     const focus = returnFocus;
     close();
     focus?.focus({preventScroll: true});
+  }
+
+  // Resolve one selected operand only when requested. Keep the DOM
+  // ranges within this rendering, and bound the trail independently
+  // of the size or depth of the program.
+  function trace(hit) {
+    inputs.replaceChildren();
+    const links = hit.local?.external ? [] : hit.local?.links ?? [];
+    inputs.hidden = !hit.parent && !links.length;
+    if (inputs.hidden) return;
+    function control(text, label, run) {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.textContent = text;
+      item.title = label;
+      item.setAttribute("aria-label", label);
+      item.onclick = run;
+      inputs.append(item);
+    }
+    if (hit.parent) {
+      const name = hit.parent.range.toString();
+      control("← " + name, "回到上一层 " + name, () => browse(hit.parent));
+    }
+    if (!links.length) return;
+    const label = document.createElement("span");
+    label.textContent = "声明首行引用";
+    inputs.append(label);
+    for (const {name, start, end} of links) {
+      control(name, "跟踪引用 " + name, () => {
+        const range = rangesAt(code, [[start, end]]).next().value;
+        if (!range || range.toString() !== name) return close();
+        const local = localBinding(code, {range}, excerpt);
+        // Scope lookup may stop at an unsupported binder. The reference
+        // itself is still a valid location with a generic language entry.
+        const depth = (hit.depth ?? 0) + 1;
+        const parent = depth > 16 ? {...hit, parent:null, depth:0} : hit;
+        browse({range, local, entry:local?.entry ?? describeTerm(name),
+          parent, depth:(parent.depth ?? 0) + 1});
+      });
+    }
   }
 
   function show(hit) {
@@ -285,6 +348,7 @@ export function createTermHelp(code) {
     $("term-summary").textContent = entry.summary;
     $("term-rule").textContent = entry.rule;
     $("term-example").textContent = entry.example;
+    trace(hit);
     jump.hidden = !hit.local || hit.local.atDefinition;
     jump.textContent = hit.returning ? "回到引用" : hit.local?.external ? "查看全文声明" : "查看声明";
     $("term-sample-label").textContent = hit.local ? "声明" : "示例";
@@ -375,7 +439,8 @@ export function createTermHelp(code) {
       return;
     }
     const range = returning ? local.origin : rangesAt(code, [[local.start, local.end]]).next().value;
-    if (range) browse({range, local, entry: local.entry, returning: !returning});
+    if (range) browse({range, local, entry: local.entry, returning: !returning,
+      parent:active.parent, depth:active.depth});
   };
   button.onclick = start;
   $("term-close").onclick = dismiss;

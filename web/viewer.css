@@ -306,6 +306,15 @@ html:has(#formal-fullscreen[open]) { overflow: hidden; }
   color: #cfdaef; padding: 0; width: 32px; height: 30px; font: 18px/1 var(--sans);
   background: transparent; border: 1px solid #50617f; border-radius: 5px;
 }
+#term-inputs:not([hidden]) {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 5px;
+  margin: 0 0 10px; color: #c0cde2; font-size: 12px;
+}
+#term-card #term-inputs button {
+  color: #a8ebda; font: 13px var(--mono); padding: 0 8px; width: auto; height: 28px;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#term-card #term-inputs button:first-child { color: #c1d3ff; margin-right: 4px; }
 #term-card #term-jump {
   color: #9aecd5; margin-right: auto; width: auto; padding: 0 11px; font: 13px var(--sans);
 }
