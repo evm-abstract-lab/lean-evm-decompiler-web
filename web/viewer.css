@@ -250,6 +250,8 @@ html:has(#formal-fullscreen[open]) { overflow: hidden; }
 }
 #abi-params button:hover { text-decoration: underline; text-underline-offset: 3px; }
 #abi-params small { display: block; font-size: 12px; color: #b2c1d8; }
+#abi-params .abi-uses { display: flex; gap: 2px 6px; align-items: baseline; flex-wrap: wrap; }
+#abi-params .abi-uses button { font: inherit; white-space: nowrap; }
 #abi-params .abi-suggestion { color: #f4d7a0; }
 #abi-params tr:has([aria-current="true"]) { background: #3c4050; }
 #abi-layouts [aria-current="true"] { color: #ffdf96; }

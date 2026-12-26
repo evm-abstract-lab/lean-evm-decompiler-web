@@ -2740,6 +2740,19 @@ test("Router02 loads both complete projections and links its source with no RPC"
   const branch = page.locator("#abi-branch");
   const menu = page.locator("#abi-selector");
   assert.equal(await menu.locator("option").count(), 24);
+  const measured = artifact.layouts.find(item => item.params.some(p => p.uses?.length));
+  assert.ok(measured);
+  await menu.selectOption(measured.selector);
+  const usageLinks = page.locator("#abi-params .abi-uses button");
+  const witnesses = measured.params.flatMap(p => p.uses ?? []);
+  assert.equal(await usageLinks.count(), witnesses.length);
+  const use = witnesses[0];
+  await usageLinks.first().click();
+  const highlighted = () => code.evaluate(() => CSS.highlights.get("abi-target").values().next().value.toString());
+  assert.equal(await highlighted(), Buffer.from(artifact.formal.reading).subarray(use.readingStart, use.readingEnd).toString());
+  await page.locator("#toggle-gas").click();
+  assert.equal(await highlighted(), Buffer.from(artifact.formal.text).subarray(use.start, use.end).toString());
+  await page.locator("#toggle-gas").click();
   for (const item of artifact.layouts) {
     await menu.selectOption(item.selector);
     const b = item.branch;

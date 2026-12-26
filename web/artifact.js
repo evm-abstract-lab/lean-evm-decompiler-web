@@ -612,6 +612,21 @@ function projection(bytes, locations, start, end) {
   return {root, slice, boundary, lines, bytes};
 }
 
+// One anchor for each observed use of the original argument word.
+// These labels describe operands, independent of ABI type suggestions.
+const operandUses = {
+  signed: ["有符号运算", "evm.slt", "evm.sgt", "evm.sdiv", "evm.smod"],
+  unsigned: ["无符号运算", "<", ">", "<=", ">=", "/", "%"],
+  arithmetic: ["算术", "+", "-", "*"],
+  gas: ["调用 gas", "evm.call_into", "evm.callcode_into", "evm.delegatecall_into", "evm.staticcall_into"],
+  account: ["账户", "evm.call_into", "evm.callcode_into", "evm.delegatecall_into", "evm.staticcall_into",
+    "evm.balance", "evm.extcodesize", "evm.extcodehash", "evm.accountCode", "evm.selfdestruct"],
+  value: ["调用金额", "evm.call_into", "evm.callcode_into", "evm.create_from", "evm.create2_from"],
+  mappingKey: ["映射键", "slot.mapping"],
+  index: ["索引", "slot.array", "abi.element"],
+  slot: ["存储槽", "evm.sload", "evm.sstore", "evm.tload", "evm.tstore"]
+};
+
 // Layouts are optional observations. Only enable links with intact ranges in
 // both renderings. Never derive a PC, a source occurrence or a name from them.
 function inferredLayouts({a, full, reading}, project) {
@@ -656,9 +671,19 @@ function inferredLayouts({a, full, reading}, project) {
       f.params.every(p => b.start <= p.start && p.end <= b.end &&
         b.readingStart <= p.readingStart && p.readingEnd <= b.readingEnd);
   }
+  function withUses(p) {
+    if (p.uses === undefined) return p;
+    const uses = [];
+    if (Array.isArray(p.uses)) for (const use of p.uses) {
+      if (use && typeof use.role === "string" && Object.hasOwn(operandUses, use.role) &&
+          operandUses[use.role].indexOf(use.operation) > 0 && corresponding(use) &&
+          !uses.some(other => other.role === use.role)) uses.push(use);
+    }
+    return {...p, uses};
+  }
   return a.layouts.filter(f => positioned(f) && typeof f.selector === "string" &&
     /^0x[0-9a-f]{8}$/.test(f.selector) && Array.isArray(f.params) && f.params.every(param))
-    .map(f => f.branch && !validArm(f) ? {...f, branch: undefined} : f);
+    .map(f => ({...f, params: f.params.map(withUses), branch: validArm(f) ? f.branch : undefined}));
 }
 
 // Descend through the same disjoint sibling ranges used by renderFormal.
@@ -895,6 +920,14 @@ function mountLayouts(model, elements, isFull, termHelp, signal, sections) {
         p.bits != null && ["mask", "signextend", "leftAligned"].includes(e) ?
           p.bits + " 位" + abiEvidence[e] : abiEvidence[e]);
       const evidence = element("td", "", clues.join("、") || "—");
+      if (p.uses?.length) {
+        const uses = element("small", "abi-uses", "原值用于");
+        for (const use of p.uses) {
+          const label = operandUses[use.role][0];
+          uses.append(readLink(use, label, "定位 " + use.operation + " 的参数用法"));
+        }
+        evidence.append(uses);
+      }
       const attrs = [];
       if (p.base != null) attrs.push("起点 x" + p.base);
       const length = "长度" + (p.length == null ? "" : " x" + p.length);
