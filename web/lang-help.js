@@ -32,17 +32,58 @@ export function revealText(code, rect, center = false) {
 // effect only after the semicolon ending its initializer. Nested arms can
 // reuse the same number, even in the right-hand side of a new binding.
 // Positions here are DOM UTF-16 offsets, never certificate byte offsets.
-function localBinding(code, hit) {
+function localBinding(code, hit, excerpt) {
   const name = hit.range.toString();
   if (!/^x(?:0|[1-9]\d*)$/.test(name)) return;
   const prefix = new Range();
   prefix.selectNodeContents(code);
   prefix.setEnd(hit.range.startContainer, hit.range.startOffset);
-  const info = bindingAt(code.textContent, name, prefix.toString().length);
+  const text = code.textContent;
+  const at = prefix.toString().length;
+  const info = bindingAt(text, name, at);
   if (info) return {...info, origin: hit.range};
+  // A section may start inside a larger binding. Resolve in the same
+  // projection and only highlight references in the displayed interval.
+  // Re-rendering invalidates DOM Ranges, so keep the original text offset.
+  if (!excerpt) return;
+  const {start, lines} = excerpt.lines ??= sectionLines(excerpt, text);
+  const row = lines.find(r => r.local <= at && at < r.local + r.size);
+  if (!row) return;
+  const whole = bindingAt(excerpt.source, name, row.full + at - row.local, true);
+  if (!whole || whole.start >= start) return;
+  const refs = [];
+  let i = 0;
+  for (const [lo, hi] of whole.refs ?? []) {
+    if (lo < start) continue;
+    while (i < lines.length && lines[i].full + lines[i].size <= lo) i++;
+    const line = lines[i];
+    if (!line) break;
+    if (lo >= line.full && hi <= line.full + line.size)
+      refs.push([line.local + lo - line.full, line.local + hi - line.full]);
+  }
+  return {...whole, refs, external: {whole, from:at, to:at + name.length, expand:excerpt.expand}};
 }
 
-function bindingAt(text, name, at) {
+// Section rendering strips a common margin. Match each line against
+// its original spelling, allowing only the removed leading spaces.
+function sectionLines(excerpt, text) {
+  const {start, raw} = excerpt.interval();
+  const lines = [];
+  let local = 0, full = start;
+  for (const line of raw.split("\n")) {
+    const end = text.indexOf("\n", local);
+    const size = (end < 0 ? text.length : end) - local;
+    const removed = line.length - size;
+    if (removed < 0 || !/^ *$/.test(line.slice(0, removed)) ||
+        line.slice(removed) !== text.slice(local, local + size)) return {lines:[]};
+    lines.push({local, full:full + removed, size});
+    local += size + 1;
+    full += line.length + 1;
+  }
+  return {start, lines};
+}
+
+function bindingAt(text, name, at, external = false) {
   const value = Number(name.slice(1));
   if (!Number.isSafeInteger(value) || text.slice(at, at + name.length) !== name) return;
   if (/\w/.test(text[at - 1] ?? "") || /\w/.test(text[at + name.length] ?? "")) return;
@@ -118,11 +159,11 @@ function bindingAt(text, name, at) {
     row.endsWith("{") ? row + " …" : row;
   const entry = {
     ...describeTerm(name),
-    signature: name + " · 第 " + line + " 行",
+    signature: name + (external ? " · 全文第 " : " · 第 ") + line + " 行",
     summary: (kind === "parameter" ? "纯函数的参数" :
       mutable ? "可变局部变量" : kind === "@inline" ? "内联的局部变量" : "局部变量") +
       (position ? "，取这一组的第 " + position + " 个结果。" : "。") +
-      (refs?.length ? "本视图中另有 " + refs.length + " 处使用此变量。" : ""),
+      (refs?.length ? (external ? "全文中有 " : "本视图中另有 ") + refs.length + " 处使用此变量。" : ""),
     rule: kind === "parameter" ? "由调用点显式传入。其他函数内的同名变量属于独立作用域。" :
       mutable ? "这里显示初始绑定。循环中的赋值可能已改变当前值。" :
       kind === "@inline" ? "按声明处的顺序求值，折叠资源后显示在使用处。" :
@@ -168,7 +209,7 @@ export function createTermHelp(code) {
   const button = $("term-help"), card = $("term-card");
   const jump = $("term-jump");
   const prev = $("term-prev"), next = $("term-next");
-  let active = null, returnFocus = null, timer;
+  let active = null, returnFocus = null, timer, excerpt;
   button.title = $("term-tip").textContent;
 
   function atPoint(x, y) {
@@ -232,7 +273,7 @@ export function createTermHelp(code) {
   function show(hit) {
     clearTimeout(timer);
     if (!hit.local && /^x\d+$/.test(hit.entry.signature)) {
-      const local = localBinding(code, hit);
+      const local = localBinding(code, hit, excerpt);
       if (local) hit = {...hit, local, entry: local.entry};
     }
     const {entry, range} = hit;
@@ -245,7 +286,7 @@ export function createTermHelp(code) {
     $("term-rule").textContent = entry.rule;
     $("term-example").textContent = entry.example;
     jump.hidden = !hit.local || hit.local.atDefinition;
-    jump.textContent = hit.returning ? "回到引用" : "查看声明";
+    jump.textContent = hit.returning ? "回到引用" : hit.local?.external ? "查看全文声明" : "查看声明";
     $("term-sample-label").textContent = hit.local ? "声明" : "示例";
     const source = $("term-source");
     source.textContent = "Lean 定义 · " + entry.path.split("/").at(-1) + ":" + entry.line + " ↗";
@@ -256,7 +297,8 @@ export function createTermHelp(code) {
       if (hit.local?.refs) {
         const {start, end, refs} = hit.local;
         const related = new Highlight();
-        for (const span of rangesAt(code, [[start, end], ...refs])) related.add(span);
+        const spans = hit.local.external ? refs : [[start, end], ...refs];
+        for (const span of rangesAt(code, spans)) related.add(span);
         CSS.highlights.set("lang-refs", related);
       }
       const term = new Highlight(range);
@@ -297,7 +339,7 @@ export function createTermHelp(code) {
     if (selection?.rangeCount && !selection.isCollapsed) {
       const range = selection.getRangeAt(0);
       if (code.contains(range.commonAncestorContainer) && /^x\d+$/.test(selection.toString())) {
-        const local = localBinding(code, {range});
+        const local = localBinding(code, {range}, excerpt);
         if (local) return browse({range: range.cloneRange(), entry: local.entry, local});
       }
     }
@@ -315,7 +357,23 @@ export function createTermHelp(code) {
   }
 
   jump.onclick = () => {
-    const {local, returning} = active;
+    const {local, returning, backTo} = active;
+    if (backTo) {
+      const {from, to} = backTo.local.external;
+      if (!backTo.restore()) return close();
+      const range = rangesAt(code, [[from, to]]).next().value;
+      if (range) browse({range, local:backTo.local, entry:backTo.local.entry});
+      return;
+    }
+    if (local.external) {
+      const {whole, expand} = local.external;
+      const restore = expand();
+      if (!restore) return close();
+      const range = rangesAt(code, [[whole.start, whole.end]]).next().value;
+      if (range) browse({range, local:whole, entry:whole.entry, returning:true, backTo:{local, restore}});
+      else restore();
+      return;
+    }
     const range = returning ? local.origin : rangesAt(code, [[local.start, local.end]]).next().value;
     if (range) browse({range, local, entry: local.entry, returning: !returning});
   };
@@ -367,8 +425,9 @@ export function createTermHelp(code) {
   code.addEventListener("scroll", onScroll);
   window.addEventListener("scroll", onScroll);
   window.addEventListener("resize", close);
-  return {atPoint, show, close, setVersion(version) {
+  return {atPoint, show, close, setExcerpt(context) { excerpt = context; }, setVersion(version) {
     close();
+    excerpt = null;
     button.hidden = version !== languageVersion;
     if (button.hidden) code.removeAttribute("aria-describedby");
     else code.setAttribute("aria-describedby", "term-tip");

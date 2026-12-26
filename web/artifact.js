@@ -240,12 +240,30 @@ function regionsIn({a, full, reading}, project) {
     project(p.start) === p.readingStart && project(p.end) === p.readingEnd;
   requireField(cert.kind === "structured" && Array.isArray(regions) && regions.length <= cert.rows.length, conflict);
   const tags = new Set(), seen = new Set();
+  const bank = /^mut \(x0(?:\.\.x(\d+)|, x1)\) = /m.exec(a.formal.reading);
+  const width = bank ? Number(bank[1] ?? 1) : 0;
+  function preserves(r) {
+    if (r.preserved === undefined) return true;
+    if (!nat(r.preserved) || !r.preserved || r.preserved > width || width > 1024) return false;
+    const body = reading.slice(r.body.readingStart, r.body.readingEnd);
+    // A tag-only arm can omit the entire tuple. Otherwise its first
+    // destination must immediately follow the unchanged part. Ignore
+    // nested loop variables outside this register bank.
+    const direct = body.startsWith("x0 = ");
+    let first = width + 1;
+    for (const m of body.matchAll(/^ *(?:set )?x(\d+)(?:\.\.x\d+)? = /gm)) {
+      const n = Number(m[1]);
+      if (n > 0) first = Math.min(first, n);
+    }
+    return direct ? first > width :
+      first === r.preserved + 1 && body.endsWith("x0 = x" + (width + 1));
+  }
   let previous = 0;
   for (const r of regions) {
     const row = cert.rows[r?.step], p = r?.body;
     requireField(row?.opcode === 0x5b && nat(r.step) && r.pc === row.pc && nat(r.tag) &&
       r.tag < regions.length && !tags.has(r.tag) && pair(p) && p.start >= previous &&
-      Array.isArray(r.jumps), conflict);
+      Array.isArray(r.jumps) && preserves(r), conflict);
     tags.add(r.tag);
     previous = p.end;
     for (const jump of r.jumps) {
@@ -279,9 +297,13 @@ function functionsIn(formal, full, visible, prefix, project) {
     requireField(def?.id === i && pair(p) && p.start > at && p.readingStart > readingAt &&
       Array.isArray(def.calls) && def.calls.length >= 2, conflict);
     const header = decoder.decode(full.subarray(at, p.start));
-    const word = header === "fn f" + i + "(x0: uint256) -> bytes {\n  ";
+    const scalar = /^fn f(\d+)\((x0: uint256(?:, x\d+: uint256){0,5})\) -> [a-z0-9*(), ]+ \{\n  $/.exec(header);
+    const params = scalar?.[2].split(", ") ?? [];
+    const select = params.length && decoder.decode(visible.subarray(p.readingStart, p.readingStart + 3)) === "if ";
+    const word = !select && header === "fn f" + i + "(x0: uint256) -> bytes {\n  ";
     requireField(header === decoder.decode(visible.subarray(readingAt, p.readingStart)) &&
-      (word || header.startsWith("fn f" + i + "(x0: bytes")) && header.endsWith(" {\n  ") &&
+      (word || (select && scalar[1] === String(i) && params.every((s,n) => s === "x" + n + ": uint256")) ||
+        header.startsWith("fn f" + i + "(x0: bytes")) && header.endsWith(" {\n  ") &&
       !header.slice(0, -3).includes("\n") &&
       decoder.decode(full.subarray(p.end, p.end + 4)) === "\n}\n\n" &&
       decoder.decode(visible.subarray(p.readingEnd, p.readingEnd + 4)) === "\n}\n\n", conflict);
@@ -290,7 +312,8 @@ function functionsIn(formal, full, visible, prefix, project) {
       requireField(/^\(hex"(?:[0-9a-f]{2})*" \+\+ pack_bytes<uint256>\(x0\)\)$/.test(body) &&
         body === decoder.decode(full.subarray(p.start, p.end)), conflict);
     }
-    index.push({...def, start: at, readingStart: readingAt, header: header.trimEnd(), word});
+    index.push({...def, start: at, readingStart: readingAt, header: header.trimEnd(),
+      word, inputs:select ? params.length : 0});
     at = p.end + 4;
     readingAt = p.readingEnd + 4;
   }
@@ -301,9 +324,11 @@ function functionsIn(formal, full, visible, prefix, project) {
       requireField(pair(use) && use.start >= previous && use.readingStart >= readingAt, conflict);
       const call = decoder.decode(visible.subarray(use.readingStart, use.readingEnd));
       const literal = def.word && /^f\d+\((0|[1-9]\d{0,4}|0x[1-9a-f][0-9a-f]{4,63})\)$/.exec(call);
-      const valid = def.word ? literal && (literal[1].startsWith("0x") || Number(literal[1]) < 65536) &&
-        call === decoder.decode(full.subarray(use.start, use.end)) : /^f\d+\(buffer(?:, x\d+)*\)$/.test(call);
+      const valid = def.word ? literal && (literal[1].startsWith("0x") || Number(literal[1]) < 65536) :
+        def.inputs ? /^f\d+\(x\d+(?:, x\d+)*\)$/.test(call) && call.split(", ").length === def.inputs :
+          /^f\d+\(buffer(?:, x\d+)*\)$/.test(call);
       requireField(valid && call.startsWith("f" + def.id + "(") &&
+        (!(def.word || def.inputs) || call === decoder.decode(full.subarray(use.start, use.end))) &&
         decoder.decode(full.subarray(use.start, use.start + call.indexOf("(") + 1)) === call.slice(0, call.indexOf("(") + 1),
         conflict);
       calls.push({id: def.id, use});
@@ -315,7 +340,7 @@ function functionsIn(formal, full, visible, prefix, project) {
   const main = decoder.decode(visible.subarray(readingAt));
   // Each full invocation has already been checked against its declaration.
   // Visit every unquoted function token and require exactly one anchor.
-  for (const hit of main.matchAll(/"[^"\n]*"|\bf(\d+)\((?:(?:buffer(?:, x\d+)*|0x[0-9a-f]+|\d+)\))?/g)) {
+  for (const hit of main.matchAll(/"[^"\n]*"|\bf(\d+)\((?:(?:(?:buffer|x\d+)(?:, x\d+)*|0x[0-9a-f]+|\d+)\))?/g)) {
     if (!hit[1]) continue;
     pos += encoder.encode(main.slice(unit, hit.index)).length;
     const call = calls[i++];
@@ -737,10 +762,14 @@ function inferredLayouts({a, full, reading}, project) {
           !uses.some(other => other.role === use.role)) uses.push(use);
     }
     const upperBound = checkedBound(p.upperBound);
+    const paired = uses.some(u => u.role === "unsigned" && uses.some(v =>
+      (u.start !== v.start || u.end !== v.end) &&
+      (v.role === "arithmetic" || v.role === "value" ||
+        (v.role === "mappingKey" && ["/", "%"].includes(u.operation)))));
     if (p.evidence.includes("byUse") &&
         (p.kind !== "word" || p.candidate !== "uint256" || p.bits != null || p.upperBound ||
-         p.evidence.some(e => !["head","conditional","byUse"].includes(e)) ||
-         !uses.some(u => u.role === "arithmetic") || !uses.some(u => u.role === "unsigned") ||
+         p.evidence.some(e => !["head","conditional","byUse","nonzero","arithmetic"].includes(e)) ||
+         p.evidence.includes("nonzero") !== p.evidence.includes("arithmetic") || !paired ||
          uses.some(u => ["signed","account","slot"].includes(u.role)))) {
       return {...p, uses, upperBound, candidate:"unknown", evidence:p.evidence.filter(e => e !== "byUse")};
     }
@@ -1424,6 +1453,14 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
     const whole = !sections || sections.current.id === "all";
     requireField(formalPane.textContent === (whole ? (full ? formal.text : formal.reading) : slice(root.lo, root.hi)),
       "高级语言位置与文本不一致。");
+    if (!whole && root.lo) {
+      const base = full ? model.full : model.reading;
+      termHelp.setExcerpt({
+        source: full ? formal.text : formal.reading,
+        interval: () => ({start:base.slice(0, root.lo).length, raw:base.slice(root.lo, root.hi)}),
+        expand: () => sections.expand()
+      });
+    }
     sections?.paint();
     formalPane.setAttribute("aria-label", whole ? (full ? "完整正式文本" : "高级语言正文") :
       sections.current.label + (full ? " · 含资源标注的节选" : " · 阅读节选"));

@@ -2192,6 +2192,10 @@ test("a shared transfer opens its checked destination and links back to the inco
   await code.waitFor();
   assert.ok(regions.length > 1);
   assert.equal(await select.locator('option[value^="route-"]').count(), regions.length);
+  assert.match(await select.locator('option[value="route-0"]').textContent(), /沿用 x1\.\.x2/);
+  const direct = regions.find(r => r.jumps.some(p =>
+    artifact.formal.reading.slice(p.readingStart, p.readingEnd) === String(r.tag)));
+  assert.ok(direct);
   await select.selectOption("arm-0");
   const initial = await code.textContent();
   const point = await page.evaluate(() => {
@@ -2221,9 +2225,48 @@ test("a shared transfer opens its checked destination and links back to the inco
   assert.equal(await back.count(), dest.jumps.length);
   await jump.selectOption(await back.first().getAttribute("value"));
   const selected = await page.evaluate(() => CSS.highlights.get("section-target").values().next().value.toString());
-  assert.ok(selected.startsWith("(" + dest.tag + ", "));
+  assert.ok(selected.startsWith("(" + dest.tag + ", ") || selected === String(dest.tag));
+  await select.selectOption("route-" + direct.tag);
+  await jump.selectOption(await jump.locator('optgroup[label="回到传入位置"] option').first().getAttribute("value"));
+  const literal = await page.evaluate(() => CSS.highlights.get("section-target").values().next().value.toString());
+  assert.equal(literal, String(direct.tag));
   await page.locator("#section-all").click();
   assert.equal(await code.textContent(), artifact.formal.reading);
+  // The dispatch label is declared outside the section. Its assignment
+  // follows several lines whose common indentation has been stripped.
+  await select.selectOption("route-0");
+  for (const mode of ["reading", "text"]) {
+    if (mode === "text") await page.locator("#toggle-gas").click();
+    const snippet = await code.textContent();
+    assert.ok(snippet.indexOf("x0 = ") > snippet.indexOf("\n"));
+    await code.evaluate(el => {
+      el.focus();
+      const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      while (w.nextNode()) {
+        const m = /\bx0\b/.exec(w.currentNode.data);
+        if (!m) continue;
+        getSelection().setBaseAndExtent(w.currentNode, m.index, w.currentNode, m.index + 2);
+        return;
+      }
+      throw new Error("missing label assignment");
+    });
+    await page.keyboard.press("F2");
+    await page.getByRole("button", {name:"查看全文声明"}).click({timeout:2500});
+    assert.equal(await select.inputValue(), "all");
+    assert.equal(await code.textContent(), artifact.formal[mode]);
+    const activeTerm = () => page.evaluate(() => CSS.highlights.get("lang-term").values().next().value.toString());
+    assert.equal(await activeTerm(), "x0..x3");
+    await page.getByRole("button", {name:"回到引用"}).click({timeout:2500});
+    assert.equal(await select.inputValue(), "route-0");
+    assert.equal(await code.textContent(), snippet);
+    assert.equal(await activeTerm(), "x0");
+    await page.keyboard.press("Escape");
+  }
+  regions.find(r => r.tag === 0).preserved = 3;
+  await page.route(origin + "/api/artifact", req => req.fulfill({json: {analysisMs: 1, artifact}}), {times: 1});
+  await page.reload();
+  await page.locator("#artifact-progress").filter({hasText:"共享分支的标签"}).waitFor();
+  assert.ok(await page.locator("#artifact-result").isHidden());
   assert.deepEqual(errors, []);
 });
 
@@ -2329,6 +2372,20 @@ test("dynamic element fields and conditional head reads navigate their own spans
   await page.route(api, route => route.fulfill({json: {analysisMs: 1, artifact: amount}}), {times: 1});
   await load(amount.source);
   assert.match(await rows.first().textContent(), /unknown/);
+
+  const key = prefix + "805f52600360205260405f205490";
+  const index = await load(key + "045f5260205ff3");
+  assert.match(await rows.first().textContent(), /uint256.*映射键.*无符号运算/);
+  await rows.first().locator(".abi-uses button").first().click();
+  assert.match(await selected(), /slot\.mapping\(/);
+  index.layouts[0].params[0].uses.find(u => u.role === "unsigned").operation = "<";
+  await page.route(api, route => route.fulfill({json: {analysisMs: 1, artifact: index}}), {times: 1});
+  await load(index.source);
+  assert.match(await rows.first().textContent(), /unknown/);
+  await load(prefix + "803411601e575f5ffd5b5f5f5f5f84602a5af15000");
+  assert.match(await rows.first().textContent(), /uint256.*无符号运算.*调用金额/);
+  await load(prefix + "801515908034029004015f5260205ff3");
+  assert.match(await rows.first().textContent(), /uint256.*位宽未校验.*非零检测.*原值参与算术/);
 
   await load(prefix + "60020b5f5260205ff3");
   assert.match(await rows.nth(0).textContent(), /int24.*仅观察到用法.*24 位符号扩展/);
@@ -2826,6 +2883,19 @@ test("Router02 loads both complete projections and links its source with no RPC"
   await page.locator("#section-back").click();
   assert.ok(await actions.locator("option").filter({hasText:"回滚 · " + reason}).count() > 0);
   await page.locator("#toggle-gas").click();
+  assert.equal(await code.textContent(), excerpt);
+  const ordering = defs.find(def =>
+    artifact.formal.reading.startsWith("if (x0 < 0xc02a", def.body.readingStart));
+  assert.ok(ordering && ordering.calls.length > 4);
+  const decision = actions.locator("option").filter({hasText:"条件选择 · (x0 < 0xc02a"}).first();
+  await actions.selectOption(await decision.getAttribute("value"));
+  assert.equal(await scopes.inputValue(), "f" + ordering.id);
+  assert.match(await code.textContent(), /^fn f\d+\(x0: uint256\) -> \(uint256, uint256\)/);
+  await page.locator("#toggle-gas").click();
+  assert.match(await code.textContent(), /@gas\(1, 3, 3\) \(0xc02a/);
+  assert.match(await code.textContent(), /@gas\(3, 3, 3, 8\) \(x0, 0xc02a/);
+  await page.locator("#toggle-gas").click();
+  await page.locator("#section-back").click();
   assert.equal(await code.textContent(), excerpt);
   const helper = defs.find(def => def.calls.some(use =>
     arm.start <= use.start && use.end <= arm.end));

@@ -67,6 +67,10 @@ function labelOf(body, message) {
   if (message) return "错误消息 · " + message;
   const pack = /^\(hex"([a-f\d]{8})" \+\+ pack_bytes<uint256>\(x0\)\)$/.exec(body);
   if (pack) return "前缀 0x" + pack[1] + " 与一个 uint256";
+  if (body.startsWith("if ")) {
+    const test = body.slice(3, body.indexOf(" {\n"));
+    return "条件选择 · " + (test.length > 78 ? test.slice(0,75) + "…" : test);
+  }
   if (body.includes("slot.mapping(")) return "映射槽计算";
   if (body.includes("slot.array(")) return "数组槽计算";
   if (body.includes("evm.keccak256(")) return "编码与 Keccak";
@@ -194,7 +198,9 @@ export function mountSections(model, code, actions, signal, restore) {
     const head = group(select, "共享分支 · " + regions.length);
     for (const region of [...regions].sort((a,b) => a.tag - b.tag)) {
       const id = "route-" + region.tag;
-      const part = {...region.body, id, region, label:"分支 " + region.tag + " · PC " + region.pc};
+      const kept = region.preserved === 1 ? " · 沿用 x1" :
+        region.preserved ? " · 沿用 x1..x" + region.preserved : "";
+      const part = {...region.body, id, region, label:"分支 " + region.tag + " · PC " + region.pc + kept};
       add(head, part);
       for (const use of region.jumps) transfers.push({use, part});
     }
@@ -392,6 +398,16 @@ export function mountSections(model, code, actions, signal, restore) {
     get view() { return view; },
     get current() { return active; },
     get selected() { return active.selector; },
+    expand() {
+      if (active === entire) return;
+      const origin = active;
+      show(entire);
+      return () => {
+        if (active !== entire || stack.at(-1)?.part !== origin) return false;
+        back.onclick();
+        return active === origin;
+      };
+    },
     reveal(item) {
       const [lo,hi] = location(item);
       if (lo >= view.root.lo && hi <= view.root.hi) return;
