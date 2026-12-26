@@ -2137,6 +2137,96 @@ test("array fields keep their element indices and offsets in both projections",
   assert.deepEqual(errors, []);
 });
 
+test("shared prefixed words keep their literal arguments and all call sites",
+    {timeout: 30000}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport: {width: 390, height: 820}});
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  const api = origin + "/api/artifact";
+  const input = (await readFile(core + "Tests/Fixtures/shared-words.hex", "utf8")).trim();
+  const response = page.waitForResponse(api);
+  await page.goto(origin + "/decompiler?source=0x" + input);
+  const {artifact} = await (await response).json();
+  const code = page.locator("#formal-code"), menu = page.locator("#section-select");
+  await code.waitFor();
+  assert.equal(await code.textContent(), artifact.formal.reading);
+  for (const prefix of ["12345678", "4e487b71"]) {
+    const option = menu.locator("option").filter({hasText: "前缀 0x" + prefix});
+    const name = await option.getAttribute("value");
+    await menu.selectOption(name);
+    assert.ok((await code.textContent()).includes('hex"' + prefix + '" ++ pack_bytes<uint256>(x0)'));
+    const back = page.locator("#section-jump");
+    assert.equal(await back.locator("option").count(), 8);
+    await back.selectOption("0");
+    const selected = () => page.evaluate(() => CSS.highlights.get("section-target").values().next().value.toString());
+    assert.equal(await selected(), name + "(" + (prefix === "12345678" ? "0x" + "fd".repeat(32) : "0x10000") + ")");
+  }
+  const def = artifact.formal.certificate.functions.find(f =>
+    artifact.formal.reading.slice(f.body.readingStart, f.body.readingEnd).startsWith('(hex"'));
+  def.calls[0].readingEnd--;
+  await page.route(api, req => req.fulfill({json: {analysisMs: 1, artifact}}), {times: 1});
+  await page.reload();
+  await page.locator("#artifact-progress").filter({hasText:"函数声明、调用位置与正文不一致"}).waitFor();
+  assert.ok(await page.locator("#artifact-result").isHidden());
+  assert.deepEqual(errors, []);
+});
+
+test("a shared transfer opens its checked destination and links back to the incoming tuple",
+    {timeout: 30000}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport: {width: 1160, height: 800}});
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  const input = (await readFile(core + "Tests/Fixtures/shared-transfers.hex", "utf8")).trim();
+  const response = page.waitForResponse(origin + "/api/artifact");
+  await page.goto(origin + "/decompiler?source=0x" + input);
+  const {artifact} = await (await response).json();
+  const regions = artifact.formal.certificate.regions;
+  const code = page.locator("#formal-code"), select = page.locator("#section-select");
+  const jump = page.locator("#section-jump");
+  await code.waitFor();
+  assert.ok(regions.length > 1);
+  assert.equal(await select.locator('option[value^="route-"]').count(), regions.length);
+  await select.selectOption("arm-0");
+  const initial = await code.textContent();
+  const point = await page.evaluate(() => {
+    const span = CSS.highlights.get("section-route").values().next().value;
+    const rect = span.getBoundingClientRect();
+    return {x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, tag: Number(span.toString())};
+  });
+  const dest = regions.find(r => r.tag === point.tag);
+  assert.ok(dest && dest.jumps.length >= 2);
+  await page.mouse.click(point.x, point.y);
+  assert.equal(await select.inputValue(), "route-" + dest.tag);
+  const plain = s => s.replace(/^ +/gm, "");
+  for (const mode of ["reading", "text"]) {
+    if (mode === "text") await page.locator("#toggle-gas").click();
+    const {start,end,readingStart,readingEnd} = dest.body;
+    const part = Buffer.from(artifact.formal[mode]).subarray(...(mode === "text" ?
+      [start,end] : [readingStart,readingEnd]));
+    assert.equal(plain(await code.textContent()), plain(part.toString()));
+  }
+  await page.locator("#toggle-gas").click();
+  await page.locator("#section-back").click();
+  assert.equal(await code.textContent(), initial);
+  const follow = jump.locator('optgroup[label="继续到共享分支"] option').first();
+  await jump.selectOption(await follow.getAttribute("value"));
+  assert.equal(await select.inputValue(), "route-" + dest.tag);
+  const back = jump.locator('optgroup[label="回到传入位置"] option');
+  assert.equal(await back.count(), dest.jumps.length);
+  await jump.selectOption(await back.first().getAttribute("value"));
+  const selected = await page.evaluate(() => CSS.highlights.get("section-target").values().next().value.toString());
+  assert.ok(selected.startsWith("(" + dest.tag + ", "));
+  await page.locator("#section-all").click();
+  assert.equal(await code.textContent(), artifact.formal.reading);
+  assert.deepEqual(errors, []);
+});
+
 test("dynamic element fields and conditional head reads navigate their own spans",
     {timeout: 30000}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
@@ -2221,6 +2311,24 @@ test("dynamic element fields and conditional head reads navigate their own spans
   assert.match(await rows.nth(0).textContent(), /unknown.*非零检测.*原值参与算术/);
   await load(prefix + "80151581146020575f5ffd5b6007025f5260205ff3");
   assert.match(await rows.nth(0).textContent(), /bool.*转为 0 或 1.*与规范编码比较/);
+
+  const bounded = await load(prefix + "60058110601f575f5ffd5b6020025f5260205ff3");
+  assert.match(await rows.first().textContent(), /unknown.*通过这处检查时< 5/);
+  await rows.first().locator(".abi-bound button").click();
+  assert.equal(await selected(), "(x2 < 5)");
+  await page.locator("#toggle-gas").click();
+  assert.equal(await selected(), "(x2 < 5)");
+  bounded.layouts[0].params[0].upperBound.exclusive = "256";
+  await page.route(api, route => route.fulfill({json: {analysisMs: 1, artifact: bounded}}), {times: 1});
+  await load(bounded.source);
+  assert.equal(await rows.first().locator(".abi-bound").count(), 0);
+  assert.equal(await rows.first().locator(".abi-uses button").count(), 2);
+  const amount = await load(prefix + "80602435106020575f5ffd5b6020025f5260205ff3");
+  assert.match(await rows.first().textContent(), /uint256.*按原值的运算推断，位宽未校验/);
+  amount.layouts[0].params[0].uses.pop();
+  await page.route(api, route => route.fulfill({json: {analysisMs: 1, artifact: amount}}), {times: 1});
+  await load(amount.source);
+  assert.match(await rows.first().textContent(), /unknown/);
 
   await load(prefix + "60020b5f5260205ff3");
   assert.match(await rows.nth(0).textContent(), /int24.*仅观察到用法.*24 位符号扩展/);
@@ -2708,6 +2816,17 @@ test("Router02 loads both complete projections and links its source with no RPC"
   const original = Buffer.from(artifact.formal.reading).subarray(arm.readingStart, arm.readingEnd).toString();
   assert.equal(excerpt.replace(/^ +/gm, ""), original.replace(/^ +/gm, ""));
   assert.ok(excerpt.length < artifact.formal.reading.length / 4);
+  const reason = "UniswapV2Router: EXPIRED";
+  const error = actions.locator("option").filter({hasText:"错误消息 · " + reason}).first();
+  assert.ok(await actions.locator("option").filter({hasText:"回滚 · " + reason}).count() > 0);
+  await actions.selectOption(await error.getAttribute("value"));
+  assert.equal((await code.textContent()).split('ascii"' + reason + '"').length, 3);
+  await page.locator("#toggle-gas").click();
+  assert.ok((await code.textContent()).includes("memory("));
+  await page.locator("#section-back").click();
+  assert.ok(await actions.locator("option").filter({hasText:"回滚 · " + reason}).count() > 0);
+  await page.locator("#toggle-gas").click();
+  assert.equal(await code.textContent(), excerpt);
   const helper = defs.find(def => def.calls.some(use =>
     arm.start <= use.start && use.end <= arm.end));
   assert.ok(helper);

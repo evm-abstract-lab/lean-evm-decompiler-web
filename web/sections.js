@@ -11,6 +11,7 @@ const encoder = new TextEncoder();
 const tones = ["section-literal", "section-keyword", "section-fn", "section-effect"];
 function clearSyntax() {
   for (const tone of tones) CSS.highlights?.delete(tone);
+  CSS.highlights?.delete("section-route");
 }
 
 function syntax(code, text) {
@@ -56,7 +57,16 @@ function clip(view, lo, hi) {
   return {...view, root, slice};
 }
 
-function labelOf(body) {
+function messageOf(body) {
+  const last = body.slice(body.lastIndexOf("\n") + 1).trimStart();
+  const found = /^abi\.error_(?:words|copy)_window\(x\d+, x\d+, ascii"([^"]+)"/.exec(last);
+  if (found) return found[1].length > 90 ? found[1].slice(0,87) + "…" : found[1];
+}
+
+function labelOf(body, message) {
+  if (message) return "错误消息 · " + message;
+  const pack = /^\(hex"([a-f\d]{8})" \+\+ pack_bytes<uint256>\(x0\)\)$/.exec(body);
+  if (pack) return "前缀 0x" + pack[1] + " 与一个 uint256";
   if (body.includes("slot.mapping(")) return "映射槽计算";
   if (body.includes("slot.array(")) return "数组槽计算";
   if (body.includes("evm.keccak256(")) return "编码与 Keccak";
@@ -73,14 +83,15 @@ function labelOf(body) {
 const operations = {
   call_into: "外部调用", staticcall_into: "静态调用", delegatecall_into: "委托调用",
   callcode_into: "CALLCODE", sstore: "写存储", tstore: "写瞬态存储",
-  create: "创建合约", create2: "创建合约", selfdestruct: "SELFDESTRUCT",
+  create: "创建合约", create2: "创建合约",
+  create_from: "创建合约", create2_from: "创建合约", selfdestruct: "SELFDESTRUCT",
   return: "返回", stop: "停止", loop: "循环", revert: "回滚"
 };
 
 // These are landmarks in the current text, not dynamic operation counts.
 // Ignore quotes and whole identifiers which merely contain a keyword.
 function landmarks(text, offset, helpers, visit) {
-  const token = /"[^"\n]*"|\b(?:evm\.(call_into|staticcall_into|delegatecall_into|callcode_into|sstore|tstore|emit[0-4]|create2?|selfdestruct)\(|(return|stop|loop|revert)\b|(f\d+)\()/g;
+  const token = /"[^"\n]*"|\b(?:evm\.(call_into|staticcall_into|delegatecall_into|callcode_into|sstore|tstore|emit[0-4]|create2?(?:_from)?|selfdestruct)\(|(return|stop|loop|revert)\b|(f\d+)\()/g;
   let line = 1, last = 0, byte = offset, items = 0;
   const ascii = !/[^\x00-\x7f]/.test(text);
   for (const hit of text.matchAll(token)) {
@@ -95,7 +106,11 @@ function landmarks(text, offset, helpers, visit) {
     let summary = hit[3] ? " · " + helpers.get(name).label :
       name === "revert" ? text.slice(last, last + 130).match(/^revert abi\.error_\w+\(buffer, ascii"([^"]{1,90})"/)?.[1] :
       hit[1] ? " · evm." + name : "";
-    if (summary && name === "revert") summary = " · " + summary;
+    if (name === "revert") {
+      const ref = /^revert (f\d+)\(/.exec(text.slice(last,last + 32));
+      if (ref) summary = helpers.get(ref[1])?.message;
+      if (summary) summary = " · " + summary;
+    }
     visit(line, label + (summary || ""), byte, byte + hit[0].length, hit[3]);
     if (++items === 1024) break;
   }
@@ -122,7 +137,7 @@ export function mountSections(model, code, actions, signal, restore) {
   const toggle = $("toggle-sections");
   const back = $("section-back"), all = $("section-all"), size = $("section-size");
   const message = $("section-context");
-  const {layouts, functions: defs = [], reading, full} = model;
+  const {layouts, functions: defs = [], regions = [], reading, full} = model;
   panel.hidden = true;
   toggle.hidden = true;
   panel.classList.remove("revealed");
@@ -133,14 +148,14 @@ export function mountSections(model, code, actions, signal, restore) {
   clearSyntax();
   CSS.highlights?.delete("section-target");
   const arms = layouts?.filter(item => item.branch) ?? [];
-  if (!reading || (!defs.length && !arms.length)) return;
+  if (!reading || (!defs.length && !arms.length && !regions.length)) return;
   toggle.hidden = false;
   toggle.onclick = () => {
     toggle.setAttribute("aria-expanded", String(panel.classList.toggle("revealed")));
   };
 
   const total = reading.lines(0, reading.root.hi).count;
-  const parts = new Map(), helpers = new Map(), entries = new Map();
+  const parts = new Map(), helpers = new Map(), entries = new Map(), transfers = [];
   const entire = {id:"all", label:"完整程序", start:0, end:full.root.hi, readingStart:0, readingEnd:reading.root.hi};
   function add(parent, part) {
     part.count = reading.lines(part.readingStart, part.readingEnd).count;
@@ -166,17 +181,45 @@ export function mountSections(model, code, actions, signal, restore) {
     const head = group(select, "提取的纯函数 · " + defs.length);
     for (const def of defs) {
       const id = "f" + def.id, body = def.body;
-      const title = labelOf(reading.slice(body.readingStart, body.readingEnd));
+      const source = reading.slice(body.readingStart, body.readingEnd);
+      const message = messageOf(source);
+      const title = labelOf(source, message);
       const part = {id, start:def.start, end:body.end + 2, readingStart:def.readingStart,
         readingEnd:body.readingEnd + 2, label:id + " · " + title, def};
       add(head, part);
-      helpers.set(id, {part, label:title});
+      helpers.set(id, {part, label:title, message});
     }
+  }
+  if (regions.length) {
+    const head = group(select, "共享分支 · " + regions.length);
+    for (const region of [...regions].sort((a,b) => a.tag - b.tag)) {
+      const id = "route-" + region.tag;
+      const part = {...region.body, id, region, label:"分支 " + region.tag + " · PC " + region.pc};
+      add(head, part);
+      for (const use of region.jumps) transfers.push({use, part});
+    }
+    transfers.sort((a,b) => a.use.start - b.use.start);
+  }
+
+  // Body intervals are disjoint and ordered, even when the same PC
+  // occurs more than once with different incoming argument layouts.
+  function containing(item) {
+    let lo = 0, hi = regions.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (regions[mid].body.end <= item.start) lo = mid + 1;
+      else hi = mid;
+    }
+    const region = regions[lo];
+    if (region && region.body.start <= item.start && item.end <= region.body.end)
+      return parts.get("route-" + region.tag);
+    return [...entries.values()].find(p => p.start <= item.start && item.end <= p.end);
   }
 
   const stack = [];
-  const first = parts.get(restore) || (total >= 1000 && arms.length > 1 ? parts.get("arm-0") : entire);
-  let active = first, view, metered, list = [];
+  const focus = total >= 1000 && (arms.length > 1 || regions.length);
+  const first = parts.get(restore) || (focus && parts.get("arm-0")) || entire;
+  let active = first, view, metered, list = [], outgoing = [];
   function show(part, remember = true) {
     if (!part || part === active) return;
     if (remember) {
@@ -195,15 +238,21 @@ export function mountSections(model, code, actions, signal, restore) {
   function location(item) {
     return metered ? [item.start, item.end] : [item.readingStart, item.readingEnd];
   }
+  function tagRange(edge) {
+    const start = location(edge.use)[0];
+    const lo = start + (view.bytes[start] === 40 ? 1 : 0);
+    return actions.range(view, lo, lo + String(edge.part.region.tag).length);
+  }
   function visitCall(use) {
-    const caller = [...entries.values()].find(p =>
-      p.start <= use.start && p.end >= use.end) || parts.get("main") || entire;
+    const caller = containing(use) || parts.get("main") || entire;
     show(caller);
     mark(...location(use));
   }
   function fillJumps() {
     const label = option(jump, "", "操作定位");
     list = [];
+    outgoing = active.region || active.selector ? transfers.filter(({use}) =>
+      active.start <= use.start && use.end <= active.end) : [];
     function link(parent, text, run) {
       option(parent, String(list.length), text);
       list.push(run);
@@ -211,18 +260,36 @@ export function mountSections(model, code, actions, signal, restore) {
     if (active.def) {
       const first = group(jump, "回到调用点");
       for (const [i, use] of active.def.calls.entries()) {
-        const parent = [...entries.values()].find(p => p.start <= use.start && p.end >= use.end);
-        link(first, (i+1) + " · " + (parent?.selector || "主程序"), () => visitCall(use));
+        const parent = containing(use);
+        link(first, (i+1) + " · " + (parent?.selector || parent?.label || "主程序"), () => visitCall(use));
       }
       label.textContent = "调用位置 · " + list.length;
     } else {
       const original = metered ? full : reading;
       const [start,end] = location(active);
+      const successors = new Map();
+      for (const {use,part} of outgoing) if (!successors.has(part.id)) successors.set(part.id, {part,use});
+      if (successors.size) {
+        const next = group(jump, "继续到共享分支");
+        for (const {part,use} of successors.values()) {
+          const line = original.lines(start, location(use)[0]).count;
+          link(next, line + " 行 → " + part.label, () => part === active ? mark(...location(use)) : show(part));
+        }
+      }
+      const origins = active.region?.jumps;
+      if (origins?.length) {
+        const previous = group(jump, "回到传入位置");
+        for (const [i,use] of origins.entries()) {
+          const parent = containing(use);
+          link(previous, (i+1) + " · " + (parent?.selector || parent?.label || "主程序"), () => visitCall(use));
+        }
+      }
       const positions = group(jump, "按当前片段的行号定位");
       const n = landmarks(original.slice(start, end),start,helpers,(line,name,from,to,helper) =>
         link(positions, line + " 行 · " + name, () =>
           helper ? show(helpers.get(helper).part) : mark(from,to)));
-      label.textContent = "操作定位 · " + (n === 1024 ? "前 1,024" : countText(n));
+      label.textContent = successors.size ? "后续分支 " + successors.size + " · 操作 " + countText(n) :
+        "操作定位 · " + (n === 1024 ? "前 1,024" : countText(n));
     }
     jump.disabled = list.length === 0;
   }
@@ -237,14 +304,15 @@ export function mountSections(model, code, actions, signal, restore) {
     size.textContent = active === entire ? countText(total) + " 行" :
       countText(active.count) + " / " + countText(total) + " 行";
     size.title = "按阅读正文统计";
-    message.textContent = active.selector ?
+    jump.replaceChildren();
+    fillJumps();
+    message.textContent = outgoing.length ? "点击带下划线的编号前往后续分支" :
+      active.region ? "来自 " + countText(active.region.jumps.length) + " 处传入位置" : active.selector ?
       (active.shared ? "共用分支节选，多个入口可能到达" : "入口分支节选，前后可能还有共用逻辑") :
       active.def ? "纯函数 · " + countText(active.def.calls.length) + " 个调用点" :
       defs.length ? "点击 f 编号查看纯函数" : "从菜单选择入口分支";
     panel.hidden = false;
     CSS.highlights?.delete("section-target");
-    jump.replaceChildren();
-    fillJumps();
     return view;
   }
   select.onchange = () => show(parts.get(select.value));
@@ -266,19 +334,32 @@ export function mountSections(model, code, actions, signal, restore) {
     if (dest.metered === metered) code.scrollTo(dest.left, dest.top);
   };
   code.addEventListener("click", e => {
-    if (!helpers.size || !window.getSelection()?.isCollapsed) return;
+    if ((!helpers.size && !outgoing.length) || !window.getSelection()?.isCollapsed) return;
     const pos = document.caretPositionFromPoint?.(e.clientX, e.clientY);
     const node = pos?.offsetNode;
     if (node?.nodeType !== Node.TEXT_NODE || !code.contains(node)) return;
-    const word = [...node.data.matchAll(/\bf\d+(?=\()/g)].find(m =>
+    const word = [...node.data.matchAll(/\bf\d+(?=\()|\b\d+\b/g)].find(m =>
       m.index <= pos.offset && pos.offset <= m.index + m[0].length);
-    const part = word && helpers.get(word[0])?.part;
-    if (!part || part === active) return;
+    if (!word) return;
+    const part = helpers.get(word[0])?.part;
+    if (part === active || (!part && !outgoing.length)) return;
     const r = new Range();
     r.setStart(node,word.index);
     r.setEnd(node,word.index+word[0].length);
     const rect = r.getBoundingClientRect();
     if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) return;
+    if (!part) {
+      // Only a validated transfer range can turn a number into a link.
+      for (const edge of outgoing) {
+        if (String(edge.part.region.tag) !== word[0]) continue;
+        const range = tagRange(edge);
+        if (range.compareBoundaryPoints(Range.START_TO_START,r) !== 0) continue;
+        e.stopImmediatePropagation();
+        show(edge.part);
+        return;
+      }
+      return;
+    }
     // A quoted payload can spell the same token. Only real calls and
     // declarations from the artifact qualify for this jump.
     const expected = [part,...part.def.calls].filter(it => {
@@ -300,14 +381,21 @@ export function mountSections(model, code, actions, signal, restore) {
   }, {once:true});
   return {
     render,
-    paint() { syntax(code,code.textContent); },
+    paint() {
+      syntax(code,code.textContent);
+      if (CSS.highlights && outgoing.length) {
+        const marks = new Highlight();
+        for (const edge of outgoing.slice(0,1024)) marks.add(tagRange(edge));
+        CSS.highlights.set("section-route",marks);
+      }
+    },
     get view() { return view; },
     get current() { return active; },
     get selected() { return active.selector; },
     reveal(item) {
       const [lo,hi] = location(item);
       if (lo >= view.root.lo && hi <= view.root.hi) return;
-      show(entire);
+      show((regions.length && containing(item)) || entire);
     },
     rename(selector, hint) {
       const part = entries.get(selector);

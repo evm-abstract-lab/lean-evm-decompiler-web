@@ -224,7 +224,39 @@ function inspectArtifact(a, expected) {
   model.full = projection(full, a.mapping, "start", "end");
   model.reading = projection(visible, body, "readingStart", "readingEnd");
   model.layouts = inferredLayouts(model, project);
+  model.regions = regionsIn(model, project);
   return model;
+}
+
+// Separate a physical entry from its incoming label. The same byte
+// offset can have several checked entry layouts in the dispatch loop.
+function regionsIn({a, full, reading}, project) {
+  const cert = a.formal.certificate, regions = cert.regions;
+  if (regions === undefined) return [];
+  const conflict = "共享分支的标签、跳转或目标位置与正文不一致。";
+  const inside = (view, lo, hi) => nat(lo) && nat(hi) && lo < hi && hi <= view.root.hi &&
+    view.boundary(lo) && view.boundary(hi);
+  const pair = p => p && inside(full, p.start, p.end) && inside(reading, p.readingStart, p.readingEnd) &&
+    project(p.start) === p.readingStart && project(p.end) === p.readingEnd;
+  requireField(cert.kind === "structured" && Array.isArray(regions) && regions.length <= cert.rows.length, conflict);
+  const tags = new Set(), seen = new Set();
+  let previous = 0;
+  for (const r of regions) {
+    const row = cert.rows[r?.step], p = r?.body;
+    requireField(row?.opcode === 0x5b && nat(r.step) && r.pc === row.pc && nat(r.tag) &&
+      r.tag < regions.length && !tags.has(r.tag) && pair(p) && p.start >= previous &&
+      Array.isArray(r.jumps), conflict);
+    tags.add(r.tag);
+    previous = p.end;
+    for (const jump of r.jumps) {
+      requireField(pair(jump) && !seen.has(jump.start), conflict);
+      const prefix = reading.slice(jump.readingStart, Math.min(jump.readingStart + 24, jump.readingEnd));
+      const match = /^\(?(\d+)(?:, |$)/.exec(prefix);
+      requireField(match && match[1] === String(r.tag), conflict);
+      seen.add(jump.start);
+    }
+  }
+  return regions;
 }
 
 // Function bodies are shared, while every use has its own leading
@@ -247,12 +279,18 @@ function functionsIn(formal, full, visible, prefix, project) {
     requireField(def?.id === i && pair(p) && p.start > at && p.readingStart > readingAt &&
       Array.isArray(def.calls) && def.calls.length >= 2, conflict);
     const header = decoder.decode(full.subarray(at, p.start));
+    const word = header === "fn f" + i + "(x0: uint256) -> bytes {\n  ";
     requireField(header === decoder.decode(visible.subarray(readingAt, p.readingStart)) &&
-      header.startsWith("fn f" + i + "(x0: bytes") && header.endsWith(" {\n  ") &&
+      (word || header.startsWith("fn f" + i + "(x0: bytes")) && header.endsWith(" {\n  ") &&
       !header.slice(0, -3).includes("\n") &&
       decoder.decode(full.subarray(p.end, p.end + 4)) === "\n}\n\n" &&
       decoder.decode(visible.subarray(p.readingEnd, p.readingEnd + 4)) === "\n}\n\n", conflict);
-    index.push({...def, start: at, readingStart: readingAt, header: header.trimEnd()});
+    if (word) {
+      const body = decoder.decode(visible.subarray(p.readingStart, p.readingEnd));
+      requireField(/^\(hex"(?:[0-9a-f]{2})*" \+\+ pack_bytes<uint256>\(x0\)\)$/.test(body) &&
+        body === decoder.decode(full.subarray(p.start, p.end)), conflict);
+    }
+    index.push({...def, start: at, readingStart: readingAt, header: header.trimEnd(), word});
     at = p.end + 4;
     readingAt = p.readingEnd + 4;
   }
@@ -262,7 +300,10 @@ function functionsIn(formal, full, visible, prefix, project) {
     for (const use of def.calls) {
       requireField(pair(use) && use.start >= previous && use.readingStart >= readingAt, conflict);
       const call = decoder.decode(visible.subarray(use.readingStart, use.readingEnd));
-      requireField(call.startsWith("f" + def.id + "(") && /^f\d+\(buffer(?:, x\d+)*\)$/.test(call) &&
+      const literal = def.word && /^f\d+\((0|[1-9]\d{0,4}|0x[1-9a-f][0-9a-f]{4,63})\)$/.exec(call);
+      const valid = def.word ? literal && (literal[1].startsWith("0x") || Number(literal[1]) < 65536) &&
+        call === decoder.decode(full.subarray(use.start, use.end)) : /^f\d+\(buffer(?:, x\d+)*\)$/.test(call);
+      requireField(valid && call.startsWith("f" + def.id + "(") &&
         decoder.decode(full.subarray(use.start, use.start + call.indexOf("(") + 1)) === call.slice(0, call.indexOf("(") + 1),
         conflict);
       calls.push({id: def.id, use});
@@ -272,7 +313,9 @@ function functionsIn(formal, full, visible, prefix, project) {
   calls.sort((a,b) => a.use.start - b.use.start);
   let i = 0, pos = readingAt, unit = 0;
   const main = decoder.decode(visible.subarray(readingAt));
-  for (const hit of main.matchAll(/"[^"\n]*"|\bf(\d+)\(buffer(?:, x\d+)*\)/g)) {
+  // Each full invocation has already been checked against its declaration.
+  // Visit every unquoted function token and require exactly one anchor.
+  for (const hit of main.matchAll(/"[^"\n]*"|\bf(\d+)\((?:(?:buffer(?:, x\d+)*|0x[0-9a-f]+|\d+)\))?/g)) {
     if (!hit[1]) continue;
     pos += encoder.encode(main.slice(unit, hit.index)).length;
     const call = calls[i++];
@@ -671,15 +714,37 @@ function inferredLayouts({a, full, reading}, project) {
       f.params.every(p => b.start <= p.start && p.end <= b.end &&
         b.readingStart <= p.readingStart && p.readingEnd <= b.readingEnd);
   }
+  // Recheck polarity and the literal in the linked comparison. Use
+  // BigInt even for a value which fits in a single ABI word.
+  function checkedBound(b) {
+    if (!corresponding(b) || !["<",">","<=",">="].includes(b.operation) ||
+        typeof b.wordFirst !== "boolean" || typeof b.below !== "boolean" ||
+        typeof b.exclusive !== "string" || !/^[1-9]\d{0,77}$/.test(b.exclusive)) return;
+    const n = BigInt(b.exclusive);
+    if (n >= 1n << 256n || (b.operation.startsWith("<") === b.wordFirst) !== b.below) return;
+    const k = n - (b.below === b.operation.endsWith("=") ? 1n : 0n);
+    const literal = k < 65536n ? String(k) : "0x" + k.toString(16);
+    const term = reading.slice(b.readingStart, b.readingEnd);
+    if (b.wordFirst ? term.endsWith(" " + b.operation + " " + literal + ")") :
+        term.startsWith("(" + literal + " " + b.operation + " ")) return b;
+  }
   function withUses(p) {
-    if (p.uses === undefined) return p;
+    if (p.uses === undefined && p.upperBound === undefined && !p.evidence.includes("byUse")) return p;
     const uses = [];
     if (Array.isArray(p.uses)) for (const use of p.uses) {
       if (use && typeof use.role === "string" && Object.hasOwn(operandUses, use.role) &&
           operandUses[use.role].indexOf(use.operation) > 0 && corresponding(use) &&
           !uses.some(other => other.role === use.role)) uses.push(use);
     }
-    return {...p, uses};
+    const upperBound = checkedBound(p.upperBound);
+    if (p.evidence.includes("byUse") &&
+        (p.kind !== "word" || p.candidate !== "uint256" || p.bits != null || p.upperBound ||
+         p.evidence.some(e => !["head","conditional","byUse"].includes(e)) ||
+         !uses.some(u => u.role === "arithmetic") || !uses.some(u => u.role === "unsigned") ||
+         uses.some(u => ["signed","account","slot"].includes(u.role)))) {
+      return {...p, uses, upperBound, candidate:"unknown", evidence:p.evidence.filter(e => e !== "byUse")};
+    }
+    return {...p, uses, upperBound};
   }
   return a.layouts.filter(f => positioned(f) && typeof f.selector === "string" &&
     /^0x[0-9a-f]{8}$/.test(f.selector) && Array.isArray(f.params) && f.params.every(param))
@@ -909,6 +974,8 @@ function mountLayouts(model, elements, isFull, termHelp, signal, sections) {
       const shape = p.kind === "array" ? "数组" : p.kind === "tuple" ? "元组 / 结构体" :
         p.kind === "bytes" ? "字节串" : "";
       if (shape) type.append(element("small", "", shape));
+      if (p.evidence.includes("byUse"))
+        type.append(element("small", "", "按原值的运算推断，位宽未校验"));
       if (p.candidate === "bytes" && p.stride === 1)
         type.append(element("small", "", "也兼容 string"));
       if (p.bits === 160 && ["address", "address[]"].includes(p.candidate))
@@ -920,6 +987,14 @@ function mountLayouts(model, elements, isFull, termHelp, signal, sections) {
         p.bits != null && ["mask", "signextend", "leftAligned"].includes(e) ?
           p.bits + " 位" + abiEvidence[e] : abiEvidence[e]);
       const evidence = element("td", "", clues.join("、") || "—");
+      if (p.upperBound) {
+        const n = BigInt(p.upperBound.exclusive);
+        const limit = n < 65536n ? String(n) : (n & (n-1n)) === 0n ?
+          "2^" + (n.toString(2).length-1) : "0x" + n.toString(16);
+        const guard = element("small", "abi-bound", "头部字通过这处检查时");
+        guard.append(readLink(p.upperBound, "< " + limit, "定位无符号范围检查"));
+        evidence.append(guard);
+      }
       if (p.uses?.length) {
         const uses = element("small", "abi-uses", "原值用于");
         for (const use of p.uses) {

@@ -250,7 +250,8 @@ html:has(#formal-fullscreen[open]) { overflow: hidden; }
 }
 #abi-params button:hover { text-decoration: underline; text-underline-offset: 3px; }
 #abi-params small { display: block; font-size: 12px; color: #b2c1d8; }
-#abi-params .abi-uses { display: flex; gap: 2px 6px; align-items: baseline; flex-wrap: wrap; }
+#abi-params :is(.abi-uses, .abi-bound) { display: flex; gap: 2px 6px; align-items: baseline; flex-wrap: wrap; }
+#abi-params .abi-bound button { font: inherit; overflow-wrap: anywhere; }
 #abi-params .abi-uses button { font: inherit; white-space: nowrap; }
 #abi-params .abi-suggestion { color: #f4d7a0; }
 #abi-params tr:has([aria-current="true"]) { background: #3c4050; }
@@ -464,6 +465,7 @@ html:has(#formal-fullscreen[open]) { overflow: hidden; }
 #section-context { max-width: 31ch; }
 #formal-code::highlight(section-target) { background: #644f2a; color: #fff1bd; }
 #formal-code::highlight(section-fn) { color: #b5b9ff; text-decoration: underline; }
+#formal-code::highlight(section-route) { color: #70e1da; text-decoration: underline; }
 #formal-code::highlight(section-keyword) { color: #bea6ff; }
 #formal-code::highlight(section-effect) { color: #ffab9e; }
 #formal-code::highlight(section-literal) { color: #efc58c; }
