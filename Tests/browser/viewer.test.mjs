@@ -2516,6 +2516,15 @@ test("dynamic element fields and conditional head reads navigate their own spans
   await load(prefix + "801515908034029004015f5260205ff3");
   assert.match(await rows.first().textContent(), /uint256.*位宽未校验.*非零检测.*原值参与算术/);
 
+  // The cursor reload now resolves to the previous allocation plus
+  // 32 bytes. A shifted read must not inherit the matching index.
+  const base = prefix.slice(0,-6) + "6040516020016040526040516004356004018035602002906020018260200137";
+  const array = offset => base + "60" + offset + "015173" + "ff".repeat(20) + "165f5260205ff3";
+  await load(array("20"));
+  assert.match(await rows.first().textContent(), /address\[\].*uint160\[\]/);
+  await load(array("21"));
+  assert.match(await rows.first().textContent(), /unknown\[\]/);
+
   const signed = await load(prefix + "80601c575f5ffd5b5f135f5260205ff3");
   assert.match(await rows.first().textContent(), /int256.*按原值的运算推断.*与零比较.*有符号运算/);
   await rows.first().locator(".abi-uses button").last().click();
