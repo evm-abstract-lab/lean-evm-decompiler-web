@@ -297,14 +297,21 @@ function functionsIn(formal, full, visible, prefix, project) {
     requireField(def?.id === i && pair(p) && p.start > at && p.readingStart > readingAt &&
       Array.isArray(def.calls) && def.calls.length >= 2, conflict);
     const header = decoder.decode(full.subarray(at, p.start));
-    const scalar = /^fn f(\d+)\((x0: uint256(?:, x\d+: uint256){0,5})\) -> [a-z0-9*(), ]+ \{\n  $/.exec(header);
-    const params = scalar?.[2].split(", ") ?? [];
-    const select = params.length && decoder.decode(visible.subarray(p.readingStart, p.readingStart + 3)) === "if ";
+    // The lowering may use a live word as the first priced argument.
+    // Check the parameter numbers and arity in both invocation forms.
+    const ordinary = /^fn f(\d+)\((x0: (bytes|uint256)(?:, x\d+: uint256){0,11})\) -> [a-z0-9*(), ]+ \{\n  $/.exec(header);
+    const params = ordinary?.[2].split(", ") ?? [];
+    const buffered = ordinary?.[3] === "bytes";
+    const start = decoder.decode(visible.subarray(p.readingStart, p.readingStart + 4));
+    const select = start.startsWith("if ");
+    const linear = start === "let ";
     const reply = header === "fn f" + i + "(x0: uint256, x1: bytes) -> bytes {\n  ";
-    const word = !select && header === "fn f" + i + "(x0: uint256) -> bytes {\n  ";
+    const word = !select && !linear && header === "fn f" + i + "(x0: uint256) -> bytes {\n  ";
+    const typed = ordinary && ordinary[1] === String(i) &&
+      params.every((s,n) => s === "x" + n + (buffered && !n ? ": bytes" : ": uint256")) &&
+      (buffered || (select && params.length <= 6) || (linear && params.length <= 11));
     requireField(header === decoder.decode(visible.subarray(readingAt, p.readingStart)) &&
-      (word || reply || (select && scalar[1] === String(i) && params.every((s,n) => s === "x" + n + ": uint256")) ||
-        header.startsWith("fn f" + i + "(x0: bytes")) && header.endsWith(" {\n  ") &&
+      (word || reply || typed) &&
       !header.slice(0, -3).includes("\n") &&
       decoder.decode(full.subarray(p.end, p.end + 4)) === "\n}\n\n" &&
       decoder.decode(visible.subarray(p.readingEnd, p.readingEnd + 4)) === "\n}\n\n", conflict);
@@ -320,7 +327,7 @@ function functionsIn(formal, full, visible, prefix, project) {
         body === decoder.decode(full.subarray(p.start, p.end)), conflict);
     }
     index.push({...def, start: at, readingStart: readingAt, header: header.trimEnd(),
-      word, reply, inputs:select ? params.length : 0});
+      word, reply, buffered, inputs:params.length, unpriced:select && !buffered});
     at = p.end + 4;
     readingAt = p.readingEnd + 4;
   }
@@ -333,12 +340,22 @@ function functionsIn(formal, full, visible, prefix, project) {
       const literal = def.word && /^f\d+\((0|[1-9]\d{0,4}|0x[1-9a-f][0-9a-f]{4,63})\)$/.exec(call);
       const valid = def.word ? literal && (literal[1].startsWith("0x") || Number(literal[1]) < 65536) :
         def.reply ? call === "f" + def.id + "(evm.returndatasize(), evm.returndata())" :
-        def.inputs ? /^f\d+\(x\d+(?:, x\d+)*\)$/.test(call) && call.split(", ").length === def.inputs :
-          /^f\d+\(buffer(?:, x\d+)*\)$/.test(call);
-      requireField(valid && call.startsWith("f" + def.id + "(") &&
-        (!(def.word || def.inputs) || call === decoder.decode(full.subarray(use.start, use.end))) &&
-        decoder.decode(full.subarray(use.start, use.start + call.indexOf("(") + 1)) === call.slice(0, call.indexOf("(") + 1),
-        conflict);
+        (def.buffered ? /^f\d+\(buffer(?:, x\d+)*\)$/ : /^f\d+\(x\d+(?:, x\d+)*\)$/).test(call) &&
+          call.split(", ").length === def.inputs;
+      const head = "f" + def.id + "(";
+      requireField(valid && call.startsWith(head) &&
+        decoder.decode(full.subarray(use.start, use.start + head.length)) === head, conflict);
+      if (!def.buffered && !def.reply) {
+        const original = decoder.decode(full.subarray(use.start, use.end));
+        // The projection check already parses each price. Only a linear
+        // helper may have a price here, right before the first word.
+        if (original !== call) {
+          const args = call.slice(head.length);
+          const price = original.slice(head.length, -args.length);
+          requireField(!def.word && !def.unpriced && original.endsWith(args) &&
+            price.startsWith("@gas(") && price.endsWith(") ") && !price.includes("@", 1), conflict);
+        }
+      }
       calls.push({id: def.id, use});
       previous = use.end;
     }

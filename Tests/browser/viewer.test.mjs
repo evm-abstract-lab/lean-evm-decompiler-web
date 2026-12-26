@@ -2266,6 +2266,76 @@ test("shared reply slices and nested decisions keep distinct caller locations",
   assert.deepEqual(errors, []);
 });
 
+test("scalar helpers keep the first argument's fees and reject a renamed parameter",
+    {timeout: 30000}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:1100, height:740}});
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  const api = origin + "/api/artifact";
+  const input = (await readFile(core + "Tests/Fixtures/shared-scalars.hex", "utf8")).trim();
+  const pending = page.waitForResponse(api);
+  await page.goto(origin + "/decompiler?source=0x" + input);
+  const {artifact} = await (await pending).json();
+  const code = page.locator("#formal-code");
+  await code.waitFor();
+  const f = artifact.formal;
+  assert.equal(await code.textContent(), f.reading);
+  assert.ok(f.reading.startsWith("fn f0(x0: uint256) -> (uint256*4) {"));
+  assert.ok(!f.reading.includes("buffer"));
+  const [def] = f.certificate.functions;
+  assert.equal(def.calls.length, 12);
+  const actions = page.locator("#section-jump");
+  // The same lexical token occurs 72 times. Pick the second one and
+  // check the actual range, then switch projections without losing the filter.
+  await page.setViewportSize({width:390, height:830});
+  const outline = page.locator("#section-outline");
+  const rows = outline.locator("#outline-rows button");
+  await page.locator("#outline-toggle").click();
+  await outline.locator('button[data-group="write"]').click();
+  assert.equal(await rows.count(), 72);
+  assert.ok(await outline.evaluate(box => box.scrollWidth <= box.clientWidth + 1));
+  assert.ok(await page.locator("#section-nav").evaluate(nav => nav.scrollWidth <= nav.clientWidth + 1));
+  assert.equal(await outline.locator('button[aria-pressed="true"]').textContent(), "写入 72");
+  const findMark = () => page.evaluate(() => {
+    const target = CSS.highlights.get("section-target").values().next().value;
+    const start = document.createRange();
+    start.selectNodeContents(document.querySelector("#formal-code"));
+    start.setEnd(target.startContainer, target.startOffset);
+    return [target.toString(), start.toString().length];
+  });
+  for (const view of ["reading","text"]) {
+    if (view === "text") await page.locator("#toggle-gas").click();
+    const expected = f[view].indexOf("evm.sstore(1,");
+    assert.ok(expected > 0);
+    await rows.nth(1).click();
+    assert.deepEqual(await findMark(), ["evm.sstore(", expected]);
+    assert.equal(await rows.nth(1).getAttribute("aria-current"), "location");
+    assert.equal(await code.textContent(), f[view]);
+  }
+  await page.locator("#toggle-gas").click();
+  await page.locator("#outline-toggle").click();
+  assert.ok(await outline.isHidden());
+  for (const [i, gas] of [[0,false], [11,true]]) {
+    await page.locator("#section-select").selectOption("f0");
+    if (gas) await page.locator("#toggle-gas").click();
+    await actions.selectOption(String(i));
+    const call = def.calls[i];
+    const expected = gas ? f.text.slice(call.start, call.end) : f.reading.slice(call.readingStart, call.readingEnd);
+    const selected = await page.evaluate(() => CSS.highlights.get("section-target").values().next().value.toString());
+    assert.equal(selected, expected);
+    assert.match(selected, gas ? /^f0\(@gas\(3, 3, 3\) x\d+\)$/ : /^f0\(x0\)$/);
+  }
+  for (const view of ["text","reading"]) f[view] = f[view].replace("f0(x0:", "f0(x1:");
+  await page.route(api, route => route.fulfill({json:{analysisMs:1,artifact}}), {times:1});
+  await page.reload();
+  await page.locator("#artifact-progress").filter({hasText:"函数声明、调用位置与正文不一致"}).waitFor();
+  assert.ok(await page.locator("#artifact-result").isHidden());
+  assert.deepEqual(errors, []);
+});
+
 test("shared prefixed words keep their literal arguments and all call sites",
     {timeout: 30000}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
@@ -3034,6 +3104,15 @@ test("Router02 loads both complete projections and links its source with no RPC"
   assert.equal(excerpt.replace(/^ +/gm, ""), original.replace(/^ +/gm, ""));
   assert.ok(excerpt.length < artifact.formal.reading.length / 4);
   const reason = "UniswapV2Router: EXPIRED";
+  await page.locator("#outline-toggle").click();
+  const failures = page.locator('#outline-options button[data-group="fail"]');
+  await failures.click();
+  const revert = page.locator("#outline-rows button").filter({hasText:reason}).first();
+  await revert.click();
+  assert.equal(await page.evaluate(() => CSS.highlights.get("section-target")
+    .values().next().value.toString()), "revert");
+  assert.equal(await code.textContent(), excerpt);
+  await page.locator("#outline-toggle").click();
   const error = actions.locator("option").filter({hasText:"错误消息 · " + reason}).first();
   assert.ok(await actions.locator("option").filter({hasText:"回滚 · " + reason}).count() > 0);
   await actions.selectOption(await error.getAttribute("value"));

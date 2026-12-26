@@ -90,13 +90,14 @@ const operations = {
   callcode_into: "CALLCODE", sstore: "写存储", tstore: "写瞬态存储",
   create: "创建合约", create2: "创建合约",
   create_from: "创建合约", create2_from: "创建合约", selfdestruct: "SELFDESTRUCT",
-  return: "返回", stop: "停止", loop: "循环", revert: "回滚"
+  return: "返回", stop: "停止", loop: "循环", revert: "回滚", invalid:"无效指令",
+  bad_jump:"无效跳转", bad_branch:"无效分支", stack_underflow:"栈下溢"
 };
 
 // These are landmarks in the current text, not dynamic operation counts.
 // Ignore quotes and whole identifiers which merely contain a keyword.
 function landmarks(text, offset, helpers, visit) {
-  const token = /"[^"\n]*"|\b(?:evm\.(call_into|staticcall_into|delegatecall_into|callcode_into|sstore|tstore|emit[0-4]|create2?(?:_from)?|selfdestruct)\(|(return|stop|loop|revert)\b|(f\d+)\()/g;
+  const token = /"[^"\n]*"|\b(?:evm\.(call_into|staticcall_into|delegatecall_into|callcode_into|sstore|tstore|emit[0-4]|create2?(?:_from)?|selfdestruct|bad_jump|bad_branch|stack_underflow)\(|(return|stop|loop|revert|invalid)\b|(f\d+)\()/g;
   let line = 1, last = 0, byte = offset, items = 0;
   const ascii = !/[^\x00-\x7f]/.test(text);
   for (const hit of text.matchAll(token)) {
@@ -116,10 +117,114 @@ function landmarks(text, offset, helpers, visit) {
       if (ref) summary = helpers.get(ref[1])?.message;
       if (summary) summary = " · " + summary;
     }
-    visit(line, label + (summary || ""), byte, byte + hit[0].length, hit[3]);
+    visit(line, label + (summary || ""), byte, byte + hit[0].length, hit[3], name, hit.index);
     if (++items === 1024) break;
   }
   return items;
+}
+
+// A compact index into the exact current projection. It has no control-flow
+// interpretation. Use the validated byte range to navigate, even when two
+// operations have identical text or share a source program counter.
+const categories = [
+  ["main", "关键操作"], ["calls", "调用与创建"], ["write", "写入"], ["logs", "日志"],
+  ["exit", "正常退出"], ["fail", "回滚与异常"], ["loop", "循环"], ["all", "全部"]
+];
+
+function category(kind) {
+  if (kind === "return" || kind === "stop") return "exit";
+  if (kind === "revert" || kind === "invalid" || kind === "bad_jump" ||
+      kind === "bad_branch" || kind === "stack_underflow") return "fail";
+  if (kind === "loop") return "loop";
+  if (kind === "sstore" || kind === "tstore") return "write";
+  if (kind.startsWith("emit")) return "logs";
+  return "calls";
+}
+
+function operationOutline(signal, reveal) {
+  const toggle = $("outline-toggle"), box = $("section-outline");
+  const menu = $("outline-options"), body = $("outline-rows"), note = $("outline-note");
+  let rows = [], opened = false, preference = "main", last, source = "", truncated = false;
+  function reset() {
+    menu.replaceChildren();
+    body.replaceChildren();
+    note.textContent = "";
+    last = null;
+  }
+  function repaint() {
+    reset();
+    toggle.hidden = !rows.length;
+    toggle.setAttribute("aria-expanded", String(opened && rows.length > 0));
+    box.hidden = !(opened && rows.length);
+    if (box.hidden) return;
+    const counts = {main:0, all:rows.length};
+    for (const row of rows) {
+      counts[row.group] = (counts[row.group] || 0) + 1;
+      if (row.group !== "fail") counts.main++;
+    }
+    const summary = counts.main > 0 && counts.main < counts.all;
+    const available = preference === "main" ? summary : counts[preference];
+    const selected = available ? preference : summary ? "main" : "all";
+    for (const [id, title] of categories) {
+      if (!counts[id] || id === "main" && counts.main === counts.all) continue;
+      const item = document.createElement("button");
+      item.type = "button";
+      item.dataset.group = id;
+      item.setAttribute("aria-pressed", String(selected === id));
+      item.textContent = title + " " + countText(counts[id]);
+      menu.append(item);
+    }
+    note.textContent = (truncated ? "仅列出前 1,024 个定位点中的操作。" : "") +
+      (selected === "main" ? "关键操作省略回滚与异常。" : "") + "按当前片段的行号排列，分支可能互斥。";
+    const batch = document.createDocumentFragment();
+    rows.forEach((row, i) => {
+      if (selected !== "all" && (selected === "main" ? row.group === "fail" : row.group !== selected)) return;
+      const item = document.createElement("button");
+      item.type = "button";
+      item.dataset.row = String(i);
+      item.setAttribute("aria-controls", "formal-code");
+      const at = document.createElement("span"), label = document.createElement("span");
+      const snippet = document.createElement("code");
+      at.textContent = row.line + " 行";
+      label.textContent = row.name.split(" · evm.", 1)[0];
+      const text = source.slice(row.index, row.index + 180).split("\n", 1)[0].trimEnd();
+      snippet.textContent = text.length === 180 ? text.slice(0,177) + "…" : text;
+      item.append(at, label, snippet);
+      batch.append(item);
+    });
+    body.append(batch);
+    body.scrollTop = 0;
+  }
+  toggle.addEventListener("click", () => {
+    opened = !opened;
+    repaint();
+  }, {signal});
+  menu.addEventListener("click", e => {
+    const item = e.target.closest("button[data-group]");
+    if (!item) return;
+    preference = item.dataset.group;
+    repaint();
+    menu.querySelector('[aria-pressed="true"]').focus({preventScroll:true});
+  }, {signal});
+  body.addEventListener("click", e => {
+    const item = e.target.closest("button[data-row]");
+    if (!item) return;
+    last?.removeAttribute("aria-current");
+    last = item;
+    item.setAttribute("aria-current", "location");
+    const row = rows[Number(item.dataset.row)];
+    reveal(row.from, row.to);
+  }, {signal});
+  signal.addEventListener("abort", () => {
+    box.hidden = toggle.hidden = true;
+    reset();
+  }, {once:true});
+  return (text, items, capped) => {
+    source = text;
+    rows = items;
+    truncated = capped;
+    repaint();
+  };
 }
 
 function option(parent, key, label) {
@@ -153,13 +258,16 @@ export function mountSections(model, code, actions, signal, restore) {
   clearSyntax();
   CSS.highlights?.delete("section-target");
   const arms = layouts?.filter(item => item.branch) ?? [];
-  if (!reading || (!defs.length && !arms.length && !regions.length)) return;
+  $("outline-toggle").hidden = $("section-outline").hidden = true;
+  if (!reading) return;
+  const total = reading.lines(0, reading.root.hi).count;
+  if (!defs.length && !arms.length && !regions.length && total < 12) return;
+  const outline = operationOutline(signal, mark);
   toggle.hidden = false;
   toggle.onclick = () => {
     toggle.setAttribute("aria-expanded", String(panel.classList.toggle("revealed")));
   };
 
-  const total = reading.lines(0, reading.root.hi).count;
   const parts = new Map(), helpers = new Map(), entries = new Map(), transfers = [];
   const entire = {id:"all", label:"完整程序", start:0, end:full.root.hi, readingStart:0, readingEnd:reading.root.hi};
   function add(parent, part) {
@@ -265,6 +373,7 @@ export function mountSections(model, code, actions, signal, restore) {
       list.push(run);
     }
     if (active.def) {
+      outline("", [], false);
       const first = group(jump, "回到调用点");
       for (const [i, use] of active.def.calls.entries()) {
         const parent = containing(use);
@@ -292,9 +401,13 @@ export function mountSections(model, code, actions, signal, restore) {
         }
       }
       const positions = group(jump, "按当前片段的行号定位");
-      const n = landmarks(original.slice(start, end),start,helpers,(line,name,from,to,helper) =>
+      const source = original.slice(start,end), rows = [];
+      const n = landmarks(source,start,helpers,(line,name,from,to,helper,kind,index) => {
+        if (!helper) rows.push({line, name, from, to, index, group:category(kind)});
         link(positions, line + " 行 · " + name, () =>
-          helper ? show(helpers.get(helper).part) : mark(from,to)));
+          helper ? show(helpers.get(helper).part) : mark(from,to));
+      });
+      outline(source, rows, n === 1024);
       label.textContent = successors.size ? "后续分支 " + successors.size + " · 操作 " + countText(n) :
         "操作定位 · " + (n === 1024 ? "前 1,024" : countText(n));
     }
@@ -317,7 +430,7 @@ export function mountSections(model, code, actions, signal, restore) {
       active.region ? "来自 " + countText(active.region.jumps.length) + " 处传入位置" : active.selector ?
       (active.shared ? "共用分支节选，多个入口可能到达" : "入口分支节选，前后可能还有共用逻辑") :
       active.def ? "纯函数 · " + countText(active.def.calls.length) + " 个调用点" :
-      defs.length ? "点击 f 编号查看纯函数" : "从菜单选择入口分支";
+      defs.length ? "点击 f 编号查看纯函数" : arms.length ? "从菜单选择入口分支" : "按行定位操作";
     panel.hidden = false;
     CSS.highlights?.delete("section-target");
     return view;

@@ -472,6 +472,38 @@ html:has(#formal-fullscreen[open]) { overflow: hidden; }
 #section-nav :focus-visible { outline-offset: 0; }
 #section-size { font-variant-numeric: tabular-nums; white-space: nowrap; margin: 0 auto 0 3px; }
 #section-context { max-width: 31ch; }
+
+#outline-toggle[aria-expanded="true"], #outline-options [aria-pressed="true"] {
+  color: #a6f5de; background: #183f42; border-color: #477873;
+}
+#section-outline {
+  background: #162233; border-bottom: 1px solid #36475e; padding: 7px 12px;
+  font: 12px/1.45 var(--sans); color: #bfcae1; min-width: 0;
+}
+#outline-options { display: flex; gap: 5px; overflow-x: auto; padding: 2px 1px; }
+#outline-options button, #outline-rows button {
+  padding: 4px 8px; border: 1px solid #364b66; border-radius: 5px;
+  color: inherit; background: transparent; font: inherit; white-space: nowrap;
+}
+#outline-options button { flex-shrink: 0; }
+#section-outline button:focus-visible { outline-offset: 0; }
+#section-outline button:hover, #outline-rows [aria-current] { background: #2b3e56; }
+#outline-note { margin: 3px 0 5px; color: #aabbd5; }
+#outline-rows { max-height: min(23vh, 210px); overflow: auto; overscroll-behavior: contain; }
+#outline-rows button {
+  display: grid; grid-template-columns: 6ch minmax(8em, 25%) minmax(0, 1fr);
+  width: 100%; gap: 10px; text-align: left; align-items: baseline; border-color: transparent;
+}
+#outline-rows span:first-child { text-align: right; font-variant-numeric: tabular-nums; }
+#outline-rows span:nth-child(2) { color: #9ae4d0; }
+#outline-rows code { color: #e1e7f4; font: 12px/1.45 var(--mono); }
+#outline-rows :is(code, span) { overflow: hidden; text-overflow: ellipsis; }
+#formal-fullscreen #section-nav:not(.revealed) + #section-outline { display: none; }
+@media (max-width: 690px) {
+  #section-outline { padding: 4px; }
+  #outline-rows button { grid-template-columns: 5ch 6em minmax(0, 1fr); gap: 6px; padding-inline: 3px; }
+  #outline-note { font-size: 11px; }
+}
 #formal-code::highlight(section-target) { background: #644f2a; color: #fff1bd; }
 #formal-code::highlight(section-fn) { color: #b5b9ff; text-decoration: underline; }
 #formal-code::highlight(section-route) { color: #70e1da; text-decoration: underline; }
