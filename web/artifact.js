@@ -1,6 +1,7 @@
 // A pinned artifact supplies every source location. The analysis views' SSA
 // labels, line numbers and symbol tooltips are never used as location hints.
 import {createTermHelp, revealText} from "./lang-help.js";
+import {mountSections} from "./sections.js";
 
 const $ = id => document.getElementById(id);
 const encoder = new TextEncoder();
@@ -195,8 +196,10 @@ function inspectArtifact(a, expected) {
     const prefix = header + '@code(hex"' + a.source.slice(2) + '")\n';
     const metered = checkMeteredProjection(formal, body, prefix, false, visible);
     project = metered.project;
-    // Only the formal spans follow the order of the certificate steps.
-    // Adjacent charges can have equal or reversed anchors after inlining.
+    model.functions = functionsIn(formal, full, visible, prefix, project);
+    const inOrder = priceOrder(model.functions);
+    // Follow each call in order, then the individual charges in its
+    // declaration. Inlining can reverse the visible positions.
     model.resources.sort((left, right) => left.step - right.step);
     let previous;
     for (const loc of model.resources) {
@@ -205,7 +208,7 @@ function inspectArtifact(a, expected) {
       requireField(charge && loc.end === charge.end && structuredCharge(r, charge.fee) &&
         nat(loc.readingStart) && loc.readingStart === charge.readingStart &&
         nat(loc.readingEnd) && loc.readingStart < loc.readingEnd && loc.readingEnd <= visible.length &&
-        (!previous || (previous.step < loc.step && previous.end <= loc.start)) &&
+        (!previous || previous.step < loc.step) && inOrder(loc) &&
         loc.origins.length === 1 && loc.origins[0].pc === r.pc && loc.origins[0].kind === "gas-checkpoint",
         "资源检查点与证书行不一致。");
       previous = loc;
@@ -222,6 +225,94 @@ function inspectArtifact(a, expected) {
   model.reading = projection(visible, body, "readingStart", "readingEnd");
   model.layouts = inferredLayouts(model, project);
   return model;
+}
+
+// Function bodies are shared, while every use has its own leading
+// payments. Validate the actual call and body in both byte projections.
+function functionsIn(formal, full, visible, prefix, project) {
+  const conflict = "函数声明、调用位置与正文不一致。";
+  const defs = formal.certificate.functions ?? [];
+  requireField(Array.isArray(defs) && defs.length <= 1024, conflict);
+  if (!defs.length) {
+    requireField(!formal.reading.startsWith("fn "), conflict);
+    return [];
+  }
+  const pair = p => p && nat(p.start) && nat(p.end) && p.start < p.end && p.end <= full.length &&
+    nat(p.readingStart) && nat(p.readingEnd) && p.readingStart < p.readingEnd &&
+    p.readingEnd <= visible.length && project(p.start) === p.readingStart && project(p.end) === p.readingEnd;
+  let at = prefix.length, readingAt = 0;
+  const index = [];
+  for (const [i, def] of defs.entries()) {
+    const p = def?.body;
+    requireField(def?.id === i && pair(p) && p.start > at && p.readingStart > readingAt &&
+      Array.isArray(def.calls) && def.calls.length >= 2, conflict);
+    const header = decoder.decode(full.subarray(at, p.start));
+    requireField(header === decoder.decode(visible.subarray(readingAt, p.readingStart)) &&
+      header.startsWith("fn f" + i + "(x0: bytes") && header.endsWith(" {\n  ") &&
+      !header.slice(0, -3).includes("\n") &&
+      decoder.decode(full.subarray(p.end, p.end + 4)) === "\n}\n\n" &&
+      decoder.decode(visible.subarray(p.readingEnd, p.readingEnd + 4)) === "\n}\n\n", conflict);
+    index.push({...def, start: at, readingStart: readingAt, header: header.trimEnd()});
+    at = p.end + 4;
+    readingAt = p.readingEnd + 4;
+  }
+  const calls = [];
+  for (const def of index) {
+    let previous = at;
+    for (const use of def.calls) {
+      requireField(pair(use) && use.start >= previous && use.readingStart >= readingAt, conflict);
+      const call = decoder.decode(visible.subarray(use.readingStart, use.readingEnd));
+      requireField(call.startsWith("f" + def.id + "(") && /^f\d+\(buffer(?:, x\d+)*\)$/.test(call) &&
+        decoder.decode(full.subarray(use.start, use.start + call.indexOf("(") + 1)) === call.slice(0, call.indexOf("(") + 1),
+        conflict);
+      calls.push({id: def.id, use});
+      previous = use.end;
+    }
+  }
+  calls.sort((a,b) => a.use.start - b.use.start);
+  let i = 0, pos = readingAt, unit = 0;
+  const main = decoder.decode(visible.subarray(readingAt));
+  for (const hit of main.matchAll(/"[^"\n]*"|\bf(\d+)\(buffer(?:, x\d+)*\)/g)) {
+    if (!hit[1]) continue;
+    pos += encoder.encode(main.slice(unit, hit.index)).length;
+    const call = calls[i++];
+    requireField(call?.id === Number(hit[1]) && call.use.readingStart === pos &&
+      call.use.readingEnd === pos + hit[0].length && call.use.start >= at, conflict);
+    pos += hit[0].length;
+    unit = hit.index + hit[0].length;
+    at = call.use.end;
+  }
+  requireField(i === calls.length, conflict);
+  return index;
+}
+
+// Validate a subsequence of the expanded payment order without
+// constructing all expansions. A repeated price in a declaration must
+// advance to a distinct, later call when its position wraps.
+function priceOrder(defs) {
+  let boundary = 0, active, inside = 0;
+  const next = new Map();
+  const end = defs.at(-1)?.body.end ?? 0;
+  return loc => {
+    if (loc.start >= end) {
+      if (loc.start < boundary) return false;
+      boundary = loc.end;
+      active = undefined;
+      return true;
+    }
+    const def = defs.find(d => d.body.start <= loc.start && loc.end <= d.body.end);
+    if (!def) return false;
+    if (active !== def || loc.start < inside) {
+      let i = next.get(def.id) ?? 0;
+      while (i < def.calls.length && def.calls[i].end <= boundary) i++;
+      if (i === def.calls.length) return false;
+      boundary = def.calls[i].end;
+      next.set(def.id, i + 1);
+      active = def;
+    }
+    inside = loc.end;
+    return true;
+  };
 }
 
 // A closed path and the eliminated guard initializer both start with
@@ -256,6 +347,7 @@ function checkFixedPrefix(formal, resources, visibleLength, count) {
 
 const operand = "(?:0|[1-9][0-9]*|x(?:0|[1-9][0-9]*))";
 const exponentCharge = new RegExp("^exponent\\(10, (" + operand + ")\\)$");
+const hashCharge = new RegExp("^memory\\(30, (" + operand + "), (" + operand + "), 6\\)$");
 const forwardedReply = /^reply_range\(3, 0, 0, x(?:0|[1-9][0-9]*), 3\)$/;
 const memoryCharge = new RegExp("^memory\\(3, (" + operand + "), (" + operand + "), ([03])\\)$");
 
@@ -267,6 +359,10 @@ function structuredCharge(row, fee) {
   if (row.opcode === 0x0a) {
     const match = exponentCharge.exec(fee);
     return row.width === 1 && row.gas === 10 && !!match && word(match[1]);
+  }
+  if (row.opcode === 0x20) {
+    const match = hashCharge.exec(fee);
+    return row.width === 1 && row.gas === 30 && !!match && word(match[1]) && word(match[2]);
   }
   if (row.opcode === 0x3e) {
     return row.width === 1 && row.gas === 3 && forwardedReply.test(fee);
@@ -493,6 +589,11 @@ function projection(bytes, locations, start, end) {
     const parent = stack.at(-1);
     requireField(hi <= parent.hi, "高级文本位置交叉。");
     requireField(boundary(lo) && boundary(hi), "高级文本位置不是 UTF-8 字符边界。");
+    if (parent.loc && parent.lo === lo && parent.hi === hi && parent.loc.role === loc.role &&
+        parent.loc.start === loc.start && parent.loc.end === loc.end) {
+      (parent.shared ??= [parent.loc]).push(loc);
+      continue;
+    }
     const child = {lo, hi, loc, children: []};
     parent.children.push(child);
     stack.push(child);
@@ -508,7 +609,7 @@ function projection(bytes, locations, start, end) {
     }
     return {count, firstEnd: first < 0 ? end : start + first, lastStart: start + last + 1};
   }
-  return {root, slice, boundary, lines};
+  return {root, slice, boundary, lines, bytes};
 }
 
 // Layouts are optional observations. Only enable links with intact ranges in
@@ -652,7 +753,7 @@ function showSource(open) {
   $("toggle-source").setAttribute("aria-expanded", String(open));
 }
 
-function mountLayouts(model, elements, isFull, termHelp, signal) {
+function mountLayouts(model, elements, isFull, termHelp, signal, sections) {
   const {layouts} = model;
   if (!layouts?.length) return;
   const panel = $("abi-layouts"), toggle = $("toggle-abi"), code = $("formal-code");
@@ -710,6 +811,7 @@ function mountLayouts(model, elements, isFull, termHelp, signal) {
         const list = signatures.get(option.value);
         if (list?.length) option.textContent = option.value + " · " +
           (list.length === 1 ? list[0].split("(")[0] + "（候选）" : list.length + " 个候选");
+        if (list?.length === 1) sections?.rename(option.value, list[0].split("(")[0] + "（候选）");
       }
       showSignatures();
     }
@@ -724,9 +826,11 @@ function mountLayouts(model, elements, isFull, termHelp, signal) {
   function locate(item, button, navigate = true) {
     termHelp.close();
     clear();
+    sections?.reveal(item);
     button.setAttribute("aria-current", "true");
-    const target = isFull() ? layoutRange(model.full, code, elements, item.start, item.end) :
-      layoutRange(model.reading, code, elements, item.readingStart, item.readingEnd);
+    const view = sections?.view || (isFull() ? model.full : model.reading);
+    const target = isFull() ? layoutRange(view, code, elements, item.start, item.end) :
+      layoutRange(view, code, elements, item.readingStart, item.readingEnd);
     active = {item, button, target};
     if (CSS.highlights) CSS.highlights.set("abi-target", new Highlight(target));
     if (!navigate) return;
@@ -869,7 +973,14 @@ function mountLayouts(model, elements, isFull, termHelp, signal) {
       rect.left < pane.right && rect.right > pane.left;
     return () => locate(item, button, !!visible);
   }
-  return {clear, remember};
+  function follow() {
+    if (sections?.selected && sections.selected !== selector.value) {
+      selector.value = sections.selected;
+      if (requested) showParams();
+    }
+  }
+  follow();
+  return {clear, remember, follow};
 }
 
 function saveFile(name, mime, text) {
@@ -905,6 +1016,7 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
   let selection = new Set();
   const selectedNodes = new Set();
   const nodeElements = new Map();
+  const sharedSites = new Map();
   const totalPages = Math.max(1, Math.ceil(sites.length / perPage));
   const status = $("formal-status");
   status.dataset.accepted = String(certified);
@@ -932,7 +1044,22 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
   $("download-text").onclick = certified ?
     () => saveFile(fileBase + ".evm", "text/plain;charset=utf-8", formal.text) : null;
   let expanded = false;
-  const layouts = mountLayouts(model, nodeElements, () => expanded, termHelp, signal);
+  const sections = mountSections(model, formalPane, {
+    change() {
+      termHelp.close();
+      layouts?.clear();
+      renderFormal(expanded);
+      layouts?.follow();
+      select(selection, false);
+    },
+    range(view, from, to) { return layoutRange(view, formalPane, nodeElements, from, to); },
+    reveal(target) {
+      termHelp.close();
+      layouts?.clear();
+      revealText(formalPane, target.getClientRects()[0], true);
+    }
+  }, signal, position?.section);
+  const layouts = mountLayouts(model, nodeElements, () => expanded, termHelp, signal, sections);
 
   function placeOnPage(pc) {
     if (!pcIndex.has(pc)) return;
@@ -998,6 +1125,10 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
     // until the user chooses the resource link or filter explicitly.
     if (revealHidden && !expanded && ids.size && [...ids].every(id => occurrences.get(id).role === "resource"))
       renderFormal(true);
+    if (revealHidden && ids.size && ![...ids].some(id => nodeElements.has(id))) {
+      const first = [...ids].map(id => occurrences.get(id)).find(loc => expanded || loc.role !== "resource");
+      if (first) sections?.reveal(first);
+    }
     for (const e of selectedNodes) e.classList.remove("linked");
     selectedNodes.clear();
     for (const id of ids) {
@@ -1013,7 +1144,8 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
 
   function currentEdges() {
     if (!active) return [];
-    if (active.loc) return active.loc.origins.map(o => ({loc: active.loc, o}));
+    if (active.loc) return (sharedSites.get(active.loc.id) || [active.loc])
+      .flatMap(loc => loc.origins.map(o => ({loc, o})));
     const edges = active.mode === "hir" ? byHIR.get(active.site.pc) : byPC.get(active.site.pc);
     return (edges ?? []).filter(({o}) => active.mode !== "byte" ||
       (active.offset >= o.start && active.offset < o.end));
@@ -1141,6 +1273,7 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
     expanded = full;
     formalPane.replaceChildren();
     nodeElements.clear();
+    sharedSites.clear();
     selectedNodes.clear();
     const diagnostic = $("formal-error");
     diagnostic.replaceChildren();
@@ -1156,7 +1289,7 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
       if (formal.guard) appendGuard(diagnostic, formal.guard);
       return;
     }
-    const {root, slice} = full ? model.full : model.reading;
+    const {root, slice} = sections?.render(full) || (full ? model.full : model.reading);
     const fragment = document.createDocumentFragment();
     const frames = [{parent: fragment, span: root, index: 0, previous: root.lo}];
     while (frames.length) {
@@ -1164,6 +1297,13 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
       const child = frame.span.children[frame.index++];
       if (child) {
         const item = occurrence(child.loc);
+        if (child.shared) {
+          for (const loc of child.shared) {
+            nodeElements.set(loc.id, item);
+            sharedSites.set(loc.id, child.shared);
+          }
+          item.setAttribute("aria-description", "共用表达式，关联 " + child.shared.length + " 个指令位置");
+        }
         frame.parent.append(slice(frame.previous, child.lo), item);
         frame.previous = child.hi;
         frames.push({parent: item, span: child, index: 0, previous: child.lo});
@@ -1173,9 +1313,12 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
       }
     }
     formalPane.append(fragment);
-    requireField(formalPane.textContent === (full ? formal.text : formal.reading),
+    const whole = !sections || sections.current.id === "all";
+    requireField(formalPane.textContent === (whole ? (full ? formal.text : formal.reading) : slice(root.lo, root.hi)),
       "高级语言位置与文本不一致。");
-    formalPane.setAttribute("aria-label", full ? "完整正式文本" : "高级语言正文");
+    sections?.paint();
+    formalPane.setAttribute("aria-label", whole ? (full ? "完整正式文本" : "高级语言正文") :
+      sections.current.label + (full ? " · 含资源标注的节选" : " · 阅读节选"));
     $("toggle-gas").setAttribute("aria-pressed", String(full));
     $("toggle-gas").textContent = full ? "折叠资源" : "展开资源";
   }
@@ -1421,6 +1564,7 @@ export function createExplorer(listing, showReader, suspendReader) {
         // the viewport but build new occurrence maps for the selected file.
         request(input, url, opts, next, {
           top: code.scrollTop, left: code.scrollLeft,
+          section: code.dataset.section,
           full: $("toggle-gas").getAttribute("aria-pressed") === "true"
         });
       };

@@ -24,6 +24,7 @@ private def home (sample : Option String) : String :=
 private def style := include_str "web" / "viewer.css"
 private def script := include_str "web" / "viewer.js"
 private def explorer := include_str "web" / "artifact.js"
+private def sections := include_str "web" / "sections.js"
 private def langHelp := include_str "web" / "lang-help.js"
 private def langSemantics := include_str "web" / "lang-semantics.js"
 
@@ -47,6 +48,7 @@ private def handle (service : Viewer.Service) (signatures : ByteArray) (req : Re
   | "/viewer.css" => respond .ok "text/css; charset=utf-8" style
   | "/viewer.js" => respond .ok "text/javascript; charset=utf-8" script
   | "/artifact.js" => respond .ok "text/javascript; charset=utf-8" explorer
+  | "/sections.js" => respond .ok "text/javascript; charset=utf-8" sections
   | "/lang-help.js" => respond .ok "text/javascript; charset=utf-8" langHelp
   | "/lang-semantics.js" => respond .ok "text/javascript; charset=utf-8" langSemantics
   | "/api/signatures" =>

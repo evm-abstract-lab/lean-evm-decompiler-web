@@ -1697,8 +1697,9 @@ test("local references reveal scoped declarations without changing either projec
   assert.equal(await code.innerHTML(), initial);
   await page.locator("#toggle-gas").click();
   assert.equal(await code.textContent(), formal.text);
-  await hover("x2", 1, /^@inline x2/);
-  assert.deepEqual(await related(), all(formal.text, "x2").slice(0, 2));
+  assert.doesNotMatch(formal.text, /\bx2\b/);
+  await hover("x0", 1, /^@inline x0/);
+  assert.deepEqual(await related(), all(formal.text, "x0"));
   assert.match(await page.locator("#term-summary").textContent(), /内联/);
   await page.keyboard.press("Escape");
   await page.locator("#toggle-gas").click();
@@ -2686,7 +2687,7 @@ test("Router02 loads both complete projections and links its source with no RPC"
   const response = page.waitForResponse(origin + "/api/artifact");
   await page.locator("#raw-lookup .submit").click();
   assert.ok((await response).ok());
-  await page.waitForFunction(() => document.querySelector("#formal-code").textContent.includes("evm.staticcall_into("));
+  await page.waitForFunction(() => document.querySelector("#section-select").value === "arm-0");
   // The JSON is larger than Chromium's inspector response cache. Check
   // the actual download that the reader exposes to its users.
   const download = page.waitForEvent("download");
@@ -2696,7 +2697,34 @@ test("Router02 loads both complete projections and links its source with no RPC"
   assert.equal(artifact.source, source);
   assert.equal(new Set(artifact.mapping.map(row => row.step)).size, artifact.formal.certificate.rows.length);
   assert.match(await page.locator("#artifact-time").textContent(), /[1-9][\d,]* 毫秒/);
+  const scopes = page.locator("#section-select"), actions = page.locator("#section-jump");
+  const entries = artifact.layouts.filter(item => item.branch);
+  const defs = artifact.formal.certificate.functions;
+  assert.equal(entries.length, 24);
+  assert.ok(defs.length && defs.every(def => def.calls.length >= 2));
+  assert.equal(await scopes.inputValue(), "arm-0");
+  const excerpt = await code.textContent();
+  const arm = entries[0].branch;
+  const original = Buffer.from(artifact.formal.reading).subarray(arm.readingStart, arm.readingEnd).toString();
+  assert.equal(excerpt.replace(/^ +/gm, ""), original.replace(/^ +/gm, ""));
+  assert.ok(excerpt.length < artifact.formal.reading.length / 4);
+  const helper = defs.find(def => def.calls.some(use =>
+    arm.start <= use.start && use.end <= arm.end));
+  assert.ok(helper);
+  const name = "f" + helper.id;
+  const option = actions.locator("option").filter({hasText:new RegExp("行 · " + name + " ·")}).first();
+  await actions.selectOption(await option.getAttribute("value"));
+  assert.equal(await scopes.inputValue(), name);
+  assert.ok((await code.textContent()).startsWith("fn " + name + "("));
+  assert.equal(await actions.locator("option").count(), helper.calls.length + 1);
+  await page.locator("#toggle-gas").click();
+  assert.ok((await code.textContent()).includes("@gas("));
+  await page.locator("#toggle-gas").click();
+  await page.locator("#section-back").click();
+  assert.equal(await code.textContent(), excerpt);
+  await page.locator("#section-all").click();
   assert.equal(await code.textContent(), artifact.formal.reading);
+  assert.ok(artifact.formal.reading.includes("evm.staticcall_into("));
   assert.ok(artifact.formal.reading.includes("unless "));
   // Even the largest projection only contains the existing source mapping.
   await code.press("F2");

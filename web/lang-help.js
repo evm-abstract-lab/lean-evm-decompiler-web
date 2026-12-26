@@ -46,14 +46,24 @@ function bindingAt(text, name, at) {
   const value = Number(name.slice(1));
   if (!Number.isSafeInteger(value) || text.slice(at, at + name.length) !== name) return;
   if (/\w/.test(text[at - 1] ?? "") || /\w/.test(text[at + name.length] ?? "")) return;
-  const tokens = /"[^"\n]*"|[{};]|(\blet|\bmut|@inline) (x\d+|_|\([^()\n]*\)) = |\b(?:fn|for|build_bytes)\b|\bx(\d+)(?:\.\.x(\d+))?\b/g;
+  const tokens = /"[^"\n]*"|[{};]|(\blet|\bmut|@inline) (x\d+|_|\([^()\n]*\)) = |\bx(\d+)(?:\.\.x(\d+))?\b|^fn f\d+\(([^()\n]*)\)[^{}\n]*\{|\b(?:fn|for|build_bytes)\b/gm;
   const stack = [];
   let binding, pending, selected;
   for (const match of text.matchAll(tokens)) {
     if (match.index > at && !selected) return;
-    const [token, kind, names, id, endId] = match;
+    const [token, kind, names, id, endId, args] = match;
     if (token[0] === '"') {
       if (match.index <= at && match.index + token.length > at) return;
+    } else if (args !== undefined) {
+      stack.push({binding, pending});
+      binding = pending = undefined;
+      const base = match.index + token.indexOf("(") + 1;
+      for (const arg of args.matchAll(/\bx(\d+): /g)) {
+        if (Number(arg[1]) !== value) continue;
+        const start = base + arg.index;
+        binding = {kind:"parameter", start, end:start + name.length, lineStart:match.index, refs: []};
+        if (at >= start && at < binding.end) selected = binding;
+      }
     } else if (token === "{") {
       stack.push({binding, pending});
       pending = undefined;
@@ -90,7 +100,7 @@ function bindingAt(text, name, at) {
       binding.refs.push([match.index, end]);
       if (match.index <= at && at < end) selected = binding;
     } else {
-      // Function parameters, builders and range indices have their own
+      // Builders and range indices have their own
       // scoping rules. Do not infer a link across an unsupported binder.
       if (!selected) return;
       selected.refs = null;
@@ -109,10 +119,12 @@ function bindingAt(text, name, at) {
   const entry = {
     ...describeTerm(name),
     signature: name + " · 第 " + line + " 行",
-    summary: (mutable ? "可变局部变量" : kind === "@inline" ? "内联的局部变量" : "局部变量") +
+    summary: (kind === "parameter" ? "纯函数的参数" :
+      mutable ? "可变局部变量" : kind === "@inline" ? "内联的局部变量" : "局部变量") +
       (position ? "，取这一组的第 " + position + " 个结果。" : "。") +
       (refs?.length ? "本视图中另有 " + refs.length + " 处使用此变量。" : ""),
-    rule: mutable ? "这里显示初始绑定。循环中的赋值可能已改变当前值。" :
+    rule: kind === "parameter" ? "由调用点显式传入。其他函数内的同名变量属于独立作用域。" :
+      mutable ? "这里显示初始绑定。循环中的赋值可能已改变当前值。" :
       kind === "@inline" ? "按声明处的顺序求值，折叠资源后显示在使用处。" :
       "这里显示声明。其他分支可以重复使用同一个编号。",
     example: shortened
@@ -122,7 +134,7 @@ function bindingAt(text, name, at) {
 
 // Walk the existing text nodes once. Adding ranges never changes the
 // rendered bytes, physical source links, selection or scroll position.
-function* rangesAt(code, spans) {
+export function* rangesAt(code, spans) {
   const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
   let node = walker.nextNode(), offset = 0;
   function seek(at) {
