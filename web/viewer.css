@@ -220,6 +220,14 @@ html:has(#formal-fullscreen[open]) { overflow: hidden; }
   font: 13px var(--mono); background: #172134; color: #e2eaf9;
   border: 1px solid #50617f; border-radius: 5px;
 }
+#abi-branch:not(:empty) {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
+  margin: 5px 0; color: #bccbe0;
+}
+#abi-branch button {
+  color: #b4ceff; font: inherit; border: 0; background: transparent; padding: 3px 0;
+}
+#abi-branch button:hover { text-decoration: underline; text-underline-offset: 3px; }
 #abi-signatures {
   margin-top: 6px; max-height: min(14dvh, 86px); overflow: auto;
   color: #f4d7a0; overflow-wrap: anywhere; scrollbar-color: #586e91 transparent;
@@ -270,6 +278,7 @@ html:has(#formal-fullscreen[open]) { overflow: hidden; }
 }
 #term-help { color: #a3ecda; border-color: #476b71; }
 #term-help kbd { font: 11px var(--mono); color: #bccce2; }
+#formal-code::highlight(lang-refs) { color: #164436; background: #b5edcc; text-decoration: underline; }
 #formal-code::highlight(lang-term) { color: #fff; background: #316a77; text-decoration: underline; }
 #term-card {
   position: fixed; z-index: 2; margin: 0; padding: 15px 16px 10px;
@@ -293,6 +302,9 @@ html:has(#formal-fullscreen[open]) { overflow: hidden; }
 #term-card button {
   color: #cfdaef; padding: 0; width: 32px; height: 30px; font: 18px/1 var(--sans);
   background: transparent; border: 1px solid #50617f; border-radius: 5px;
+}
+#term-card #term-jump {
+  color: #9aecd5; margin-right: auto; width: auto; padding: 0 11px; font: 13px var(--sans);
 }
 #term-card button:hover:not(:disabled) { color: #fff; background: #394e6c; }
 #term-card button:disabled { cursor: default; opacity: .45; }

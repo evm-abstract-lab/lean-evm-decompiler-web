@@ -201,10 +201,9 @@ function inspectArtifact(a, expected) {
     let previous;
     for (const loc of model.resources) {
       const r = cert.rows[loc.step];
-      const cut = metered.cuts.get(loc.start - 5);
-      requireField(cut && loc.start === cut.start + 5 && loc.end === cut.end - 2 &&
-        structuredCharge(r, cut.fee) &&
-        nat(loc.readingStart) && loc.readingStart === cut.readingStart &&
+      const charge = metered.charges.get(loc.start);
+      requireField(charge && loc.end === charge.end && structuredCharge(r, charge.fee) &&
+        nat(loc.readingStart) && loc.readingStart === charge.readingStart &&
         nat(loc.readingEnd) && loc.readingStart < loc.readingEnd && loc.readingEnd <= visible.length &&
         (!previous || (previous.step < loc.step && previous.end <= loc.start)) &&
         loc.origins.length === 1 && loc.origins[0].pc === r.pc && loc.origins[0].kind === "gas-checkpoint",
@@ -256,15 +255,24 @@ function checkFixedPrefix(formal, resources, visibleLength, count) {
 }
 
 const operand = "(?:0|[1-9][0-9]*|x(?:0|[1-9][0-9]*))";
+const exponentCharge = new RegExp("^exponent\\(10, (" + operand + ")\\)$");
+const forwardedReply = /^reply_range\(3, 0, 0, x(?:0|[1-9][0-9]*), 3\)$/;
 const memoryCharge = new RegExp("^memory\\(3, (" + operand + "), (" + operand + "), ([03])\\)$");
 
-// A forwarded memory operation still pays its expansion fee. The certificate
-// records base gas, while the mapped lexeme covers the entire memory(...).
+// A forwarded operation still pays its expansion or dynamic fee. The
+// certificate records base gas. The link selects the entire fee expression.
 function structuredCharge(row, fee) {
   if (!nat(row.gas)) return false;
+  const word = s => s.startsWith("x") || (s.length <= 78 && BigInt(s) < 2n ** 256n);
+  if (row.opcode === 0x0a) {
+    const match = exponentCharge.exec(fee);
+    return row.width === 1 && row.gas === 10 && !!match && word(match[1]);
+  }
+  if (row.opcode === 0x3e) {
+    return row.width === 1 && row.gas === 3 && forwardedReply.test(fee);
+  }
   if (![0x39, 0x51, 0x52].includes(row.opcode)) return fee === String(row.gas);
   const match = memoryCharge.exec(fee);
-  const word = s => s.startsWith("x") || (s.length <= 78 && BigInt(s) < 2n ** 256n);
   if (!match || row.width !== 1 || row.gas !== 3 || !word(match[1])) return false;
   // CODECOPY copies a variable byte count at 3 gas per word. MLOAD and
   // MSTORE always cover one word, with no additional copy charge.
@@ -445,6 +453,7 @@ function checkMeteredProjection(formal, body, prefix, requireMeter, visible) {
     return expand(start) === loc.readingStart && expand(end) === loc.readingEnd;
   }), "正式文本与阅读位置不一致。");
   const charges = new Map();
+  const prices = new RegExp(payment, "g");
   let i = 0;
   for (const cut of cuts) {
     const at = cut.end - prefix.length - cut.hidden;
@@ -455,9 +464,17 @@ function checkMeteredProjection(formal, body, prefix, requireMeter, visible) {
       requireField(markers.get(at) > at, conflict);
     cut.readingStart = expand(at);
     requireField(cut.readingStart != null, conflict);
-    charges.set(cut.start, cut);
+    if (cut.fee === null) continue;
+    // Keep a single cut for body coordinates, but index each price in it.
+    // The same grammar recognizes the outer list and each complete item,
+    // so commas inside a dynamic charge cannot separate source steps.
+    for (const match of cut.fee.matchAll(prices)) {
+      const start = cut.start + 5 + match.index;
+      const fee = match[0];
+      charges.set(start, {end: start + fee.length, fee, readingStart: cut.readingStart});
+    }
   }
-  return {project: position => expand(strip(position)), cuts: charges};
+  return {project: position => expand(strip(position)), charges};
 }
 
 // Validate both projections before displaying either one. A nested interval
@@ -480,7 +497,18 @@ function projection(bytes, locations, start, end) {
     parent.children.push(child);
     stack.push(child);
   }
-  return {root, slice, boundary};
+  // A branch can occupy thousands of DOM nodes. Only highlight its
+  // first or last line, keeping both endpoints in UTF-8 byte offsets.
+  function lines(start, end) {
+    const part = bytes.subarray(start, end);
+    let first = part.indexOf(10), last = first, count = 1;
+    for (let i = first; i >= 0; i = part.indexOf(10, i + 1)) {
+      last = i;
+      count++;
+    }
+    return {count, firstEnd: first < 0 ? end : start + first, lastStart: start + last + 1};
+  }
+  return {root, slice, boundary, lines};
 }
 
 // Layouts are optional observations. Only enable links with intact ranges in
@@ -489,9 +517,11 @@ function inferredLayouts({a, full, reading}, project) {
   if (!Array.isArray(a.layouts)) return [];
   const inside = (view, start, end) => nat(start) && nat(end) && start < end &&
     end <= view.root.hi && view.boundary(start) && view.boundary(end);
+  const corresponding = item => item && inside(full, item.start, item.end) &&
+    inside(reading, item.readingStart, item.readingEnd) &&
+    project(item.start) === item.readingStart && project(item.end) === item.readingEnd;
   const positioned = item => {
-    if (!item || !inside(full, item.start, item.end) || !inside(reading, item.readingStart, item.readingEnd) ||
-        project(item.start) !== item.readingStart || project(item.end) !== item.readingEnd) return false;
+    if (!corresponding(item)) return false;
     // A condition may contain @use. The expanded bytes have already been
     // compared and its two endpoints checked against this exact occurrence.
     const source = full.slice(item.start, item.end);
@@ -500,13 +530,34 @@ function inferredLayouts({a, full, reading}, project) {
   const optional = n => n == null || nat(n);
   const field = f => f && nat(f.offset) && typeof f.candidate === "string" &&
     optional(f.local) && optional(f.bits);
+  const member = f => field(f) &&
+    (["start","end","readingStart","readingEnd"].every(k => !Object.hasOwn(f, k)) || positioned(f));
   const param = p => positioned(p) && field(p) && nat(p.word) && p.offset === 4 + p.word * 32 &&
     ["word", "array", "bytes", "tuple", "unknown"].includes(p.kind) &&
     optional(p.base) && optional(p.length) && optional(p.stride) &&
-    Array.isArray(p.fields) && p.fields.every(field) && Array.isArray(p.evidence) &&
+    (p.lengthRead === undefined || (["bytes", "array"].includes(p.kind) && positioned(p.lengthRead))) &&
+    Array.isArray(p.fields) && p.fields.every(member) &&
+    (p.elementFields === undefined || (p.kind === "array" && p.stride > 32 && p.stride % 32 === 0 &&
+      Array.isArray(p.elementFields) && p.elementFields.every(f =>
+        member(f) && f.offset < p.stride && f.offset % 32 === 0))) &&
+    (p.kind !== "bytes" || !p.fields.length ||
+      (p.stride === 1 && p.fields.every(f => f.offset >= 32 && f.offset % 32 === 0))) &&
+    (p.kind !== "array" || !p.fields.length ||
+      (p.stride > 32 && p.stride % 32 === 0 && p.fields.every(f => f.offset >= 32 && f.offset % 32 === 0))) &&
+    Array.isArray(p.evidence) &&
     p.evidence.every(e => typeof e === "string");
+  // Whole arms may contain gas markers and definitions that disappear
+  // in the reading. Check the endpoints against the validated projection
+  // and require every advertised head to belong to this same interval.
+  function validArm(f) {
+    const b = f.branch;
+    return corresponding(b) && f.end <= b.start && f.readingEnd <= b.readingStart &&
+      f.params.every(p => b.start <= p.start && p.end <= b.end &&
+        b.readingStart <= p.readingStart && p.readingEnd <= b.readingEnd);
+  }
   return a.layouts.filter(f => positioned(f) && typeof f.selector === "string" &&
-    /^0x[0-9a-f]{8}$/.test(f.selector) && Array.isArray(f.params) && f.params.every(param));
+    /^0x[0-9a-f]{8}$/.test(f.selector) && Array.isArray(f.params) && f.params.every(param))
+    .map(f => f.branch && !validArm(f) ? {...f, branch: undefined} : f);
 }
 
 // Descend through the same disjoint sibling ranges used by renderFormal.
@@ -540,9 +591,11 @@ function layoutRange(view, code, elements, start, end) {
 }
 
 const abiEvidence = {
-  head: "读头部", mask: "掩码", boolean: "布尔检查", base: "动态偏移",
+  head: "读头部", mask: "掩码", boolean: "转为 0 或 1", base: "动态偏移",
+  validated: "与规范编码比较", nonzero: "非零检测", arithmetic: "原值参与算术",
+  signextend: "符号扩展", leftAligned: "高位掩码",
   length: "读长度", bounds: "边界检查", copy: "复制", index: "索引",
-  fields: "固定字段偏移", conflict: "证据冲突"
+  fields: "字段偏移", conditional: "分支内读取", conflict: "证据冲突"
 };
 
 // A signature is an independent dictionary hint. Only align one-word heads
@@ -555,18 +608,23 @@ function signatureTypes(signature, params) {
   if (types.length !== params.length) return null;
   const compatible = params.every((p, i) => {
     if (p.word !== i || p.offset !== 4 + 32 * i || !p.evidence.includes("head") ||
-        p.evidence.includes("conflict") || p.fields.length) return false;
+        p.evidence.includes("conflict") || (p.kind !== "bytes" && p.fields.length) ||
+        p.elementFields?.length) return false;
     const type = types[i];
-    if (p.kind === "bytes") return type === "bytes" && p.candidate === "bytes" && p.stride === 1;
+    if (p.kind === "bytes")
+      return (type === "bytes" || type === "string") && p.candidate === "bytes" && p.stride === 1;
     const array = type.endsWith("[]");
     if (array ? p.kind !== "array" || p.stride !== 32 :
         p.kind !== "word" || p.base != null || p.length != null || p.stride != null) return false;
     const base = array ? type.slice(0, -2) : type;
     const integer = /^u?int([1-9]\d{0,2})$/.exec(base);
-    const width = integer ? Number(integer[1]) : base === "address" ? 160 : null;
-    if (width == null ? !/^(?:bool|bytes(?:[1-9]|[12]\d|3[0-2]))$/.test(base) :
-        width > 256 || width % 8 !== 0) return false;
+    const fixed = /^bytes([1-9]|[12]\d|3[0-2])$/.exec(base);
+    const width = integer ? Number(integer[1]) : base === "address" ? 160 : fixed ? Number(fixed[1]) * 8 : null;
+    if (width == null ? base !== "bool" : width > 256 || width % 8 !== 0) return false;
     if ((p.bits != null && p.bits !== width) || (p.evidence.includes("boolean") && base !== "bool")) return false;
+    // A 160-bit mask does not distinguish address from uint160.
+    // Keep the observed spelling and show a dictionary match separately.
+    if (base === "uint160" && p.bits === 160 && p.candidate === (array ? "address[]" : "address")) return true;
     return p.candidate === type || p.candidate === (array ? "unknown[]" : "unknown");
   });
   return compatible ? types : null;
@@ -579,6 +637,7 @@ function resetLayouts() {
   $("toggle-abi").onclick = $("abi-jump").onclick = $("abi-selector").onchange = null;
   $("abi-jump").removeAttribute("aria-current");
   $("abi-selector").replaceChildren();
+  $("abi-branch").replaceChildren();
   $("abi-signatures").replaceChildren();
   $("abi-rows").replaceChildren();
 }
@@ -675,8 +734,34 @@ function mountLayouts(model, elements, isFull, termHelp, signal) {
     $("formal-panel").scrollIntoView({block: "nearest"});
   }
 
+  function readLink(item, label, title) {
+    const link = button(label + " ↗", "", () => locate(item, link));
+    link.title = title;
+    link.setAttribute("aria-controls", "formal-code");
+    return link;
+  }
+
+  function showBranch(arm) {
+    const controls = $("abi-branch");
+    controls.replaceChildren();
+    if (!arm) return;
+    const a = model.full.lines(arm.start, arm.end);
+    const b = model.reading.lines(arm.readingStart, arm.readingEnd);
+    if (a.firstEnd <= arm.start || b.firstEnd <= arm.readingStart ||
+        a.lastStart >= arm.end || b.lastStart >= arm.readingEnd) return;
+    const first = {...arm, end: a.firstEnd, readingEnd: b.firstEnd};
+    const last = {...arm, start: a.lastStart, readingStart: b.lastStart};
+    const shared = arm.shared === true;
+    const heading = shared ? "共用正文 " : "分支正文 ";
+    controls.append(element("span", "", heading + b.count.toLocaleString("zh-CN") + " 行"),
+      readLink(first, "开头", "定位正文首行"));
+    if (a.count > 1 || b.count > 1) controls.append(readLink(last, "末尾", "定位正文末行"));
+    controls.append(element("span", "", shared ? "其他路径也可能进入这里" : "分支外可能还有共用逻辑"));
+  }
+
   function showParams() {
     const layout = layouts[selector.selectedIndex];
+    showBranch(layout.branch);
     rows.replaceChildren();
     typeCells.length = 0;
     $("abi-params").scrollTop = 0;
@@ -687,9 +772,7 @@ function mountLayouts(model, elements, isFull, termHelp, signal) {
       const row = element("tr");
       const key = element("th");
       key.scope = "row";
-      const link = button("arg" + p.word + " ↗", "", () => locate(p, link));
-      link.title = "定位参数读取";
-      link.setAttribute("aria-controls", "formal-code");
+      const link = readLink(p, "arg" + p.word, "定位参数读取");
       key.append(link, element("small", "", "+" + p.offset + (p.local == null ? "" : " · x" + p.local)));
       const type = element("td");
       typeCells.push(type);
@@ -697,27 +780,68 @@ function mountLayouts(model, elements, isFull, termHelp, signal) {
       const shape = p.kind === "array" ? "数组" : p.kind === "tuple" ? "元组 / 结构体" :
         p.kind === "bytes" ? "字节串" : "";
       if (shape) type.append(element("small", "", shape));
+      if (p.candidate === "bytes" && p.stride === 1)
+        type.append(element("small", "", "也兼容 string"));
+      if (p.bits === 160 && ["address", "address[]"].includes(p.candidate))
+        type.append(element("small", "", p.kind === "array" ? "也兼容 uint160[]" : "也兼容 uint160"));
+      if (!p.evidence.includes("validated") && !p.evidence.includes("conflict") &&
+          (p.bits != null || p.evidence.includes("boolean")))
+        type.append(element("small", "", "仅观察到用法"));
       const clues = p.evidence.filter(e => Object.hasOwn(abiEvidence, e)).map(e =>
-        e === "mask" && p.bits != null ? p.bits + " 位掩码" : abiEvidence[e]);
+        p.bits != null && ["mask", "signextend", "leftAligned"].includes(e) ?
+          p.bits + " 位" + abiEvidence[e] : abiEvidence[e]);
       const evidence = element("td", "", clues.join("、") || "—");
       const attrs = [];
       if (p.base != null) attrs.push("起点 x" + p.base);
-      if (p.length != null) attrs.push("长度 x" + p.length);
+      const length = "长度" + (p.length == null ? "" : " x" + p.length);
+      if (p.lengthRead) attrs.push(readLink(p.lengthRead, length, "定位长度读取"));
+      else if (p.length != null) attrs.push(length);
       if (p.stride != null) attrs.push("步长 " + p.stride + " 字节");
-      if (attrs.length) evidence.append(element("small", "", attrs.join(" · ")));
+      if (attrs.length) {
+        const details = element("small");
+        for (const attr of attrs) {
+          if (details.hasChildNodes()) details.append(" · ");
+          details.append(attr);
+        }
+        evidence.append(details);
+      }
       row.append(key, type, evidence);
       rows.append(row);
-      for (const f of p.fields) {
+      function showField(f, indexed) {
         const field = element("tr");
         const candidate = element("td");
         candidate.append(element("code", "", f.candidate));
         const base = p.base == null ? "起点" : "x" + p.base;
-        let info = base + " + " + f.offset;
+        let label = "↳ 字段", info = base + " + " + f.offset;
+        if (indexed) {
+          label = "↳ 元素 i";
+          const at = base + " + 32 + i × " + p.stride + (f.offset ? " + " + f.offset : "");
+          info = "字段 +" + f.offset + " · " + at;
+        } else if (p.kind === "bytes") {
+          label = "↳ 内容 +" + (f.offset - 32);
+          info = "读取 32 字节 · " + info;
+        } else if (p.kind === "array") {
+          // The ABI base addresses the length word. The first
+          // element starts immediately after it, at relative byte 32.
+          const delta = f.offset - 32;
+          label = "↳ 元素 " + Math.floor(delta / p.stride);
+          info = "字段 +" + (delta % p.stride) + " · " + info;
+        }
         if (f.local != null) info += " → x" + f.local;
         if (f.bits != null) info += " · " + f.bits + " 位";
-        field.append(element("th", "", "↳ 字段"), candidate, element("td", "", info));
+        const name = element("th");
+        name.scope = "row";
+        if (f.start != null) {
+          const offset = p.kind === "array" && !indexed ? (f.offset - 32) % p.stride : f.offset;
+          const target = readLink(f, label, "定位字段读取");
+          target.setAttribute("aria-label", (p.kind === "bytes" ? label : label + " 字段偏移 " + offset) + "，定位读取");
+          name.append(target);
+        } else name.textContent = label;
+        field.append(name, candidate, element("td", "", info));
         rows.append(field);
       }
+      for (const f of p.fields) showField(f, false);
+      for (const f of p.elementFields || []) showField(f, true);
     }
     showSignatures();
   }

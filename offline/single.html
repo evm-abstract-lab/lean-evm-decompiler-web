@@ -1,0 +1,611 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>高级程序 · Lean EVM</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#142a2b;background:#f5f6f3;font:14px/1.6 "Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif;--accent:#036150;--line:#d9dfdb;--sub:#576c69;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+button,select,input{font:inherit;color:inherit}
+button,select{cursor:pointer}
+button:focus-visible,select:focus-visible,input:focus-visible,pre:focus-visible{outline:3px solid #2a83dd;outline-offset:3px}
+button{border:1px solid var(--line);border-radius:7px;background:#fff;padding:7px 14px;font-weight:500}
+button:hover{background:#f3f8f5;border-color:#87ab9f}
+button[aria-pressed=true]{background:#163c36;color:#fff;border-color:#163c36}
+button:disabled{color:#85938e;cursor:auto;background:#f1f4f2}
+main{width:min(1820px,100%);margin:auto;padding:22px clamp(14px,3vw,48px)}
+header,.head,.controls,.row,.inline,.foot{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+header{border-bottom:1px solid var(--line);padding:0 0 16px}
+h1{font-size:21px;font-weight:700;margin:0;letter-spacing:.02em}
+.inline{justify-content:flex-start}
+.brand{font:650 12px var(--mono);letter-spacing:.09em;color:var(--accent)}
+.mark{display:inline-flex;width:30px;height:30px;align-items:center;justify-content:center;background:var(--accent);border-radius:8px;color:white;font:bold 18px var(--mono)}
+.divider{width:1px;height:22px;background:#cdd7d2;margin:0 7px}
+#download{display:flex;gap:8px;align-items:center;background:var(--accent);color:white;border-color:var(--accent);padding:8px 15px}
+#download:hover{background:#044739}
+small,.muted{font-size:12px;color:var(--sub)}
+.head{margin:16px 0 14px}
+.cluster{display:inline-flex;gap:3px;padding:3px;background:#e6ebe7;border-radius:9px}
+.cluster button{padding:5px 15px;background:transparent;border-color:transparent}
+.cluster button[aria-pressed=true]{background:white;color:var(--accent);box-shadow:0 1px 3px #1a3a311a}
+.controls{gap:10px 12px;justify-content:flex-start;margin:10px 0}
+.controls select,.query{height:35px;border-radius:6px;border:1px solid #ced8d3;padding:5px 9px;background:white;font-size:13px}
+.controls label{display:flex;align-items:center;gap:8px;color:var(--sub);font-size:13px}
+.controls select{min-width:134px;color:#18332e}
+.query{flex:1;min-width:140px;max-width:340px}
+.controls button{padding:6px 11px;font-size:13px}
+input[type=checkbox]{accent-color:var(--accent)}
+#note{font-size:13px;border-left:3px solid #338470;background:#e7f2eb;padding:8px 13px;margin:12px 0 14px;border-radius:0 6px 6px 0;color:#24534b}
+.pane{border:1px solid var(--line);min-width:0;border-radius:10px;overflow:hidden;background:white;display:flex;flex-direction:column}
+.pane .row{min-height:46px;padding:8px 14px;background:#fdfefc;border-bottom:1px solid #e2e7e4}
+.tag{font-size:12px;color:#667772;letter-spacing:.035em}
+.tag b{font:500 12px var(--mono)}
+.pane.active{border-color:#90b4a7}
+.pane.active .row{background:#eff8f2;color:#075641}
+.pane.active .tag{color:#367462}
+.pane pre{margin:0;color:#243837;background:#fff;flex:1;min-height:280px;height:clamp(330px,54vh,830px);max-height:clamp(330px,54vh,830px);font:13px/1.68 var(--mono);tab-size:2;overflow:auto;padding:10px 0;scrollbar-color:#cbd6d0 transparent}
+.line{display:block;position:relative;min-height:1.68em;white-space:pre;padding:0 14px 0 57px;width:max-content;min-width:100%;border-left:3px solid transparent}
+.line:before{text-indent:0;content:attr(data-num);user-select:none;position:absolute;top:0;left:0;width:42px;text-align:right;color:#8b9996;font-size:11px;line-height:21.84px}
+.wrap .line:not(.hex){padding-left:calc(57px + var(--carry));text-indent:calc(0px - var(--carry));white-space:pre-wrap;overflow-wrap:anywhere;width:auto}
+.hex{max-width:100%;overflow-x:auto;width:100%;scrollbar-width:thin;color:#798887}
+.line.marked{border-color:#ce8d21;background:#fff6df}
+.active .line.marked{border-color:#047d66;background:#e0f6ec}
+.pane .foot{border-top:1px solid #e2e7e4;padding:7px 12px}
+.foot button{border:0;padding:3px 8px;font-size:12px}
+.foot span{font:12px var(--mono);color:var(--sub)}
+.kw{color:#783ca0;font-weight:600}
+.op{color:#005b9f}
+.lit{color:#9e5020}
+.price{color:#667771}
+.local{color:#076456}
+.note{margin-top:13px;color:var(--sub);font-size:12px;line-height:1.8}
+code{font-family:var(--mono)}
+[hidden]{display:none!important}
+a{color:var(--accent)}
+@media(max-width:640px){main{padding:12px}
+.brand,.divider{display:none}
+.inline{gap:7px}
+h1{font-size:17px}
+.controls{gap:7px}
+.query{max-width:none}
+.head{margin:10px 0}
+.cluster button{padding:5px 11px}
+.controls select{min-width:100px;max-width:174px}
+.controls label{font-size:12px}
+#download{font-size:12px;padding:6px 10px}
+.pane pre{font-size:12px;min-height:235px}
+.note{overflow-wrap:anywhere}
+}
+
+.local[data-col]{cursor:pointer;border-bottom:1px dotted #679286}
+
+.local.linked{background:#b5edcc;color:#164436;border-bottom:2px solid #398365;border-radius:3px}
+.local[data-col]:hover{background:#daf5e7;text-decoration:underline}
+#note button{font:inherit;font-weight:600;line-height:1.4;padding:3px 10px;margin-left:9px}
+#note{overflow-wrap:anywhere}
+
+@media(max-width:650px){
+ .line{padding-left:39px;padding-right:8px}
+.line:before{font-size:10px;line-height:20px;width:28px}
+
+ .wrap .line:not(.hex){padding-left:calc(39px + var(--carry)*.55);text-indent:calc(var(--carry)*-.55)}
+
+ .wrap .pad{font-size:.55em}
+
+}
+
+main{max-width:1450px}
+header .inline{min-width:0;max-width:100%}h1,#signature,#fingerprint,#note{overflow-wrap:anywhere}
+#selector{width:clamp(160px,24vw,335px);text-overflow:ellipsis}
+.controls label{min-width:0}#at{width:105px;min-width:0}
+#fingerprint{font:12px/1.6 var(--mono);color:var(--sub);display:block}
+#branch{margin:10px 0;color:var(--sub)}
+#signature{color:var(--accent);margin-bottom:7px}
+.pane pre{min-height:310px;height:clamp(340px,58vh,860px);max-height:68vh}
+#hint{font-size:12px;color:var(--sub)}
+#note:empty{display:none}
+#summary{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#summary b{font:600 16px var(--mono);color:var(--accent)}
+.controls .piece{display:inline-flex;gap:5px;align-items:center;max-width:100%}
+#words{max-width:100%;min-width:0}
+.line{cursor:text}.line:hover:not(.marked){background:#f4f8f6}
+.line:hover:before{color:#004d40;font-weight:600;cursor:pointer}
+.op,.kw,.price{cursor:help}
+.op:hover,.kw:hover,.price:hover{background:#e2f0ff;border-radius:2px}
+#index{display:flex;flex-wrap:wrap;align-items:center;gap:5px 7px;color:var(--sub);font-size:12px}
+#index button{font-size:12px;display:inline-flex;align-items:center;gap:6px;padding:4px 9px}
+#index b{font:600 12px var(--mono)}
+#index button[aria-pressed=false] b{color:#076456}
+#explain{border:1px solid var(--line);border-radius:9px;padding:9px 12px;margin-bottom:11px;background:#fff;font-size:13px}
+#explain code{font:600 13px var(--mono);color:#11534c;overflow-wrap:anywhere}
+#explain summary{cursor:pointer;color:var(--sub);font-size:12px}
+#explain small{display:block;white-space:pre-wrap;overflow-wrap:anywhere}
+#explain details{margin-top:4px}
+#instr{display:flex;gap:5px;flex-wrap:wrap;overflow:auto;max-height:100px}
+#instr button{font:12px var(--mono);padding:3px 6px;max-width:100%;overflow-wrap:anywhere}
+#instr button span{color:#066250}
+#instr button:focus-visible{outline-offset:-1px}
+#annotations{accent-color:var(--accent)}
+.line[data-note]:after{content:attr(data-note);color:#516860;background:#f6f8f5;white-space:normal;
+  font:12px/1.64 "Noto Sans CJK SC","Microsoft YaHei",sans-serif;text-indent:0;overflow-wrap:anywhere;
+  display:block;border-left:2px solid #d5e7df;padding:1px 8px;user-select:none}
+.line.marked[data-note]:after{color:#105944;background:#d9efe5;border-color:#78bc9f}
+.wrap .line[data-note]>.source{min-width:0;display:block;white-space:pre-wrap;overflow-wrap:anywhere}
+@media(min-width:960px){
+ .wrap .line[data-note]{display:grid;grid-template-columns:minmax(0,1fr) clamp(245px,25vw,325px);gap:15px;align-items:start}
+}
+@media(max-width:959px){
+ .wrap .line[data-note]:after{margin:2px 0 6px 0}
+}
+#view:not(.wrap) .line[data-note]:after{display:inline-block;margin-left:20px}
+@media(max-width:650px){
+ #selector{width:calc(100vw - 78px)}
+ .head .cluster{flex-shrink:0}
+ .pane pre{font-size:12px;line-height:1.7}
+ #find{min-width:94px}.controls .piece{flex-wrap:wrap}
+ header{gap:8px}.controls button{padding:5px 8px}
+}
+</style>
+<main>
+<header>
+ <div class="inline"><span class="mark">λ</span><span class="brand">LEAN EVM</span><span class="divider"></span><h1 id="title">高级程序</h1></div>
+ <button id="download">↓ 导出完整 .evm</button>
+</header>
+<div class="head">
+ <div id="summary"></div>
+ <div class="cluster" role="group" aria-label="文本视图"><button id="reading">阅读版</button><button id="text">正式文本</button></div>
+</div>
+<div class="controls">
+ <label>入口 <select id="selector" aria-label="函数选择器"></select></label>
+ <input id="find" class="query" type="search" aria-label="全文搜索" placeholder="搜索代码或错误消息">
+ <button id="findNext">下一处 ↵</button>
+ <div class="piece"><select id="kind" aria-label="定位方式" style="min-width:0"><option value="pc">PC</option><option value="line">行号</option></select>
+ <input class="query" type="text" id="at" aria-label="位置" placeholder="十进制或 0x"><button id="go">定位</button></div>
+ <label><input id="wrap" type="checkbox" checked>自动换行</label>
+ <label title="阅读版提供中文旁注，不写入程序"><input id="annotations" type="checkbox" checked>中文旁注</label>
+</div>
+<section id="branch" hidden aria-label="分支定位">
+ <code id="signature"></code>
+ <div class="controls">
+  <button id="condition">条件</button>
+  <button id="first">开头</button>
+  <button id="last">末尾</button>
+  <button id="scope" aria-pressed="false">只看分支</button>
+  <label id="inputs">读取 <select id="words" aria-label="参数、长度或字段"></select></label>
+  <span id="hint"></span>
+ </div>
+</section>
+<nav id="index" aria-label="按代码中的操作定位"></nav>
+<div id="note" role="status" aria-live="polite"></div>
+<aside id="explain" hidden>
+ <div id="definition" aria-live="polite"></div>
+ <details id="more" hidden>
+  <summary>规则和独立小例子</summary>
+  <small id="formula"></small>
+ </details>
+ <details id="related" hidden>
+  <summary id="origin"></summary>
+  <div id="instr"></div>
+ </details>
+</aside>
+<div class="wrap" id="view">
+ <article class="pane active">
+  <div class="row"><strong id="caption">高级语言正文</strong><span class="tag" id="position"></span></div>
+  <pre id="code" tabindex="0" aria-keyshortcuts="F2" aria-label="高级语言"></pre>
+  <div class="foot"><button id="prev">← 前一页</button><span id="page"></span><button id="next">后一页 →</button></div>
+ </article>
+</div>
+<div class="note">
+ 点操作名查看语言规则和例子，点行号查看关联的指令。点局部变量，或选中变量按 F2，查看声明与引用。
+ PC 有多个位置时重复定位可依次查看。速览数字按出现的代码行计数，不能表示实际执行次数。
+ 中文旁注描述当前行的写法。选择器名称和布局是阅读提示。它们不会写入正式文件。
+ 生成页面时已用本地 CLI 核验原始字节码与完整制品。页面本身可以更改，独立复核请使用外部字节码。<br>
+ <a id="source" download>下载运行时代码</a> · <code>decompile verify-text runtime.evm --source "$(cat runtime.hex)"</code>
+ <span id="fingerprint"></span>
+</div>
+</main>
+<script type="application/json" id="data">/*EXAMPLES*/</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const data=JSON.parse($('data').textContent);
+$('data').remove();
+const fmt=x=>x.toLocaleString('en-US'),size=120;
+function element(tag,cl='',text=''){const e=document.createElement(tag);if(cl)e.className=cl;e.textContent=text;return e}
+function tokenize(node,value,start,links){
+ const re=/(?:ascii|hex)"[^"]*"|@[a-z_]+|\b(?:let|mut|if|unless|else|loop|break|continue|return|revert|stop|invalid|set)\b|\b(?:evm|abi|slot|storage|buffer|resource|bool)\.[a-z0-9_]+|\b(?:pack_bytes|unpack_bytes|slice_zero_padded|cast|overlay)\b|\bx\d+\b|\b0x[\da-f]+\b|\b\d+\b/g;
+ let pos=0;
+ if(value.length>8000){node.textContent=value;return}
+ for(const match of value.matchAll(re)){
+  const token=match[0];node.append(value.slice(pos,match.index));
+  const style=/^x\d/.test(token)?'local':token.startsWith('@')?'price':/^\d|"/.test(token)?'lit':token.includes('.')||['pack_bytes','unpack_bytes','overlay','cast','slice_zero_padded'].includes(token)?'op':'kw';
+  const part=element('span',style,token);
+  if(style==='local'){if(links?.has(start+match.index))part.classList.add('linked');part.dataset.col=match.index;part.title='查看 '+token+' 的声明'}
+  node.append(part);pos=match.index+token.length;
+ }
+ node.append(value.slice(pos));
+}
+const glossary=(()=>{
+/*HELP*/
+ return {describeTerm,languageVersion,bindingAt}
+})();
+// Match only the syntax of one printed line. Do not infer object identity,
+// ABI declarations, caller privileges or reachability from the text.
+const simpleReads=new Map([
+ ['evm.callvalue()','本次调用附带的金额，单位为 wei'],
+ ['evm.caller()','当前调用帧的调用者地址'],
+ ['evm.address()','当前执行上下文的地址'],
+ ['evm.origin()','发起这笔交易的地址'],
+ ['evm.gas()','执行到这里时剩余的 gas'],
+ ['evm.timestamp()','当前区块的时间戳'],
+ ['evm.calldatasize()','调用数据的字节数'],
+ ['evm.returndatasize()','返回数据的字节数'],
+ ['abi.cursor(buffer)','从缓冲区偏移 64 读取 32 字节游标'],
+ ['(evm.calldataload(0) >> 224)','取调用数据的前 4 字节，不足处补零']
+]);
+function explainLine(raw,selector){
+ if(raw.length>2048)return '';
+ const line=raw.trim().replace(/;$/,'');
+ const decl=/^let (x\d+) = (.+)$/.exec(line);
+ const expr=decl?decl[2]:line;
+ let m;
+ if(selector)return '比较函数选择器 '+selector;
+ if(decl){
+  if(simpleReads.has(expr))return simpleReads.get(expr);
+  if((m=/^(?:cast<(address|u?int\d+)>\()?abi\.head\((\d{1,6})\)\)?$/.exec(expr))){
+   const hint=!m[1]?'':m[1]==='address'?'，取低 160 位':'，转换为 '+m[1];
+   return '从调用数据偏移 '+(4+32*Number(m[2]))+' 读头部字 '+m[2]+hint
+  }
+  if((m=/^slot\.mapping\((x\d+|\d{1,8}), (x\d+|\d{1,8})\)$/.exec(expr)))
+   return '根槽 '+m[1]+' 和键 '+m[2]+' 算出映射槽号';
+  if((m=/^slot\.array\((x\d+|\d{1,8}), (x\d+|\d{1,8})\)$/.exec(expr)))
+   return '对根槽 '+m[1]+' 求哈希，再加下标 '+m[2];
+  if((m=/^storage\.bytes_length\(evm\.sload\((x\d+|\d{1,8})\)\)$/.exec(expr)))
+   return '按存储字节串的编码，从槽 '+m[1]+' 取长度';
+  if((m=/^evm\.(sload|tload)\((x\d+|\d{1,8})\)$/.exec(expr)))
+   return '读取'+(m[1]==='tload'?'临时':'持久')+'存储槽 '+m[2];
+  if((m=/^evm\.extcodesize\((x\d+)\)$/.exec(expr)))
+   return '读取地址 '+m[1]+' 的代码长度';
+  if((m=/^cast<(address|uint\d+)>\((x\d+)\)$/.exec(expr)))
+   return '保留 '+m[2]+' 的低 '+(m[1]==='address'?160:m[1].slice(4))+' 位';
+  if((m=/^abi\.element\((x\d+), (x\d+|\d+)\)$/.exec(expr)))
+   return '从 '+m[1]+' 起按 32 字节步长读取第 '+m[2]+' 号字';
+  if((m=/^unpack_bytes<uint256>\(slice_zero_padded\(buffer, (x\d+|\d{1,8}), 32\)\)$/.exec(expr)))
+   return '从缓冲区偏移 '+m[1]+' 读取整字，不足补零';
+  if(/^unpack_bytes<uint256>\(evm\.keccak256\(/.test(expr))
+   return '把 Keccak-256 摘要作为一个 256 位整数';
+ }
+ if((m=/^evm\.sstore\((x\d+|\d{1,8}), \((x\d+) ([+-]) (x\d+)\)\)$/.exec(line)))
+  return m[2]+' '+m[3]+' '+m[4]+' 按 256 位回绕，写入槽 '+m[1];
+ if((m=/^evm\.(sstore|tstore)\((x\d+|\d{1,8}), /.exec(line)))
+  return '写入'+(m[1]==='tstore'?'临时':'持久')+'存储槽 '+m[2];
+ if((m=/^buffer = abi\.packed_store<([a-z0-9_, ]+)>\(buffer, /.exec(line)))
+  return '依次写入 '+m[1].split(',').length+' 个整字，重叠处以后写为准';
+ if((m=/^buffer = overlay\(buffer, (x\d+|\d{1,8}), pack_bytes<uint256>\(/.exec(line)))
+  return '从缓冲区偏移 '+m[1]+' 开始覆盖 32 字节';
+ if((m=/^evm\.emit([0-4])\(/.exec(line)))
+  return '发出带 '+m[1]+' 个主题的日志';
+ if((m=/^let \((x\d+), [_x\d]+\) = evm\.(staticcall|delegatecall|call|callcode)_into\(/.exec(line)))
+  return m[2].toUpperCase()+' 调用，'+m[1]+' 表示是否成功';
+ if((m=/^unless \((x\d+) >= evm\.timestamp\(\)\) \{$/.exec(line)))
+  return '区块时间超过 '+m[1]+' 时进入此分支';
+ if(line==='unless (evm.callvalue() == 0) { revert hex"" }')
+  return '附带金额非零时回退';
+ if(line==='if (evm.calldatasize() < 4) {')return '调用数据不足 4 字节时进入此分支';
+ if((m=/^unless (x\d+) \{$/.exec(line)))return m[1]+' 为假时进入此分支';
+ if(/^unless .* \{ revert hex"" \}$/.test(line))return '条件不成立时以空数据回退';
+ if(/^revert abi\.error_(?:words|copy)\(/.test(line))return '构造 Error(string) 数据并回退';
+ if(/^revert slice\(evm\.returndata\(\), /.test(line))return '取返回数据的指定部分，作为本次回退数据';
+ if(/^loop -> /.test(line))return '箭头右侧是退出循环时产生的结果类型';
+ return ''
+}
+let mode='reading',entry=-1,clipped=false;
+let links=null,mark=0,first=0,left=0,right=0,follow=null,lastPC=null,pcIndex=0;
+let activeGroup=null;
+const panes={};
+for(const key of ['reading','text']){
+ const view=data[key];
+ const lines=view.content.split('\n');
+ let offset=0;
+ const bases=lines.map(x=>{const start=offset;offset+=x.length+1;return start});
+ const guards=new Map(view.arms.map((a,i)=>[a.condition,data.selectors[i]]));
+ panes[key]={...view,lines,bases,guards,bytes:new TextEncoder().encode(view.content).length}
+}
+const types=[
+ ['入口读取',/\babi\.head\(/],
+ ['存储读取',/\bevm\.(?:sload|tload)\(/],
+ ['存储写入',/\bevm\.(?:sstore|tstore)\(/],
+ ['外部调用',/\bevm\.(?:call|delegatecall|callcode|staticcall)(?:_into|_from)?\(/],
+ ['创建',/\bevm\.create2?(?:_from)?\(/],
+ ['事件',/\bevm\.emit[0-4]\(/],
+ ['循环',/\b(?:loop|for)\b/],
+ ['回退',/\brevert\b/],
+ ['正常结束',/\b(?:return|stop|selfdestruct)\b/],
+ ['异常终止',/\binvalid\b/]
+];
+function refreshIndex(){
+ const s=panes[mode];
+ if(!s.outline){
+  s.outline=types.map(()=>[]);
+  for(const [line,raw] of s.lines.entries()){
+   const body=raw.replace(/"[^"\n]*"/g,'""');
+   for(const [i,[,test]] of types.entries())if(test.test(body))s.outline[i].push(line)
+  }
+ }
+ activeGroup=null;
+ const label=element('span','',clipped?'分支速览':'全文速览');
+ $('index').replaceChildren(label);
+ s.outline.forEach((indices,i)=>{
+  const rows=clipped?indices.filter(k=>k>=left&&k<right):indices;
+  if(!rows.length)return;
+  const btn=element('button','',types[i][0]);btn.append(element('b','',fmt(rows.length)));
+  btn.setAttribute('aria-pressed','false');
+  btn.title='按出现行定位。继续点击查看下一处，按住 Shift 返回上一处';
+  btn.onclick=e=>{
+   const again=activeGroup===btn;
+   const index=!again?0:e.shiftKey?rows.findLastIndex(k=>k<mark):rows.findIndex(k=>k>mark);
+   const k=index>=0?index:e.shiftKey?rows.length-1:0;
+   follow=null;show(rows[k],types[i][0]+' · '+(k+1)+' / '+rows.length+' 个匹配行。继续点击查看下一处，按住 Shift 点击返回上一处。');
+   activeGroup=btn;btn.setAttribute('aria-pressed','true')
+  };
+  $('index').append(btn)
+ });
+ label.hidden=$('index').childElementCount===1
+}
+// Invert the verified line-pair projection once per view. Use the original
+// pair to switch views even when one PC occurs in several different arms.
+function atLine(view,line){
+ const s=panes[view],side=view==='reading'?0:1;
+ if(!s.inverse){
+  const index=new Map();
+  for(const [pc,pairs] of Object.entries(data.pc)){
+   pairs.forEach((pair,n)=>{
+    const k=pair[side];
+    if(!index.has(k))index.set(k,[]);
+    index.get(k).push([pc,n])
+   })
+  }
+  s.inverse=index
+ }
+ return s.inverse.get(line)||[]
+}
+function sources(line,gloss=null){
+ const from=atLine(mode,line);
+ $('explain').hidden=!from.length&&!gloss;
+ $('definition').replaceChildren();
+ $('more').hidden=!gloss;
+ if(gloss){
+  $('definition').append(element('code','',gloss.signature),'　',gloss.summary);
+  $('formula').textContent=gloss.rule+'\n\n'+gloss.example+'\n\n'+gloss.path+' · L'+gloss.line+' · '+glossary.languageVersion.slice(0,8)
+ }
+ $('related').hidden=!from.length;
+ $('origin').textContent='第 '+fmt(line+1)+' 行 · '+from.length+' 个指令对应位置，按 PC 排列';
+ const part=document.createDocumentFragment();
+ for(const [pc,n] of from){
+  const button=element('button','',pc+' ');
+  button.append(element('span','',data.ops[pc]||'字节码'));
+  button.title='定位到该 PC 的第 '+(n+1)+' 个对应位置';
+  button.onclick=()=>{
+   $('kind').value='pc';$('at').value=pc;
+   pcIndex=n;lastPC=Number(pc);jump('pc',lastPC)
+  };
+  part.append(button)
+ }
+ $('instr').replaceChildren(part)
+}
+const selected=()=>panes[mode].arms[entry];
+function status(text){$('note').textContent=text}
+function configure(){
+ const pane=panes[mode],a=selected();
+ if(!a||a.first===undefined)clipped=false;
+ left=clipped?a.first:0;right=clipped?a.last+1:pane.lines.length;
+ refreshIndex();
+ $('reading').setAttribute('aria-pressed',String(mode==='reading'));
+ $('text').setAttribute('aria-pressed',String(mode==='text'));
+ $('caption').textContent=mode==='text'?'完整正式文件':'高级语言正文';
+ $('annotations').disabled=mode==='text';
+ $('branch').hidden=!a;
+ if(!a)return;
+ const sig=data.selectors[entry],options=data.names[sig]||[];
+ $('signature').textContent=sig+(options.length?'  ·  本地字典候选 '+options.join(' / '):'  ·  选择器');
+ const hasBody=a.first!==undefined;
+ for(const id of ['scope','first','last'])$(id).disabled=!hasBody;
+ $('scope').textContent=clipped?'展开全文':'只看分支';
+ $('scope').setAttribute('aria-pressed',String(clipped));
+ $('hint').textContent=hasBody?(a.shared?'可能共用的正文':'分支范围')+' · 第 '+fmt(a.first+1)+'–'+fmt(a.last+1)+' 行':'未取得单独的正文区间';
+ $('inputs').hidden=!a.words.length;
+ $('words').replaceChildren(new Option('选择读取位置',''),...a.words.map(([name],i)=>new Option(name,String(i))));
+ if(follow?.kind==='word')$('words').value=String(follow.value)
+}
+function draw(move=true){
+ const s=panes[mode],code=$('code');
+ if(move)first=Math.max(left,Math.min(mark-5,right-size));
+ const end=Math.min(first+size,right);
+ const fragment=document.createDocumentFragment();
+ const notes=mode==='reading'&&$('annotations').checked;
+ for(let k=first;k<end;k++){
+  const line=s.lines[k];
+  const node=element('span','line'+(k===mark?' marked':'')+(line.length>8000?' hex':''));
+  const indent=line.length-line.trimStart().length;
+  node.style.setProperty('--carry',Math.min(13,indent+2)+'ch');
+  node.dataset.num=k+1;
+  const hint=notes&&explainLine(line,s.guards.get(k));
+  const source=hint?element('span','source'):node;
+  if(hint){
+   node.dataset.note=hint;node.setAttribute('aria-description',hint);node.append(source)
+  }
+  if(indent)source.append(element('span','pad',line.slice(0,indent)));
+  tokenize(source,line.slice(indent),s.bases[k]+indent,links);
+  fragment.append(node)
+ }
+ code.replaceChildren(fragment);code.scrollTop=0;code.scrollLeft=0;
+ $('prev').disabled=first===left;$('next').disabled=end===right;
+ $('position').textContent=fmt(s.lines.length)+' 行 · '+fmt(s.bytes)+' 字节';
+ $('page').textContent=fmt(first+1)+'–'+fmt(end)+(clipped?' · 分支 '+fmt(right-left)+' 行':' / '+fmt(s.lines.length));
+ const target=code.querySelector('.marked');
+ if(move && target){
+  const y=target.getBoundingClientRect().top-code.getBoundingClientRect().top;
+  if(y>code.clientHeight*.32)code.scrollTop+=y-code.clientHeight*.22
+ }
+}
+function show(line,message,keepLinks=false){
+ if(!Number.isSafeInteger(line)||line<0||line>=panes[mode].lines.length){status('行号超出当前文件范围。');return}
+ if(line<left||line>=right){
+  clipped=false;configure();
+  message='目标位于分支之外，已展开全文。'+message
+ }
+ if(!keepLinks)links=null;
+ if(activeGroup){activeGroup.setAttribute('aria-pressed','false');activeGroup=null}
+ $('explain').hidden=true;
+ mark=line;draw();status(message)
+}
+function jump(kind,value=null){
+ follow={kind,value};
+ const a=selected();
+ if(kind==='start')return show(0,'阅读版隐藏资源标注。正式文件保留每次检查和相应的费用。');
+ if(kind==='pc'){
+  const hits=data.pc[value];
+  return show(hits[pcIndex][mode==='reading'?0:1],'PC '+value+' · '+(data.ops[value]||'')+' · 第 '+(pcIndex+1)+' / '+hits.length+' 个对应行位置。路径是否实际执行取决于输入。')
+ }
+ if(!a)return;
+ if(kind==='word'){
+  $('words').value=String(value);
+  const [label,line]=a.words[value];
+  return show(line,label+'。类型来自读取和使用方式，无法单独证明源码声明。')
+ }
+ $('words').value='';
+ if(kind==='condition')return show(a.condition,'选择器比较。四字节值可能碰撞，共用检查和返回逻辑可能在分支外。');
+ if(a.first!==undefined)show(a[kind],(clipped?'只显示分支所在行。':'显示全文。')+'导出始终包含整份正式程序。')
+}
+function project(to){
+ if(mode===to)return;
+ const n=panes[mode].lines.length;
+ const match=!follow&&atLine(mode,mark)[0];
+ mode=to;configure();
+ if(follow)jump(follow.kind,follow.value);
+ else if(match){
+  pcIndex=match[1];lastPC=Number(match[0]);jump('pc',lastPC)
+ }
+ else{
+  const s=panes[mode],goal=Math.max(left,Math.min(right-1,Math.floor(mark*s.lines.length/n)));
+  show(goal,'视图已切换。当前位置按行数比例估计，按 PC 或选择器可精确跳转。')
+ }
+}
+function lookup(){
+ const raw=$('at').value.trim();
+ const n=Number(raw);
+ if(!/^(?:[0-9]+|0x[0-9a-f]+)$/i.test(raw)||!Number.isSafeInteger(n))return status('请填写十进制数或 0x 开头的十六进制数。');
+ if($('kind').value==='line'){follow=null;return show(n-1,'第 '+fmt(n)+' 行')}
+ const lines=data.pc[n];
+ if(!lines)return status('证书未给出这个 PC 的对应位置。');
+ pcIndex=follow?.kind==='pc'&&lastPC===n?(pcIndex+1)%lines.length:0;
+ lastPC=n;jump('pc',n)
+}
+function find(){
+ const q=$('find').value.trim().toLowerCase();
+ if(!q)return status('请输入要查找的代码或错误消息。');
+ const lines=panes[mode].lines;
+ let hits=0,last=0,firstHit=-1,next=-1;
+ for(let k=left;k<right;k++){
+  if(!lines[k].toLowerCase().includes(q))continue;
+  if(firstHit<0)firstHit=k;
+  hits++;if(k>mark&&next<0){next=k;last=hits}
+ }
+ if(!hits)return status(clipped?'所选分支内没有匹配行。':'全文没有匹配行。');
+ follow=null;
+ show(next<0?firstHit:next,(clipped?'分支内':'全文')+'第 '+(last||1)+' / '+hits+' 个匹配行。再次搜索可跳到下一处。')
+}
+function local(part){
+ const s=panes[mode],line=Number(part.closest('.line').dataset.num)-1;
+ const col=s.lines[line].length-s.lines[line].trimStart().length+Number(part.dataset.col);
+ const loc=glossary.bindingAt(s.content,part.textContent,s.bases[line]+col);
+ if(!loc)return status('本位置没有可确认的局部声明。');
+ const was=clipped;
+ links=new Set();
+ for(const [start,end] of [[loc.start,loc.end],...(loc.refs||[])]){
+  for(const m of s.content.slice(start,end).matchAll(/x\d+/g))links.add(start+m.index)
+ }
+ follow=null;
+ show(loc.line-1,loc.entry.signature+' · '+loc.entry.summary+' '+loc.entry.example,true);
+ if(!loc.atDefinition){
+  const back=element('button','','回到引用');
+  back.onclick=()=>{clipped=was;configure();show(line,'已回到第 '+(line+1)+' 行。',true);$('code').focus({preventScroll:true})};
+  $('note').append(back)
+ }
+}
+$('code').onclick=e=>{
+ if(!getSelection().isCollapsed)return;
+ const line=e.target.closest('.line');
+ if(!line)return;
+ if(e.target.dataset.col!==undefined)return local(e.target);
+ const n=Number(line.dataset.num)-1;
+ let gloss=null;
+ if(e.target.matches('.kw,.price,.op')){
+  const token=e.target.textContent;
+  const col=document.createRange();
+  col.setStart(line,0);col.setEndBefore(e.target);
+  const val=panes[mode].lines[n].slice(col.toString().length);
+  const term=val.match(/^@?[a-zA-Z_]\w*(?:\.\w+)*(?:<\w+(?:, \w+)*>)?/);
+  gloss=glossary.describeTerm(term?.[0]||token)||glossary.describeTerm(token)
+ }
+ $('code').querySelector('.marked')?.classList.remove('marked');
+ line.classList.add('marked');mark=n;follow=null;
+ if(activeGroup){activeGroup.setAttribute('aria-pressed','false');activeGroup=null}
+ sources(n,gloss);
+ $('related').open=!gloss;
+ status($('explain').hidden?'第 '+(n+1)+' 行没有独立的指令映射。':'已选第 '+(n+1)+' 行。下方指令来自该行的映射起点。')
+};
+$('code').onkeydown=e=>{
+ if(e.key!=='F2')return;
+ const sel=getSelection();if(!sel?.rangeCount||sel.isCollapsed)return;
+ const start=sel.getRangeAt(0).startContainer;
+ const token=(start.nodeType===3?start.parentElement:start).closest('.local');
+ if(!token||!$('code').contains(token)||sel.toString()!==token.textContent)return;
+ e.preventDefault();local(token);($('note').querySelector('button')||$('code')).focus({preventScroll:true})
+};
+$('selector').onchange=()=>{
+ entry=Number($('selector').value);clipped=false;follow=null;configure();
+ jump(entry<0?'start':'condition')
+};
+$('words').onchange=()=>{if($('words').value!=='')jump('word',Number($('words').value))};
+$('first').onclick=()=>jump('first');$('last').onclick=()=>jump('last');
+$('condition').onclick=()=>{clipped=false;configure();jump('condition')};
+$('scope').onclick=()=>{clipped=!clipped;configure();jump('first')};
+function turnPage(delta){
+ const goal=Math.max(left,first+delta*size);
+ if(goal>=right||goal===first)return;
+ first=mark=goal;links=null;follow=null;
+ if(activeGroup){activeGroup.setAttribute('aria-pressed','false');activeGroup=null}
+ $('explain').hidden=true;draw(false);status('本页从第 '+(mark+1)+' 行开始。')
+}
+$('prev').onclick=()=>turnPage(-1);
+$('next').onclick=()=>turnPage(1);
+$('wrap').onchange=()=>{$('view').classList.toggle('wrap',$('wrap').checked)};
+$('annotations').onchange=()=>draw(false);
+$('reading').onclick=()=>project('reading');$('text').onclick=()=>project('text');
+$('go').onclick=lookup;$('at').onkeydown=e=>{if(e.key==='Enter')lookup()};
+$('findNext').onclick=find;$('find').onkeydown=e=>{if(e.key==='Enter')find()};
+function save(filename,body){
+ const a=element('a');a.href=URL.createObjectURL(new Blob([body],{type:'text/plain;charset=utf-8'}));a.download=filename;a.click();
+ setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+}
+$('download').onclick=()=>save('runtime.evm',data.text.content);
+$('source').href='data:text/plain;charset=utf-8,'+data.source;$('source').download='runtime.hex';
+$('fingerprint').textContent='Keccak-256  '+data.hash;
+$('title').textContent=data.title;document.title=data.title+' · Lean EVM';
+$('summary').append(element('strong','',data.profile));
+for(const [value,label] of [[fmt(data.source.length/2)+' B','原始字节码'],[fmt(data.rows),'证书步骤'],[fmt(data.selectors.length),'选择器比较']]){
+ const item=element('span','muted');
+ item.style.whiteSpace='nowrap';
+ item.append(element('b','',value),' '+label);
+ $('summary').append(item)
+}
+$('selector').replaceChildren(new Option('完整程序','-1'),...data.selectors.map((key,i)=>{
+ const sigs=data.names[key]||[];
+ return new Option(key+(sigs.length===1?' · '+sigs[0].split('(')[0]+'（候选）':'')+' · 正文第 '+(data.reading.arms[i].condition+1)+' 行',String(i))
+}));
+configure();jump('start');
+</script>
+</html>

@@ -28,6 +28,120 @@ export function revealText(code, rect, center = false) {
     code.scrollLeft += Math.min(left - 8, Math.max(0, right - code.clientWidth + 8));
 }
 
+// Resolve one name in the displayed projection on demand. A binder takes
+// effect only after the semicolon ending its initializer. Nested arms can
+// reuse the same number, even in the right-hand side of a new binding.
+// Positions here are DOM UTF-16 offsets, never certificate byte offsets.
+function localBinding(code, hit) {
+  const name = hit.range.toString();
+  if (!/^x(?:0|[1-9]\d*)$/.test(name)) return;
+  const prefix = new Range();
+  prefix.selectNodeContents(code);
+  prefix.setEnd(hit.range.startContainer, hit.range.startOffset);
+  const info = bindingAt(code.textContent, name, prefix.toString().length);
+  if (info) return {...info, origin: hit.range};
+}
+
+function bindingAt(text, name, at) {
+  const value = Number(name.slice(1));
+  if (!Number.isSafeInteger(value) || text.slice(at, at + name.length) !== name) return;
+  if (/\w/.test(text[at - 1] ?? "") || /\w/.test(text[at + name.length] ?? "")) return;
+  const tokens = /"[^"\n]*"|[{};]|(\blet|\bmut|@inline) (x\d+|_|\([^()\n]*\)) = |\b(?:fn|for|build_bytes)\b|\bx(\d+)(?:\.\.x(\d+))?\b/g;
+  const stack = [];
+  let binding, pending, selected;
+  for (const match of text.matchAll(tokens)) {
+    if (match.index > at && !selected) return;
+    const [token, kind, names, id, endId] = match;
+    if (token[0] === '"') {
+      if (match.index <= at && match.index + token.length > at) return;
+    } else if (token === "{") {
+      stack.push({binding, pending});
+      pending = undefined;
+    } else if (token === "}") {
+      if (!stack.length) return;
+      ({binding, pending} = stack.pop());
+    } else if (token === ";") {
+      binding = pending ?? binding;
+      pending = undefined;
+    } else if (kind) {
+      if (!names.includes(name) && !names.includes("..")) continue;
+      let position = 0;
+      for (const part of names.matchAll(/x(\d+)(?:\.\.x(\d+))?|_/g)) {
+        position++;
+        if (part[0] === "_") continue;
+        const first = Number(part[1]), last = Number(part[2] ?? part[1]);
+        if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first > last) return;
+        if (value < first || value > last) {
+          position += last - first;
+          continue;
+        }
+        const start = match.index + kind.length + 1 + part.index;
+        const end = start + part[0].length;
+        pending = {kind, start, end, lineStart: match.index, refs: [],
+          position: names.startsWith("(") ? position + value - first : 0};
+        if (at >= start && at < end) selected = pending;
+        break;
+      }
+    } else if (id !== undefined) {
+      // Only the declaration in scope here owns the reference. A printed
+      // range is one token, including when used by a sequence of moves.
+      if (!binding || value < Number(id) || value > Number(endId ?? id)) continue;
+      const end = match.index + token.length;
+      binding.refs.push([match.index, end]);
+      if (match.index <= at && at < end) selected = binding;
+    } else {
+      // Function parameters, builders and range indices have their own
+      // scoping rules. Do not infer a link across an unsupported binder.
+      if (!selected) return;
+      selected.refs = null;
+      break;
+    }
+  }
+  if (!selected) return;
+  const {kind, start, end, lineStart, position, refs} = selected;
+  const mutable = kind === "mut";
+  let line = 1;
+  for (let i = text.indexOf("\n"); i >= 0 && i < lineStart; i = text.indexOf("\n", i + 1)) line++;
+  const first = text.indexOf("\n", lineStart);
+  const row = text.slice(lineStart, first < 0 ? undefined : first);
+  const shortened = row.length > 200 ? row.slice(0, 91) + " … " + row.slice(-100) :
+    row.endsWith("{") ? row + " …" : row;
+  const entry = {
+    ...describeTerm(name),
+    signature: name + " · 第 " + line + " 行",
+    summary: (mutable ? "可变局部变量" : kind === "@inline" ? "内联的局部变量" : "局部变量") +
+      (position ? "，取这一组的第 " + position + " 个结果。" : "。") +
+      (refs?.length ? "本视图中另有 " + refs.length + " 处使用此变量。" : ""),
+    rule: mutable ? "这里显示初始绑定。循环中的赋值可能已改变当前值。" :
+      kind === "@inline" ? "按声明处的顺序求值，折叠资源后显示在使用处。" :
+      "这里显示声明。其他分支可以重复使用同一个编号。",
+    example: shortened
+  };
+  return {entry, start, end, line, refs, atDefinition: at >= start && at < end};
+}
+
+// Walk the existing text nodes once. Adding ranges never changes the
+// rendered bytes, physical source links, selection or scroll position.
+function* rangesAt(code, spans) {
+  const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+  let node = walker.nextNode(), offset = 0;
+  function seek(at) {
+    while (node && offset + node.length <= at) {
+      offset += node.length;
+      node = walker.nextNode();
+    }
+    return node;
+  }
+  for (const [start, end] of spans) {
+    if (!seek(start)) return;
+    const range = new Range();
+    range.setStart(node, start - offset);
+    if (!seek(end - 1)) return;
+    range.setEnd(node, end - offset);
+    yield range;
+  }
+}
+
 function termAt(node, match) {
   if (match[0].startsWith('"')) return null;
   const entry = describeTerm(match[0]);
@@ -40,6 +154,7 @@ function termAt(node, match) {
 
 export function createTermHelp(code) {
   const button = $("term-help"), card = $("term-card");
+  const jump = $("term-jump");
   const prev = $("term-prev"), next = $("term-next");
   let active = null, returnFocus = null, timer;
   button.title = $("term-tip").textContent;
@@ -92,6 +207,7 @@ export function createTermHelp(code) {
     if (!active) return;
     card.hidden = true;
     CSS.highlights?.delete("lang-term");
+    CSS.highlights?.delete("lang-refs");
     active = returnFocus = null;
   }
 
@@ -103,6 +219,10 @@ export function createTermHelp(code) {
 
   function show(hit) {
     clearTimeout(timer);
+    if (!hit.local && /^x\d+$/.test(hit.entry.signature)) {
+      const local = localBinding(code, hit);
+      if (local) hit = {...hit, local, entry: local.entry};
+    }
     const {entry, range} = hit;
     // A tap may also have scrolled the original occurrence into view.
     const rect = range.getClientRects()[hit.fragment ?? 0];
@@ -112,11 +232,25 @@ export function createTermHelp(code) {
     $("term-summary").textContent = entry.summary;
     $("term-rule").textContent = entry.rule;
     $("term-example").textContent = entry.example;
+    jump.hidden = !hit.local || hit.local.atDefinition;
+    jump.textContent = hit.returning ? "回到引用" : "查看声明";
+    $("term-sample-label").textContent = hit.local ? "声明" : "示例";
     const source = $("term-source");
     source.textContent = "Lean 定义 · " + entry.path.split("/").at(-1) + ":" + entry.line + " ↗";
     source.href = "https://github.com/evm-abstract-lab/lean-evm-lang/blob/" +
       languageVersion + "/" + entry.path + "#L" + entry.line;
-    if (CSS.highlights) CSS.highlights.set("lang-term", new Highlight(range));
+    if (CSS.highlights) {
+      CSS.highlights.delete("lang-refs");
+      if (hit.local?.refs) {
+        const {start, end, refs} = hit.local;
+        const related = new Highlight();
+        for (const span of rangesAt(code, [[start, end], ...refs])) related.add(span);
+        CSS.highlights.set("lang-refs", related);
+      }
+      const term = new Highlight(range);
+      term.priority = 1;
+      CSS.highlights.set("lang-term", term);
+    }
     prev.disabled = !adjacent(range.startContainer, range.startOffset, true);
     next.disabled = !adjacent(range.endContainer, range.endOffset);
     const above = rect.top - 20, below = innerHeight - rect.bottom - 20;
@@ -147,6 +281,14 @@ export function createTermHelp(code) {
   function start() {
     if (button.hidden) return;
     if (active) return browse(active);
+    const selection = window.getSelection();
+    if (selection?.rangeCount && !selection.isCollapsed) {
+      const range = selection.getRangeAt(0);
+      if (code.contains(range.commonAncestorContainer) && /^x\d+$/.test(selection.toString())) {
+        const local = localBinding(code, {range});
+        if (local) return browse({range: range.cloneRange(), entry: local.entry, local});
+      }
+    }
     const focus = document.activeElement;
     if (focus !== code && code.contains(focus)) {
       const first = adjacent(focus, 0);
@@ -160,6 +302,11 @@ export function createTermHelp(code) {
     browse(caret && code.contains(caret.node) ? adjacent(caret.node, caret.offset) : adjacent(code, 0));
   }
 
+  jump.onclick = () => {
+    const {local, returning} = active;
+    const range = returning ? local.origin : rangesAt(code, [[local.start, local.end]]).next().value;
+    if (range) browse({range, local, entry: local.entry, returning: !returning});
+  };
   button.onclick = start;
   $("term-close").onclick = dismiss;
   prev.onclick = () => browse(adjacent(active.range.startContainer, active.range.startOffset, true));

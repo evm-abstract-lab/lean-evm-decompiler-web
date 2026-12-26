@@ -1613,6 +1613,126 @@ async function termPoint(code, word) {
   }, word);
 }
 
+test("local references reveal scoped declarations without changing either projection",
+    {timeout: 35000}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport: {width: 1220, height: 820}, hasTouch: true});
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  const code = page.locator("#formal-code"), card = page.locator("#term-card");
+  const jump = page.locator("#term-jump"), excerpt = page.locator("#term-example");
+  const pending = page.waitForResponse(origin + "/api/artifact");
+  await page.goto(origin + "/decompiler?source=0x34600a573380015f55005b3480015f5500");
+  await code.waitFor();
+  const {formal} = (await (await pending).json()).artifact;
+
+  // The range can lie inside a binding, a mapped value, or the unmapped
+  // punctuation surrounding it. Use the same point as an actual reader.
+  const point = (word, index, keyboard = false) => code.evaluate((el, {word, index, keyboard}) => {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let seen = 0;
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      for (const match of node.data.matchAll(/\bx\d+\b/g)) {
+        if (match[0] !== word || seen++ !== index) continue;
+        const range = new Range();
+        range.setStart(node, match.index);
+        range.setEnd(node, match.index + word.length);
+        if (keyboard) {
+          el.focus();
+          const selection = getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+        }
+        const rect = range.getClientRects()[0];
+        return {x: rect.left + rect.width / 2, y: rect.top + rect.height / 2};
+      }
+    }
+    throw new Error("missing local " + word + " at " + index);
+  }, {word, index, keyboard});
+  const hover = async (word, index, expected) => {
+    if (await card.isVisible()) await page.keyboard.press("Escape");
+    const hit = await point(word, index);
+    await page.mouse.move(hit.x, hit.y);
+    await excerpt.filter({hasText: expected}).waitFor({timeout: 2500});
+  };
+  const highlighted = () => code.evaluate(el => {
+    const range = CSS.highlights.get("lang-term")?.values().next().value;
+    const before = new Range();
+    before.selectNodeContents(el);
+    before.setEnd(range.startContainer, range.startOffset);
+    return [before.toString().length, range.toString()];
+  });
+  const related = () => code.evaluate(el => [...(CSS.highlights.get("lang-refs") ?? [])].map(range => {
+    const prefix = new Range();
+    prefix.selectNodeContents(el);
+    prefix.setEnd(range.startContainer, range.startOffset);
+    return [prefix.toString().length, range.toString()];
+  }));
+  const all = (text, term) => [...text.matchAll(new RegExp(term, "g"))].map(m => [m.index, m[0]]);
+  const initial = await code.innerHTML();
+  await hover("x1", 2, /evm\.callvalue/);
+  assert.equal(await page.locator("#term-signature").textContent(), "x1 · 第 2 行");
+  assert.ok(await page.locator("#term-source").isVisible());
+  assert.deepEqual(await related(), all(formal.reading, "x1").slice(0, 3));
+  assert.match(await page.locator("#term-summary").textContent(), /另有 2 处/);
+  const use = await highlighted();
+  await jump.click();
+  assert.deepEqual(await highlighted(), [formal.reading.indexOf("x1"), "x1"]);
+  assert.equal(await jump.textContent(), "回到引用");
+  await jump.click();
+  assert.deepEqual(await highlighted(), use);
+  assert.deepEqual(await related(), all(formal.reading, "x1").slice(0, 3));
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await related(), []);
+  await point("x1", 5, true);
+  await page.keyboard.press("F2");
+  await excerpt.filter({hasText: /evm\.caller/}).waitFor({timeout: 2500});
+  assert.equal(await page.locator("#term-signature").textContent(), "x1 · 第 6 行");
+  assert.deepEqual(await related(), all(formal.reading, "x1").slice(3));
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => getSelection().removeAllRanges());
+  assert.equal(await code.innerHTML(), initial);
+  await page.locator("#toggle-gas").click();
+  assert.equal(await code.textContent(), formal.text);
+  await hover("x2", 1, /^@inline x2/);
+  assert.deepEqual(await related(), all(formal.text, "x2").slice(0, 2));
+  assert.match(await page.locator("#term-summary").textContent(), /内联/);
+  await page.keyboard.press("Escape");
+  await page.locator("#toggle-gas").click();
+  const tap = await point("x1", 5);
+  await page.touchscreen.tap(tap.x, tap.y);
+  await excerpt.filter({hasText: /evm\.caller/}).waitFor({timeout: 2500});
+  assert.equal(await code.textContent(), formal.reading);
+  await page.keyboard.press("Escape");
+  // A DOM-only fixture covers a shadowing initializer and a range binder.
+  await code.evaluate(el => {
+    el.textContent = 'let x4 = 10;\nlet x4 = {\n  let x9 = ascii"let x4 = 90; {";\n  x4\n};\n' +
+      'mut (x6..x8) = (1, 2, 3);\n(x7, x4)';
+  });
+  const numbered = all(await code.textContent(), "x4");
+  await hover("x4", 3, /^let x4 = 10/);
+  assert.deepEqual(await related(), [numbered[0], numbered[3]]);
+  await hover("x4", 4, /^let x4 = \{/);
+  assert.deepEqual(await related(), [numbered[1], numbered[4]]);
+  await hover("x7", 0, /^mut \(x6\.\.x8\)/);
+  assert.deepEqual((await related()).map(p => p[1]), ["x6..x8", "x7"]);
+  assert.match(await page.locator("#term-summary").textContent(), /第 2 个结果/);
+  assert.match(await page.locator("#term-rule").textContent(), /初始绑定/);
+  await jump.click();
+  assert.equal((await highlighted())[1], "x6..x8");
+  await page.keyboard.press("Escape");
+  await hover("x4", 0, /^let x4 = 10/);
+  await page.keyboard.press("Escape");
+  const quoted = await point("x4", 2);
+  await page.mouse.move(quoted.x, quoted.y);
+  await page.waitForTimeout(250);
+  assert.ok(await card.isHidden());
+  assert.deepEqual(errors, []);
+});
+
 test("language help follows exact tokens across reading, metered, fullscreen and touch views",
     {timeout: 45000}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
@@ -1974,6 +2094,158 @@ test("both error frames validate exact role and gas anchors before revealing a c
   }
 });
 
+test("array fields keep their element indices and offsets in both projections",
+    {timeout: 30000}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport: {width: 1140, height: 830}});
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  const source = "0x5f3560e01c6312345678146011575f80fd5b60043580806004013560a00201602401369011606657" +
+    "806024013573" + "ff".repeat(20) + "165f52806044013560ff166020528060c4013567" +
+    "ff".repeat(8) + "1660405260605ff35b5f5ffd";
+  const pending = page.waitForResponse(origin + "/api/artifact");
+  await page.goto(origin + "/decompiler?source=" + source);
+  const {artifact} = await (await pending).json();
+  const [arg] = artifact.layouts[0].params;
+  assert.deepEqual(arg.fields.map(f => f.offset), [32, 64, 192]);
+  const code = page.locator("#formal-code"), panel = page.locator("#abi-layouts");
+  await code.waitFor();
+  await page.locator("#toggle-abi").click();
+  for (const view of ["reading", "text"]) {
+    if (view === "text") await page.locator("#toggle-gas").click();
+    const rows = page.locator("#abi-rows tr");
+    assert.equal(await rows.count(), 4);
+    assert.match(await rows.nth(0).textContent(), /unknown\[\].*步长 160 字节/);
+    assert.match(await rows.nth(1).textContent(), /元素 0.*address.*字段 \+0 · x3 \+ 32/);
+    assert.match(await rows.nth(2).textContent(), /元素 0.*uint8.*字段 \+32 · x3 \+ 64/);
+    assert.match(await rows.nth(3).textContent(), /元素 1.*uint64.*字段 \+0 · x3 \+ 192/);
+    for (const [link, item] of [[panel.getByRole("button", {name: /长度/}), arg.lengthRead],
+        ...arg.fields.map((f, k) => [rows.nth(k + 1).getByRole("button"), f])]) {
+      await link.click();
+      const pos = view === "text" ? [item.start, item.end] : [item.readingStart, item.readingEnd];
+      assert.equal(await code.evaluate(() => CSS.highlights.get("abi-target").values().next().value.toString()),
+        Buffer.from(artifact.formal[view]).subarray(...pos).toString());
+    }
+    await panel.getByRole("button", {name: /arg0/}).click();
+    assert.equal(await code.textContent(), artifact.formal[view]);
+  }
+  await page.setViewportSize({width: 360, height: 720});
+  assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth));
+  assert.deepEqual(errors, []);
+});
+
+test("dynamic element fields and conditional head reads navigate their own spans",
+    {timeout: 30000}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport: {width: 1140, height: 830}});
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  const prefix = "0x5f3560e01c6312345678146011575f80fd5b600435";
+  const api = origin + "/api/artifact";
+  const rows = page.locator("#abi-rows tr"), code = page.locator("#formal-code");
+  const selected = () => code.evaluate(() => CSS.highlights.get("abi-target").values().next().value.toString());
+  async function load(source) {
+    const reply = page.waitForResponse(api);
+    await page.goto(origin + "/decompiler?source=" + source);
+    const {artifact} = await (await reply).json();
+    await code.waitFor();
+    await page.locator("#toggle-abi").click();
+    return artifact;
+  }
+  const indexed = prefix + "80806004013560a0020160240136901160695760240160243560a00201803573" +
+    "ff".repeat(20) + "165f52604001356f" + "ff".repeat(16) + "1660205260405ff35b5f5ffd";
+  const artifact = await load(indexed);
+  const [p] = artifact.layouts[0].params;
+  assert.deepEqual(p.elementFields.map(f => [f.offset, f.candidate]), [[0, "address"], [64, "uint128"]]);
+  assert.equal(await rows.count(), 4);
+  assert.match(await rows.nth(1).textContent(), /元素 i.*address.*字段 \+0 · x3 \+ 32 \+ i × 160/);
+  assert.match(await rows.nth(2).textContent(), /元素 i.*uint128.*字段 \+64 · x3 \+ 32 \+ i × 160 \+ 64/);
+  for (const view of ["reading", "text"]) {
+    if (view === "text") await page.locator("#toggle-gas").click();
+    for (const [i, expected] of ["evm.calldataload(x12)", "abi.field(x12, 2)"].entries()) {
+      await rows.nth(i+1).getByRole("button").click();
+      assert.equal(await selected(), expected);
+      assert.equal(await code.textContent(), artifact.formal[view]);
+    }
+  }
+  await page.setViewportSize({width: 360, height: 720});
+  assert.ok(await page.locator("#abi-layouts").evaluate(el => el.scrollWidth <= el.clientWidth));
+  await page.setViewportSize({width: 1100, height: 810});
+
+  // A stale dynamic field is outside the element or points at another
+  // read. Reject this optional annotation without damaging the code.
+  const last = p.elementFields[1];
+  const stale = f => ({...artifact.layouts[0], params: [{...p, elementFields: [f]}]});
+  artifact.layouts.push(stale({...last, offset: p.stride}), stale({...last, offset: 3}),
+    stale({...last, readingStart: p.readingStart}), stale({...last, end: undefined}));
+  await page.route(api, req => req.fulfill({
+    contentType: "application/json", body: JSON.stringify({analysisMs: 1, artifact})
+  }), {times: 1});
+  await load(indexed);
+  assert.equal(await page.locator("#abi-selector option").count(), 1);
+  assert.equal(await code.textContent(), artifact.formal.reading);
+  const conditional = await load(prefix + "60215760243560ff166023565b5f5b5f5260205ff3");
+  assert.match(await rows.nth(1).textContent(), /arg1.*unknown.*分支内读取/);
+  const branch = page.locator("#abi-branch");
+  assert.match(await branch.textContent(), /分支正文 6 行.*共用逻辑/);
+  await branch.getByRole("button", {name: /开头/}).click();
+  assert.equal(await selected(), "let x3 = if (abi.head(0) != 0) {");
+  await page.locator("#toggle-gas").click();
+  assert.equal(await selected(), "@inline x2 = @gas(1, 3) abi.head(0);");
+  await branch.getByRole("button", {name: /末尾/}).click();
+  assert.equal(await selected(), conditional.formal.text.split("\n").at(-1));
+  await page.locator("#toggle-gas").click();
+  assert.equal(await selected(), "return pack_bytes<uint256>(x3)");
+  await rows.nth(1).getByRole("button").click();
+  assert.equal(await selected(), "abi.head(1)");
+  await page.locator("#toggle-gas").click();
+  assert.equal(await selected(), "abi.head(1)");
+  assert.equal(await code.textContent(), conditional.formal.text);
+
+  // A stale optional branch range must not suppress valid word links.
+  conditional.layouts[0].branch.readingStart++;
+  await page.route(api, req => req.fulfill({
+    contentType: "application/json", body: JSON.stringify({analysisMs: 1, artifact: conditional})
+  }), {times: 1});
+  await load(conditional.source);
+  assert.equal(await branch.textContent(), "");
+  await rows.nth(1).getByRole("button").click();
+  assert.equal(await selected(), "abi.head(1)");
+
+  await load(prefix + "801515025f5260205ff3");
+  assert.match(await rows.nth(0).textContent(), /unknown.*非零检测.*原值参与算术/);
+  await load(prefix + "80151581146020575f5ffd5b6007025f5260205ff3");
+  assert.match(await rows.nth(0).textContent(), /bool.*转为 0 或 1.*与规范编码比较/);
+
+  await load(prefix + "60020b5f5260205ff3");
+  assert.match(await rows.nth(0).textContent(), /int24.*仅观察到用法.*24 位符号扩展/);
+  await load(prefix + "807fffffffff" + "00".repeat(28) + "1681146040575f5ffd5b5f5260205ff3");
+  assert.match(await rows.nth(0).textContent(), /bytes4.*32 位高位掩码.*与规范编码比较/);
+  await load(prefix + "80806004013501602401369011602f57602401355f5260205ff35b5f5ffd");
+  assert.match(await rows.nth(0).textContent(), /bytes.*也兼容 string.*读长度/);
+  assert.match(await rows.nth(1).textContent(), /内容 \+0.*读取 32 字节/);
+  await rows.nth(1).getByRole("button").click();
+  assert.match(await selected(), /^evm\.calldataload\(/);
+
+  // Two distinct selector comparisons can reach a single ABI load.
+  await load("0x5f3560e01c80631122334414601b57635566778814601d575f5ffd5b505b6004355f5260205ff3");
+  for (const selector of ["0x11223344", "0x55667788"]) {
+    await page.locator("#abi-selector").selectOption(selector);
+    await page.locator("#abi-jump").click();
+    assert.ok((await selected()).includes(selector));
+    assert.match(await branch.textContent(), /共用正文 1 行.*其他路径/);
+    await branch.getByRole("button", {name: /开头/}).click();
+    assert.equal(await selected(), "return pack_bytes<uint256>(abi.head(0))");
+    await rows.nth(0).getByRole("button").click();
+    assert.equal(await selected(), "abi.head(0)");
+  }
+  assert.deepEqual(errors, []);
+});
+
 // Use real, repeated CALLDATALOAD spans. Only the candidate annotations are
 // mocked here, independently of how the pinned backend classifies this sample.
 test("optional ABI candidates navigate both projections without changing the source map or downloads",
@@ -2149,6 +2421,25 @@ test("signature hints are lazy, optional and separate from observed ABI heads",
   await open({[layout.selector]: ["batch(address,uint256[])"]}, [{...layout, params: [params[0], array]}]);
   assert.equal(await suggestions.textContent(), "字典建议 uint256[]");
 
+  // Width and byte layout can agree while source type names differ.
+  // Never overwrite the observed types or equate unrelated widths.
+  const width = {...params[0], bits: 160, evidence: ["head", "mask"]};
+  const byteTail = {...params[1], kind: "bytes", candidate: "bytes", stride: 1,
+    evidence: ["head", "base", "length", "copy"]};
+  await open({[layout.selector]: ["write(uint160,string)"]}, [{...layout, params: [width, byteTail]}]);
+  assert.deepEqual(await suggestions.allTextContents(), ["字典建议 uint160", "字典建议 string"]);
+  assert.deepEqual(await page.locator("#abi-rows code").allTextContents(), ["address", "bytes"]);
+  assert.match(await page.locator("#abi-rows").textContent(), /也兼容 uint160.*也兼容 string/);
+  await open({[layout.selector]: ["write(uint128,string)"]}, [{...layout, params: [width, byteTail]}]);
+  assert.equal(await suggestions.count(), 0);
+  const signed = {...params[0], candidate: "int24", bits: 24, evidence: ["head", "signextend"]};
+  const fixed = {...params[1], candidate: "bytes4", bits: 32, evidence: ["head", "leftAligned", "validated"]};
+  await open({[layout.selector]: ["call(int24,bytes4)"]}, [{...layout, params: [signed, fixed]}]);
+  assert.doesNotMatch(await hints.textContent(), /未补全/);
+  for (const sig of ["call(uint24,bytes4)", "call(int24,uint32)", "call(int24,bytes33)"]) {
+    await open({[layout.selector]: [sig]}, [{...layout, params: [signed, fixed]}]);
+    assert.match(await hints.textContent(), /未补全/);
+  }
   const data = await open({[layout.selector]: [transfer]});
   assert.match(await page.locator("#abi-selector option").textContent(), /transfer/);
   assert.equal(await hints.locator("code").textContent(), transfer);
@@ -2171,7 +2462,7 @@ test("signature hints are lazy, optional and separate from observed ABI heads",
   assert.deepEqual(errors, []);
 });
 
-test("structured memory checkpoints require one exact, opcode-appropriate fee span",
+test("structured checkpoints require exact fixed-list and memory fee spans",
     {timeout: 30000}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const api = origin + "/api/artifact";
@@ -2189,6 +2480,93 @@ test("structured memory checkpoints require one exact, opcode-appropriate fee sp
       assert.ok(await page.locator("#artifact-result").isHidden());
     } else await code.waitFor({timeout: 2500});
   };
+
+  // The two PUSH0s have equal prices and the same visible anchor.
+  // Group the old single-price fixture too so this checks both producers.
+  {
+    const source = "0x5f5f3500";
+    const {artifact} = await (await fetch(api, {method: "POST", body: source})).json();
+    const {formal} = artifact;
+    const text = formal.text.replace("@gas(2) @gas(2) ", "@gas(2, 2) ");
+    const start = text.indexOf("@gas(2, 2) ") + 5;
+    assert.ok(start > 5);
+    const delta = formal.text.length - text.length;
+    const mapping = artifact.mapping.map(loc => {
+      const shift = loc.step === 0 ? 0 : delta;
+      return {...loc, start: loc.start - shift, end: loc.end - shift};
+    });
+    const grouped = {...artifact, formal: {...formal, text}, mapping};
+    await load(grouped);
+    assert.equal(await code.textContent(), formal.reading);
+    await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), text);
+    const prices = code.locator(".role-resource");
+    assert.deepEqual(await prices.allTextContents(), ["2", "2"]);
+    for (const pc of [0, 1]) {
+      await prices.nth(pc).click();
+      assert.equal(await page.locator("tr.linked").getAttribute("data-pc"), String(pc));
+    }
+    await load({...grouped, formal: {...formal, text: text.replace("@gas(2, 2)", "@gas(2, 4)")}}, true);
+    for (const pos of [start, start + 1, start + 2]) {
+      await load({...grouped, mapping: mapping.map(loc =>
+        loc.step === 1 ? {...loc, start: pos, end: pos + 1} : loc)}, true);
+    }
+  }
+
+  // Forwarding the result may remove the buffer update. Exercise the
+  // single strict copy price using both explicit and deferred writers.
+  {
+    const source = "0x3d6000803e3d6000fd";
+    const {artifact} = await (await fetch(api, {method: "POST", body: source})).json();
+    const {formal} = artifact;
+    const step = formal.certificate.rows.findIndex(row => row.opcode === 0x3e);
+    const fee = "reply_range(3, 0, 0, x0, 3)";
+    const start = formal.text.indexOf(fee);
+    assert.ok(start > 0 && step === 3);
+    const id = step + ".resource";
+    const actual = artifact.mapping.find(loc => loc.id === id);
+    const writer = artifact.mapping.find(loc => loc.step === step);
+    const meter = actual ?? {...writer, id, role: "resource", start, end: start + fee.length,
+      origins: writer.origins.map(x => ({...x, kind: "gas-checkpoint"}))};
+    const mapped = actual ? artifact : {...artifact, mapping: [...artifact.mapping, meter]};
+    await load(mapped);
+    assert.equal(await code.textContent(), formal.reading);
+    await page.locator("#toggle-gas").click();
+    const node = code.locator('[data-occurrence="' + id + '"]');
+    assert.equal(await node.textContent(), fee);
+    await node.click();
+    assert.equal(await page.locator("tr.linked").getAttribute("data-pc"), "4");
+    for (const changed of ["reply_range(3, 1, 0, x0, 3)", "reply_range(3, 0, 1, x0, 3)",
+        "reply_range(3, 0, 0, x0, 0)"]) {
+      await load({...mapped, formal: {...formal, text: formal.text.replace(fee, changed)}}, true);
+    }
+  }
+
+  // The folded exponent still pays for the exponent bytes. Both a
+  // standalone price and a member of a price list use the same link.
+  {
+    const source = "0x5f3560a060020a60019003165f5260205ff3";
+    const {artifact} = await (await fetch(api, {method: "POST", body: source})).json();
+    const {formal} = artifact;
+    const step = formal.certificate.rows.findIndex(row => row.opcode === 0x0a);
+    const fee = "exponent(10, 160)";
+    const start = formal.text.indexOf(fee);
+    assert.ok(start > 0 && step >= 0);
+    const id = step + ".resource";
+    const actual = artifact.mapping.find(loc => loc.id === id);
+    // Older producers map the still-visible EXP value instead.
+    const value = artifact.mapping.find(loc => loc.step === step);
+    const meter = actual ?? {...value, id, role: "resource", start, end: start + fee.length,
+      origins: value.origins.map(x => ({...x, kind: "gas-checkpoint"}))};
+    const mapped = actual ? artifact : {...artifact, mapping: [...artifact.mapping, meter]};
+    await load(mapped);
+    await page.locator("#toggle-gas").click();
+    const node = code.locator('[data-occurrence="' + id + '"]');
+    assert.equal(await node.textContent(), fee);
+    await node.click();
+    assert.equal(await page.locator("tr.linked").getAttribute("data-pc"), "6");
+    await load({...mapped, formal: {...formal, text: formal.text.replace(fee, "exponent(12, 160)")}}, true);
+  }
 
   for (const [source, pc, fee, ordinal] of [
     ["0x333480919052805160205260206020f3", 5, "memory(3, x1, 32, 0)", 0], // MSTORE
@@ -2331,6 +2709,17 @@ test("Router02 loads both complete projections and links its source with no RPC"
   assert.ok(await page.locator("#source-panel").isVisible());
   await page.locator("#toggle-abi").click();
   assert.ok(await page.locator("#source-panel").isHidden());
+  const branch = page.locator("#abi-branch");
+  const menu = page.locator("#abi-selector");
+  assert.equal(await menu.locator("option").count(), 24);
+  for (const item of artifact.layouts) {
+    await menu.selectOption(item.selector);
+    const b = item.branch;
+    const lines = Buffer.from(artifact.formal.reading).subarray(b.readingStart, b.readingEnd).toString().split("\n");
+    assert.ok((await branch.textContent()).includes("分支正文 " + lines.length + " 行"));
+    await branch.getByRole("button", {name: /末尾/}).click();
+    assert.equal(await code.evaluate(() => CSS.highlights.get("abi-target").values().next().value.toString()), lines.at(-1));
+  }
   await page.locator("#abi-jump").click();
   await page.locator("#toggle-abi").click();
   // Scrolling away from the selection should not snap back to either
