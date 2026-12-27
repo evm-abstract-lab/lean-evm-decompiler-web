@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright-core";
+import { chromium, request } from "playwright-core";
 
 // The workbench and the CLI share the runner's CPU quota. On a
 // throttled host scale wall-clock watchdogs only. Keep the original
@@ -1060,8 +1060,13 @@ test("inspect the complete contextual Router listing and its original analysis d
   const port = await startWorkbench(t, (account) => account === router ? "0x" + code : "0x");
   const origin = "http://127.0.0.1:" + port;
   const query = "?address=" + router + "&context=unrestricted&detail=contextual";
-  const reply = await fetch(origin + "/api/decompile" + query);
-  assert.equal(reply.status, 200);
+  // The first contextual analysis can exceed the fixed headers timer
+  // of Node's fetch on a throttled runner. Apply the same bounded
+  // watchdog to this cold response and the surrounding browser test.
+  const client = await request.newContext({timeout: watchdog(180000)});
+  t.after(() => client.dispose());
+  const reply = await client.get(origin + "/api/decompile" + query);
+  assert.equal(reply.status(), 200);
   const cold = await reply.json();
   assert.equal(cold.cacheHit, false);
   assert.ok(cold.analysisMs > 0);
