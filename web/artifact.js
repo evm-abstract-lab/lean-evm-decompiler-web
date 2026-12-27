@@ -186,7 +186,7 @@ function inspectArtifact(a, expected) {
     /(?:^|\n)stop$/.test(formal.reading) &&
     a.mapping.some(loc => loc.step === cert.rows.length - 1);
   requireField(body.some(loc => loc.role === "statement") || implicitStop, "缺少高级语句位置。");
-  let project;
+  let project, mainStart;
   if (cert.kind === "guard") {
     requireField(cert.rows[7]?.opcode === 0x57 && cert.rows[7].pc === sites[7]?.pc,
       "入口条件与证书行不一致。");
@@ -197,6 +197,8 @@ function inspectArtifact(a, expected) {
     const metered = checkMeteredProjection(formal, body, prefix, false, visible);
     project = metered.project;
     model.functions = functionsIn(formal, full, visible, prefix, project);
+    const lastBody = model.functions.at(-1)?.body;
+    mainStart = lastBody ? lastBody.end + 4 : prefix.length;
     const inOrder = priceOrder(model.functions);
     // Follow each call in order, then the individual charges in its
     // declaration. Inlining can reverse the visible positions.
@@ -225,7 +227,29 @@ function inspectArtifact(a, expected) {
   model.reading = projection(visible, body, "readingStart", "readingEnd");
   model.layouts = inferredLayouts(model, project);
   model.regions = regionsIn(model, project);
+  if (model.regions.length) model.intro = dispatchIntro(model, mainStart, project);
   return model;
+}
+
+// A shared dispatcher starts with an initializer. Its transfers may
+// lead to several labels, and the initializer itself can revert. Keep
+// that code in view instead of guessing a destination from label order.
+function dispatchIntro({regions, full, reading}, start, project) {
+  const limit = regions[0].body.start;
+  if (!nat(start) || start >= limit) return;
+  const before = full.slice(start, limit);
+  // Only a top-level loop starts at the left margin. The canonical
+  // codec escapes newlines inside literals.
+  const at = before.lastIndexOf("\nloop -> never {\n");
+  if (at <= 0 || before[at - 1] !== ";") return;
+  const end = start + encoder.encode(before.slice(0, at)).length;
+  const readingStart = project(start), readingEnd = project(end);
+  if (!nat(readingStart) || !nat(readingEnd) || readingStart >= readingEnd ||
+      readingEnd + 8 > regions[0].body.readingStart ||
+      reading.slice(readingEnd, readingEnd + 8) !== "\nloop {\n") return;
+  const incoming = regions.some(r => r.jumps.some(j => start <= j.start && j.end <= end &&
+    readingStart <= j.readingStart && j.readingEnd <= readingEnd));
+  if (incoming) return {start, end, readingStart, readingEnd};
 }
 
 // Separate a physical entry from its incoming label. The same byte

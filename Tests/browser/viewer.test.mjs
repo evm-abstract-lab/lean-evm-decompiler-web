@@ -2843,7 +2843,23 @@ test("sparse memory return tags retain their original destinations and entry sta
   await code.waitFor();
   assert.deepEqual(await select.locator('option[value^="route-"]').evaluateAll(es => es.map(e => e.value)),
     ["route-0", "route-3", "route-4"]);
-  await select.selectOption("route-0");
+  await select.selectOption("intro");
+  const before = artifact.formal.reading.split("\nloop {")[0];
+  assert.equal(await code.textContent(), before);
+  await page.locator("#toggle-gas").click();
+  assert.equal(await code.textContent(),
+    artifact.formal.text.split("\nloop -> never {")[0].split("\n").slice(2).join("\n"));
+  await page.getByRole("button", {name:"查看分支 0 →"}).click();
+  assert.equal(await select.inputValue(), "route-0");
+  await page.locator("#toggle-gas").click();
+  await page.locator("#section-back").click();
+  assert.equal(await code.textContent(), before);
+  await page.getByRole("button", {name:"查看分支 0 →"}).click();
+  const incoming = jump.locator('optgroup[label="回到传入位置"] option');
+  await jump.selectOption(await incoming.getAttribute("value"));
+  assert.equal(await select.inputValue(), "intro");
+  assert.equal(await code.textContent(), before);
+  await page.getByRole("button", {name:"查看分支 0 →"}).click();
   for (const [tag, name] of [[3, "evm.caller()"], [4, "evm.callvalue()"]]) {
     const edge = jump.locator('optgroup[label="继续到共享分支"] option').filter({hasText: "分支 " + tag});
     await jump.selectOption(await edge.getAttribute("value"));
@@ -2868,6 +2884,41 @@ test("sparse memory return tags retain their original destinations and entry sta
     await page.reload();
     await page.locator("#artifact-progress").filter({hasText:"共享分支的标签"}).waitFor();
     assert.ok(await page.locator("#artifact-result").isHidden());
+  }
+  assert.deepEqual(errors, []);
+});
+
+test("large dispatchers open the first transfer without skipping entry checks",
+    {timeout: watchdog(40000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport: {width: 390, height: 820}});
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  const code = page.locator("#formal-code"), select = page.locator("#section-select");
+  // The first program transfers before the store. The second performs
+  // a store in the prologue. Both reach the same two return shapes.
+  const tail = "345f55".repeat(1000) + "335f5260205ff3" + "5b00".repeat(28);
+  for (const [prefix, first] of [
+    ["6003565b600e6040525b604051565b36601b575b345f5260205ff35b", "route-0"],
+    ["600b6040525b5b604051565b366018575b345f5260205ff35b", "intro"]
+  ]) {
+    await page.goto(origin + "/decompiler?source=0x" + prefix + tail);
+    await code.waitFor();
+    assert.equal(await select.inputValue(), first);
+    if (first === "route-0") {
+      assert.match(await code.textContent(), /evm\.calldatasize/);
+      await page.getByRole("button", {name:"← 查看初始化"}).click();
+      assert.equal(await code.textContent(), 'mut buffer = hex"";\nmut x0 = 0;');
+    } else {
+      assert.match(await code.textContent(), /overlay\(buffer, 64,/);
+    }
+    await page.getByRole("button", {name:"查看分支 0 →"}).click();
+    assert.equal(await select.inputValue(), "route-0");
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.locator("#section-all").click();
+    assert.ok((await code.textContent()).split("\n").length >= 1000);
   }
   assert.deepEqual(errors, []);
 });

@@ -404,6 +404,8 @@ export function mountSections(model, code, actions, signal, restore) {
     const last = defs.at(-1).body;
     add(select, {...entire, id:"main", label:"主程序", start:last.end + 4, readingStart:last.readingEnd + 4});
   }
+  const intro = model.intro && {...model.intro, id:"intro", label:"首次分派前"};
+  if (intro) add(select, intro);
   if (arms.length) {
     const head = group(select, "推断的入口分支 · " + arms.length);
     for (const [i, item] of arms.entries()) {
@@ -452,15 +454,27 @@ export function mountSections(model, code, actions, signal, restore) {
     const region = regions[lo];
     if (region && region.body.start <= item.start && item.end <= region.body.end)
       return parts.get("route-" + region.tag);
-    return [...entries.values()].find(p => p.start <= item.start && item.end <= p.end);
+    for (const p of entries.values()) if (p.start <= item.start && item.end <= p.end) return p;
+    if (intro && intro.start <= item.start && item.end <= intro.end) return intro;
   }
 
   const stack = [];
   const focus = total >= 1000 && (arms.length > 1 || regions.length);
+  // With a pure zero initializer, the first useful code is at the
+  // single transfer. Keep guards, reads and nonzero arguments in view.
+  let initialTarget;
+  if (focus && !arms.length && intro && intro.count === 2) {
+    const setup = reading.slice(intro.readingStart, intro.readingEnd);
+    const zero = /^mut buffer = hex"";\nmut (?:x0 = 0|\(x0(?:\.\.x\d+|, x1)\) = \(0(?:, 0)+\));$/;
+    if (zero.test(setup)) {
+      const edges = transfers.filter(({use}) => intro.start <= use.start && use.end <= intro.end);
+      if (edges.length === 1 && edges[0].part.region.tag === 0) initialTarget = edges[0].part;
+    }
+  }
   // Pick the existing part before the first render. A deep link doesn't
   // leave a default excerpt on the back stack or move keyboard focus.
   const first = parts.get(restore) || entries.get(actions.entry?.selector) ||
-    (focus && parts.get("arm-0")) || entire;
+    (focus && (parts.get("arm-0") || initialTarget || intro)) || entire;
   let active = first, view, metered, list = [], outgoing = [], anchor, restored;
   function show(part, remember = true, call) {
     if (!part || part === active) return;
@@ -510,7 +524,7 @@ export function mountSections(model, code, actions, signal, restore) {
     const label = option(jump, "", "操作定位");
     list = [];
     restored = null;
-    outgoing = active.region || active.selector ? transfers.filter(({use}) =>
+    outgoing = active.region || active.selector || active === intro ? transfers.filter(({use}) =>
       active.start <= use.start && use.end <= active.end) : [];
     function link(parent, text, run) {
       option(parent, String(list.length), text);
@@ -586,6 +600,17 @@ export function mountSections(model, code, actions, signal, restore) {
       (active.shared ? "共用分支节选，多个入口可能到达" : "入口分支节选，前后可能还有共用逻辑") :
       active.def ? "纯函数 · " + countText(active.def.calls.length) + " 个调用点" :
       defs.length ? "点击 f 编号查看纯函数" : arms.length ? "从菜单选择入口分支" : "按行定位操作";
+    const next = outgoing[0]?.part;
+    const target = active === initialTarget ? intro :
+      next && next !== active && outgoing.every(e => e.part === next) ? next : null;
+    if (target) {
+      const visit = document.createElement("button");
+      visit.type = "button";
+      visit.textContent = target === intro ? "← 查看初始化" : "查看分支 " + target.region.tag + " →";
+      visit.title = target.label + "。能否到达仍取决于前置条件。";
+      visit.onclick = () => show(target);
+      message.replaceChildren(visit);
+    }
     panel.hidden = false;
     CSS.highlights?.delete("section-target");
     return view;
