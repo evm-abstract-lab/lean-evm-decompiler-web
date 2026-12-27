@@ -106,6 +106,8 @@ WETH9 的 `symbol()` 使用 `storage.bytes_length(evm.sload(1))` 表示字符串
 
 [范围检查的例子](http://127.0.0.1:8787/decompiler?source=0x5f3560e01c6312345678146011575f80fd5b60043560058110601f575f5ffd5b6020025f5260205ff3)先检查第一个头部字小于 5，再乘以 32。点击 ABI 中的「< 5」即可跳到检查点。动态参数的头部字可能表示偏移量。
 
+[移位写出的界限](http://127.0.0.1:8787/decompiler?source=0x5f3560e01c6312345678146011575f80fd5b600435600160601b81106022575f5ffd5b6020025f5260205ff3)中，`(1 << 96)` 对应 `2^96`。阅读器还会按 256 位字核对 `evm.not` 写出的常量。若正文只显示两个变量在比较，页面提供「变量间比较」链接。循环中初值为零的变量可能被改写，这个链接不计入类型推断所需的两处证据。
+
 签名字典是可选的。服务启动时读取 `EVM_SIGNATURES_FILE`，默认使用 `$XDG_DATA_HOME/lean-evm-decompiler-web/PublicFunctionSignature.facts`，未配置数据目录时使用 `~/.local/share`。空字符串禁用。可直接指向 [Gigahorse 的有序签名表](https://github.com/nevillegrech/gigahorse-toolchain/blob/96a8bb7a419851396835f0f568bc8070c1dd18b7/PublicFunctionSignature.facts)。在已有的 Gigahorse 源码目录中选择该文件即可，无需向任何第三方发送字节码。
 
 ```sh

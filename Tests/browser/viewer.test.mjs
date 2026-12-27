@@ -3029,6 +3029,27 @@ test("dynamic element fields and conditional head reads navigate their own spans
   await load(bounded.source);
   assert.equal(await rows.first().locator(".abi-bound").count(), 0);
   assert.equal(await rows.first().locator(".abi-uses button").count(), 2);
+  // The same exclusive limit can have a different operand order.
+  // A word complement has to be evaluated at exactly 256 bits.
+  for (const [guard, term, limit] of [
+    ["600160601b81106022", "(x2 < (1 << 96))", "2^96"],
+    ["600160601b8181116023", "((1 << 96) > abi.head(0))", "2^96"],
+    ["6001198111156021", "(x2 <= evm.not(1))", "0x" + "f".repeat(64)]
+  ]) {
+    const sample = await load(prefix + guard + "575f5ffd5b6020025f5260205ff3");
+    const link = rows.first().locator(".abi-bound button");
+    assert.equal(await link.textContent(), "< " + limit + " ↗");
+    await link.click();
+    assert.equal(await selected(), term);
+    await page.locator("#toggle-gas").click();
+    const bound = sample.layouts[0].params[0].upperBound;
+    assert.equal(await selected(), Buffer.from(sample.formal.text).subarray(bound.start, bound.end).toString());
+    bound.exclusive = String(BigInt(bound.exclusive) - 1n);
+    await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact:sample}}), {times:1});
+    await load(sample.source);
+    assert.equal(await link.count(), 0);
+    assert.ok(await rows.first().getByRole("button").count());
+  }
   const amount = await load(prefix + "80602435106020575f5ffd5b6020025f5260205ff3");
   assert.match(await rows.first().textContent(), /uint256.*按原值的运算推断，位宽未校验/);
   const mislabeled = structuredClone(amount);
@@ -3047,6 +3068,29 @@ test("dynamic element fields and conditional head reads navigate their own spans
   await page.route(api, route => route.fulfill({json: {analysisMs: 1, artifact: amount}}), {times: 1});
   await load(amount.source);
   assert.match(await rows.first().textContent(), /unknown/);
+
+  // A comparison of two variables can carry a zero hint from an
+  // earlier loop iteration. Link the comparison without using the hint
+  // to promote a quotient on its own to a numeric type.
+  const operands = await load(prefix + "6024358181046021575f5ffd5b818114602b575f5ffd5b016020025f5260205ff3");
+  const words = operands.layouts[0].params[0];
+  assert.equal(words.candidate, "uint256");
+  assert.deepEqual(words.uses.map(u => u.operation), ["/", "+"]);
+  const eq = operands.mapping.find(loc => loc.role === "statement" &&
+    operands.formal.reading.slice(loc.readingStart, loc.readingEnd) === "(x3 == x2)");
+  assert.ok(eq);
+  const {start, end, readingStart, readingEnd} = eq;
+  words.uses.push({role:"zero", operation:"==", start, end, readingStart, readingEnd});
+  for (const keepArithmetic of [true, false]) {
+    if (!keepArithmetic) words.uses.splice(1, 1);
+    await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact:operands}}), {times:1});
+    await load(operands.source);
+    const label = await rows.first().textContent();
+    assert.match(label, keepArithmetic ? /uint256.*算术/ : /unknown/);
+    assert.doesNotMatch(label, /与零比较/);
+    await rows.first().getByRole("button", {name:/变量间比较/}).click();
+    assert.equal(await selected(), "(x3 == x2)");
+  }
 
   const key = prefix + "805f52600360205260405f205490";
   const index = await load(key + "045f5260205ff3");

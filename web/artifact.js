@@ -824,8 +824,8 @@ function inferredLayouts({a, full, reading}, project) {
       f.params.every(p => b.start <= p.start && p.end <= b.end &&
         b.readingStart <= p.readingStart && p.readingEnd <= b.readingEnd);
   }
-  // Recheck polarity and the literal in the linked comparison. Use
-  // BigInt even for a value which fits in a single ABI word.
+  // Recheck polarity and the exact constant operand of the outer
+  // comparison. Construct the allowed spellings from a 256-bit value.
   function checkedBound(b) {
     if (!corresponding(b) || !["<",">","<=",">="].includes(b.operation) ||
         typeof b.wordFirst !== "boolean" || typeof b.below !== "boolean" ||
@@ -833,10 +833,13 @@ function inferredLayouts({a, full, reading}, project) {
     const n = BigInt(b.exclusive);
     if (n >= 1n << 256n || (b.operation.startsWith("<") === b.wordFirst) !== b.below) return;
     const k = n - (b.below === b.operation.endsWith("=") ? 1n : 0n);
-    const literal = k < 65536n ? String(k) : "0x" + k.toString(16);
     const term = reading.slice(b.readingStart, b.readingEnd);
-    if (b.wordFirst ? term.endsWith(" " + b.operation + " " + literal + ")") :
-        term.startsWith("(" + literal + " " + b.operation + " ")) return b;
+    if (displayedOperation(term, b.operation) !== b.operation) return;
+    const matches = word => b.wordFirst ? term.endsWith(" " + b.operation + " " + word + ")") :
+      term.startsWith("(" + word + " " + b.operation + " ");
+    const literal = x => x < 65536n ? String(x) : "0x" + x.toString(16);
+    if (matches(literal(k)) || matches("evm.not(" + literal(BigInt.asUintN(256, ~k)) + ")")) return b;
+    if (k > 0n && (k & (k - 1n)) === 0n && matches("(1 << " + (k.toString(2).length - 1) + ")")) return b;
   }
   const againstZero = u => {
     const term = reading.slice(u.readingStart, u.readingEnd);
@@ -845,7 +848,8 @@ function inferredLayouts({a, full, reading}, project) {
     return ["evm.sgt", "evm.slt"].includes(u.operation) &&
       (term.startsWith(u.operation + "(0, ") || (term.startsWith(u.operation + "(") && term.endsWith(", 0)")));
   };
-  function numericSupport(candidate, uses) {
+  function numericSupport(candidate, links) {
+    const uses = links.filter(u => !u.comparisonOnly);
     const different = (u, v) => (u.start !== v.start || u.end !== v.end) &&
       (u.readingStart !== v.readingStart || u.readingEnd !== v.readingEnd);
     if (candidate === "int256")
@@ -876,10 +880,14 @@ function inferredLayouts({a, full, reading}, project) {
     if (Array.isArray(p.uses)) for (const use of p.uses) {
       if (use && typeof use.role === "string" && Object.hasOwn(operandUses, use.role) &&
           operandUses[use.role].indexOf(use.operation) > 0 && corresponding(use) &&
-          (use.role !== "zero" || againstZero(use)) &&
           !uses.some(other => other.role === use.role)) {
-        const visible = displayedOperation(reading.slice(use.readingStart, use.readingEnd), use.operation);
-        if (visible) uses.push({...use, visible});
+        const term = reading.slice(use.readingStart, use.readingEnd);
+        const visible = displayedOperation(term, use.operation);
+        // A loop register can start at zero and change on later trips.
+        // Keep a link to the equality, with no zero or type evidence.
+        const comparisonOnly = use.role === "zero" && !againstZero(use);
+        if (visible && (!comparisonOnly || /^\(x\d+ [!=]= x\d+\)$/.test(term)))
+          uses.push({...use, visible, comparisonOnly});
       }
     }
     const upperBound = checkedBound(p.upperBound);
@@ -1214,7 +1222,7 @@ function mountLayouts(model, elements, isFull, termHelp, signal, sections) {
       if (p.uses?.length) {
         const uses = element("small", "abi-uses", "原值用于");
         for (const use of p.uses) {
-          const label = operandUses[use.role][0];
+          const label = use.comparisonOnly ? "变量间比较" : operandUses[use.role][0];
           uses.append(readLink(use, label, "定位 " + use.visible + " 的参数用法"));
         }
         evidence.append(uses);
