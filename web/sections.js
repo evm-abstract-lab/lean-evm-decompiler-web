@@ -429,7 +429,7 @@ export function mountSections(model, code, actions, signal, restore) {
   }
   if (regions.length) {
     const head = group(select, "共享分支 · " + regions.length);
-    for (const region of [...regions].sort((a,b) => a.tag - b.tag)) {
+    for (const region of regions) {
       const id = "route-" + region.tag;
       const kept = region.preserved === 1 ? " · 沿用 x1" :
         region.preserved ? " · 沿用 x1..x" + region.preserved : "";

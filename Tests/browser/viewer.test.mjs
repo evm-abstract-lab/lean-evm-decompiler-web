@@ -2821,6 +2821,57 @@ test("a shared transfer opens its checked destination and links back to the inco
   assert.deepEqual(errors, []);
 });
 
+test("sparse memory return tags retain their original destinations and entry statements",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport: {width: 1160, height: 800}});
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  // Store the return PC at 64. The two linear JUMPDESTs are inlined.
+  // The unused destinations put the image above the small switch limit.
+  const input = "0x600b6040525b5b604051565b366018575b345f5260205ff35b335f5260205ff3" + "5b00".repeat(28);
+  const api = origin + "/api/artifact";
+  const response = page.waitForResponse(api);
+  await page.goto(origin + "/decompiler?source=" + input);
+  const {artifact} = await (await response).json();
+  const regions = artifact.formal.certificate.regions;
+  assert.deepEqual(regions.map(r => [r.tag, r.pc]), [[0, 5], [3, 24], [4, 16]]);
+  const code = page.locator("#formal-code"), select = page.locator("#section-select");
+  const jump = page.locator("#section-jump");
+  await code.waitFor();
+  assert.deepEqual(await select.locator('option[value^="route-"]').evaluateAll(es => es.map(e => e.value)),
+    ["route-0", "route-3", "route-4"]);
+  await select.selectOption("route-0");
+  for (const [tag, name] of [[3, "evm.caller()"], [4, "evm.callvalue()"]]) {
+    const edge = jump.locator('optgroup[label="继续到共享分支"] option').filter({hasText: "分支 " + tag});
+    await jump.selectOption(await edge.getAttribute("value"));
+    assert.equal(await select.inputValue(), "route-" + tag);
+    assert.ok((await code.textContent()).includes(name));
+    const prev = jump.locator('optgroup[label="回到传入位置"] option');
+    await jump.selectOption(await prev.getAttribute("value"));
+    assert.equal(await select.inputValue(), "route-0");
+    const selected = await page.evaluate(() => CSS.highlights.get("section-target").values().next().value.toString());
+    assert.equal(selected, String(tag));
+  }
+  // A plausible label, a duplicate, and a paired but shifted body are
+  // independent mismatches. None may create a navigation target.
+  for (const mutate of [
+    r => { r.tag = 2; },
+    r => { r.tag = 0; },
+    r => { r.body.end--; r.body.readingEnd--; }
+  ]) {
+    const changed = structuredClone(artifact);
+    mutate(changed.formal.certificate.regions[1]);
+    await page.route(api, req => req.fulfill({json:{analysisMs: 1, artifact:changed}}), {times:1});
+    await page.reload();
+    await page.locator("#artifact-progress").filter({hasText:"共享分支的标签"}).waitFor();
+    assert.ok(await page.locator("#artifact-result").isHidden());
+  }
+  assert.deepEqual(errors, []);
+});
+
 test("dynamic element fields and conditional head reads navigate their own spans",
     {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");

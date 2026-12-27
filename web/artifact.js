@@ -230,7 +230,7 @@ function inspectArtifact(a, expected) {
 
 // Separate a physical entry from its incoming label. The same byte
 // offset can have several checked entry layouts in the dispatch loop.
-function regionsIn({a, full, reading}, project) {
+function regionsIn({a, full, reading, occurrences}, project) {
   const cert = a.formal.certificate, regions = cert.regions;
   if (regions === undefined) return [];
   const conflict = "共享分支的标签、跳转或目标位置与正文不一致。";
@@ -239,7 +239,7 @@ function regionsIn({a, full, reading}, project) {
   const pair = p => p && inside(full, p.start, p.end) && inside(reading, p.readingStart, p.readingEnd) &&
     project(p.start) === p.readingStart && project(p.end) === p.readingEnd;
   requireField(cert.kind === "structured" && Array.isArray(regions) && regions.length <= cert.rows.length, conflict);
-  const tags = new Set(), seen = new Set();
+  const seen = new Set();
   const bank = /^mut \(x0(?:\.\.x(\d+)|, x1)\) = /m.exec(a.formal.reading);
   const width = bank ? Number(bank[1] ?? 1) : 0;
   function preserves(r) {
@@ -258,13 +258,20 @@ function regionsIn({a, full, reading}, project) {
     return direct ? first > width :
       first === r.preserved + 1 && body.endsWith("x0 = x" + (width + 1));
   }
-  let previous = 0;
+  // Routes.menu? sorts the retained labels. Sharing or inlining a body
+  // can leave gaps. Match the actual entry statement and both spans.
+  let previous = 0, previousTag = -1;
   for (const r of regions) {
     const row = cert.rows[r?.step], p = r?.body;
+    const entry = occurrences.get(r?.step + ".statement");
     requireField(row?.opcode === 0x5b && nat(r.step) && r.pc === row.pc && nat(r.tag) &&
-      r.tag < regions.length && !tags.has(r.tag) && pair(p) && p.start >= previous &&
+      r.tag > previousTag && pair(p) && p.start >= previous &&
+      entry?.role === "statement" && entry.step === r.step &&
+      entry.origins.length === 1 && entry.origins[0].kind === "loop-entry" && entry.origins[0].pc === r.pc &&
+      entry.start === p.start && entry.end === p.end &&
+      entry.readingStart === p.readingStart && entry.readingEnd === p.readingEnd &&
       Array.isArray(r.jumps) && preserves(r), conflict);
-    tags.add(r.tag);
+    previousTag = r.tag;
     previous = p.end;
     for (const jump of r.jumps) {
       requireField(pair(jump) && !seen.has(jump.start), conflict);
