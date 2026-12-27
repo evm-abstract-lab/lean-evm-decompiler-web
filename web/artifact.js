@@ -1043,6 +1043,33 @@ function mountLayouts(model, elements, isFull, termHelp, signal, sections) {
     return link;
   }
 
+  // These are conditional observations only. Keep them out of
+  // signature matching and out of the primary type cell.
+  function elementCondition(p, params) {
+    const hint = p.ifLengthsFit64;
+    if (!hint || typeof hint.candidate !== "string" || p.kind !== "array" || p.stride !== 32 ||
+        p.candidate !== "unknown[]" || p.bits != null || p.evidence.includes("conflict") ||
+        !Array.isArray(hint.words) || !hint.words.length || hint.words.length > 16) return;
+    const integer = /^u?int([1-9]\d{0,2})\[\]$/.exec(hint.candidate);
+    if (integer ? Number(integer[1]) >= 256 || Number(integer[1]) % 8 !== 0 :
+        !/^(?:address|bool|bytes(?:[1-9]|[12]\d|3[01]))\[\]$/.test(hint.candidate)) return;
+    const arrays = params.filter(a => (a.kind === "array" && a.stride === 32 ||
+        a.kind === "bytes" && a.stride === 1) && !a.evidence.includes("conflict") &&
+      ["head", "length", "copy"].every(e => a.evidence.includes(e)));
+    if (!arrays.includes(p) || arrays.length !== hint.words.length ||
+        arrays.some((a, i) => !a.lengthRead || a.word !== hint.words[i] ||
+          (i && arrays[i - 1].word >= a.word))) return;
+    const note = element("small", "abi-condition", "若 ");
+    arrays.forEach((a, i) => {
+      if (i) note.append("、");
+      note.append(readLink(a.lengthRead, "arg" + a.word, "定位 arg" + a.word + " 的长度读取"));
+    });
+    note.append(arrays.length === 1 ? " 的长度小于 2⁶⁴，" : " 的长度均小于 2⁶⁴，");
+    note.append("元素用法符合 ", element("code", "", hint.candidate));
+    if (hint.candidate === "address[]") note.append(" 或 ", element("code", "", "uint160[]"));
+    return note;
+  }
+
   function showBranch(arm) {
     const controls = $("abi-branch");
     controls.replaceChildren();
@@ -1111,6 +1138,8 @@ function mountLayouts(model, elements, isFull, termHelp, signal, sections) {
         }
         evidence.append(uses);
       }
+      const condition = elementCondition(p, layout.params);
+      if (condition) evidence.append(condition);
       const attrs = [];
       if (p.base != null) attrs.push("起点 x" + p.base);
       const length = "长度" + (p.length == null ? "" : " x" + p.length);

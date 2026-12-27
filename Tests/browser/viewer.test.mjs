@@ -2792,6 +2792,32 @@ test("dynamic element fields and conditional head reads navigate their own spans
   await rows.nth(1).getByRole("button").click();
   assert.match(await selected(), /^evm\.calldataload\(/);
 
+  // With no bounds before two copies, both lengths matter. Keep the
+  // observed type independent and navigate both actual length words.
+  const allocate = "60040180356040518160200260200181016040528181529160200190602002908260200137";
+  const copied = await load("0x60806040525f3560e01c6312345678146016575f5ffd5b600435" +
+    allocate + "602435" + allocate + "506020015173" + "ff".repeat(20) + "165f5260205ff3");
+  const [firstArray, otherArray] = copied.layouts[0].params;
+  assert.deepEqual(firstArray.ifLengthsFit64, {candidate: "address[]", words: [0, 1]});
+  assert.equal(firstArray.candidate, "unknown[]");
+  const condition = rows.first().locator(".abi-condition");
+  assert.match(await condition.textContent(), /arg0.*arg1.*长度均小于 2⁶⁴.*address\[\].*uint160\[\]/);
+  assert.equal(await rows.first().locator("td").first().locator("code").textContent(), "unknown[]");
+  await condition.getByRole("button", {name: /arg1/}).click();
+  const length = otherArray.lengthRead;
+  assert.equal(await selected(), copied.formal.reading.slice(length.readingStart, length.readingEnd));
+  await page.locator("#toggle-gas").click();
+  assert.equal(await selected(), copied.formal.text.slice(length.start, length.end));
+  assert.equal(await code.textContent(), copied.formal.text);
+  firstArray.ifLengthsFit64.words = [0];
+  await page.route(api, route => route.fulfill({
+    contentType: "application/json", body: JSON.stringify({analysisMs: 1, artifact: copied})
+  }), {times: 1});
+  await load(copied.source);
+  assert.equal(await rows.locator(".abi-condition").count(), 0);
+  assert.equal(await rows.count(), 2);
+  assert.match(await rows.first().textContent(), /unknown\[\].*复制/);
+
   // Two distinct selector comparisons can reach a single ABI load.
   await load("0x5f3560e01c80631122334414601b57635566778814601d575f5ffd5b505b6004355f5260205ff3");
   for (const selector of ["0x11223344", "0x55667788"]) {
