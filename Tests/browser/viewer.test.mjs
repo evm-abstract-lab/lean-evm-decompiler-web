@@ -1509,6 +1509,220 @@ test("pinned language examples need no RPC and a gas change keeps the reading po
   assert.equal(reads, 0);
 });
 
+test("entry links select the checked Router02 and WETH9 excerpts before the first render",
+    {timeout: watchdog(60000)}, async t => {
+  let reads = 0;
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => { reads++; return "0x"; });
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser);
+  const code = page.locator("#formal-code"), errors = [], api = [];
+  page.on("pageerror", e => errors.push(e.message));
+  page.on("request", r => { if (r.url().startsWith(origin + "/api/")) api.push(r.url()); });
+  const download = async id => {
+    const next = page.waitForEvent("download");
+    await page.locator(id).click();
+    return readFile(await (await next).path(), "utf8");
+  };
+  for (const [name, key] of [["router02", "0x38ed1739"], ["weth9", "0xA9059CbB"]]) {
+    if (name === "weth9") await page.setViewportSize({width: 320, height: 568});
+    const url = origin + "/decompiler?example=" + name + "&entry=" + key;
+    await page.goto(url);
+    await code.waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement.id), "artifact-title");
+    assert.ok(await page.locator("#entry-notice").isHidden());
+    assert.ok(await page.locator("#section-back").isDisabled());
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    assert.equal(await page.locator("#abi-selector").inputValue(), key.toLowerCase());
+    const a = JSON.parse(await download("#download-json"));
+    assert.equal(a.source, "0x" + (await readFile(core + "Tests/Fixtures/" + name + ".hex", "utf8")).trim());
+    const arms = a.layouts.filter(item => item.branch);
+    const index = arms.findIndex(item => item.selector === key.toLowerCase());
+    assert.ok(index > 0);
+    const {selector, branch} = arms[index];
+    assert.equal(await page.locator("#section-select").inputValue(), "arm-" + index);
+    assert.equal(await code.getAttribute("aria-label"), "入口 " + selector + " · 阅读节选");
+    // Compare both UTF-8 intervals, removing only the common left margin.
+    function excerpt(source, start, end) {
+      const bytes = Buffer.from(source);
+      const indent = bytes.subarray(0, start).toString().split("\n").at(-1);
+      assert.match(indent, /^ *$/);
+      return bytes.subarray(start, end).toString().replaceAll("\n" + indent, "\n");
+    }
+    const reading = excerpt(a.formal.reading, branch.readingStart, branch.readingEnd);
+    assert.equal(await code.textContent(), reading);
+    assert.ok(reading.length < a.formal.reading.length / 4);
+    const value = code.locator(".role-value").first();
+    const id = await value.getAttribute("data-occurrence");
+    const mapped = a.mapping.find(row => row.id === id);
+    assert.ok(mapped.origins.length && mapped.start >= branch.start && mapped.end <= branch.end);
+    await value.press("Enter");
+    const links = await page.locator("#origin-links").textContent();
+    for (const o of mapped.origins) assert.ok(links.includes("HIR[" + o.hirIndex + "] · PC " + o.pc + " · "));
+    await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), excerpt(a.formal.text, branch.start, branch.end));
+    assert.equal(await code.locator('.linked[data-occurrence="' + id + '"]').count(), 1);
+    assert.equal(await download("#download-text"), a.formal.text);
+    await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), reading);
+    assert.equal(page.url(), url);
+    if (name === "weth9") {
+      // Visiting a different caller isn't a new entry selection. A policy
+      // change must retain this position even while the URL points back.
+      await page.locator("#close-source").click();
+      const jump = page.locator("#section-jump"), scope = page.locator("#section-select");
+      const helper = jump.locator("option").filter({hasText: /行 · f\d+ ·/}).first();
+      await jump.selectOption(await helper.getAttribute("value"));
+      const other = jump.locator('optgroup[label="回到调用点"] option')
+        .filter({hasText: / · 0x/, hasNotText: selector}).first();
+      await jump.selectOption(await other.getAttribute("value"));
+      const caller = await scope.inputValue(), body = await code.textContent();
+      assert.notEqual(caller, "arm-" + index);
+      assert.equal(page.url(), url);
+      await page.locator("#artifact-context").selectOption("unrestricted");
+      await code.waitFor();
+      assert.equal(await scope.inputValue(), caller);
+      assert.equal(await code.textContent(), body);
+      assert.equal(page.url(), url + "&context=unrestricted");
+      await scope.selectOption("arm-0");
+      assert.equal(new URL(page.url()).searchParams.get("entry"), arms[0].selector);
+      await page.locator("#raw-source").fill("0x00");
+      assert.equal(page.url(), origin + "/decompiler?context=unrestricted");
+    }
+  }
+  assert.deepEqual(api, [origin + "/api/artifact", origin + "/api/artifact", origin + "/api/artifact?context=unrestricted"]);
+  assert.equal(reads, 0);
+  assert.deepEqual(errors, []);
+});
+
+test("entry selection preserves shared branches, history, gas policy and raw input privacy",
+    {timeout: watchdog(30000)}, async t => {
+  const shared = "0x5f3560e01c80631122334414601b57635566778814601d575f5ffd5b505b6004355f5260205ff3";
+  const single = "0x5f3560e01c6312345678146011575f5ffd5b6004355f5260205ff3";
+  let reads = 0;
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => { reads++; return single; });
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport: {width: 390, height: 844}});
+  const code = page.locator("#formal-code"), scope = page.locator("#section-select");
+  const errors = [], requests = [];
+  page.on("pageerror", e => errors.push(e.message));
+  page.on("request", r => { if (r.url().startsWith(origin + "/api/")) requests.push([r.url(), r.postData()]); });
+  const url = origin + "/decompiler?source=" + shared + "&entry=0x55667788#test";
+  await page.goto(url);
+  await code.waitFor();
+  assert.equal(await scope.inputValue(), "arm-1");
+  assert.equal(await code.textContent(), "return pack_bytes<uint256>(abi.head(0))");
+  assert.match(await page.locator("#section-context").textContent(), /共用分支/);
+  assert.match(await code.getAttribute("aria-label"), /0x55667788（共用）/);
+  const before = await page.evaluate(() => {
+    history.replaceState({test: 1}, "", location.href);
+    return history.length;
+  });
+  await scope.selectOption("arm-0");
+  assert.equal(page.url(), url.replace("0x55667788#", "0x11223344#"));
+  assert.equal(await page.locator("#abi-selector").inputValue(), "0x11223344");
+  assert.deepEqual(await page.evaluate(() => [history.length, history.state]), [before, {test: 1}]);
+  await page.locator("#section-back").click();
+  assert.equal(page.url(), url);
+  await page.locator("#section-all").click();
+  assert.match(await code.textContent(), /0x11223344[\s\S]*0x55667788/);
+  await page.locator("#section-back").click();
+  assert.equal(await scope.inputValue(), "arm-1");
+  assert.deepEqual(requests, [[origin + "/api/artifact", shared]]);
+  await page.locator("#toggle-gas").click();
+  await page.locator("#artifact-context").selectOption("unrestricted");
+  await code.waitFor();
+  assert.equal(await scope.inputValue(), "arm-1");
+  assert.match(await code.textContent(), /@gas\(/);
+  assert.equal(page.url(), url.replace("#", "&context=unrestricted#"));
+  const pending = page.waitForResponse(origin + "/api/artifact");
+  await page.goBack();
+  await pending;
+  await code.waitFor();
+  assert.equal(await scope.inputValue(), "arm-1");
+  assert.equal(page.url(), url);
+  await page.locator("#raw-source").fill(single);
+  await page.locator("#raw-lookup .submit").click();
+  await code.waitFor();
+  assert.equal(await scope.inputValue(), "all");
+  await scope.selectOption("arm-0");
+  assert.equal(page.url(), origin + "/decompiler#test");
+  assert.equal(reads, 0);
+  // A URL supplied by the reader may contain percent-encoded whitespace.
+  // Selecting an arm must preserve every other field and the fragment.
+  const supplied = origin + "/decompiler?tag=a~b&source=" + single.slice(0, 10) + "%20" + single.slice(10);
+  await page.goto(supplied + "#note");
+  await code.waitFor();
+  assert.equal(await scope.inputValue(), "all");
+  await scope.selectOption("arm-0");
+  assert.equal(page.url(), supplied + "&entry=0x12345678#note");
+  await page.reload();
+  await code.waitFor();
+  assert.equal(await scope.inputValue(), "arm-0");
+  assert.equal(await code.textContent(), "return pack_bytes<uint256>(abi.head(0))");
+  assert.equal(reads, 0);
+  const addressUrl = origin + "/decompiler?address=" + weth;
+  await page.goto(addressUrl);
+  await page.locator("#inspect-address").click();
+  await code.waitFor();
+  await scope.selectOption("arm-0");
+  assert.equal(page.url(), addressUrl);
+  assert.equal(reads, 2);
+  assert.deepEqual(errors, []);
+});
+
+test("entry links reject malformed, duplicate, ambiguous or unpaired locations without relabelling the default",
+    {timeout: watchdog(30000)}, async t => {
+  let reads = 0;
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => { reads++; return "0x"; });
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport: {width: 320, height: 568}});
+  const code = page.locator("#formal-code"), notice = page.locator("#entry-notice");
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  const source = "0x5f3560e01c80631122334414601c57806355667788146026575f5ffd5b6004355f5260205ff35b6024355f5260205ff3";
+  const api = origin + "/api/artifact";
+  async function fallback(input, value, edit) {
+    if (edit) {
+      const {artifact} = await (await fetch(api, {method: "POST", body: input})).json();
+      edit(artifact.layouts);
+      await page.route(api, route => route.fulfill({json: {analysisMs: 1, artifact}}), {times: 1});
+    }
+    const next = page.waitForResponse(api);
+    await page.goto(origin + "/decompiler?source=" + input + "&entry=" + value);
+    const {artifact} = await (await next).json();
+    await notice.waitFor();
+    assert.match(await notice.textContent(), /无法精确定位/);
+    assert.equal(await code.textContent(), artifact.formal.reading);
+    assert.equal(await code.getAttribute("aria-label"), "高级语言正文");
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), artifact.formal.text);
+    assert.ok(await notice.isVisible());
+  }
+  const key = "0x55667788";
+  for (const bad of ["", "55667788", "0x5566778", "0x556677880", "0x5566778g", key + "%20",
+    key + "&entry=" + key, key + "&source=" + source, "0xdeadbeef"])
+    await fallback(source, bad);
+  // A real second comparison with the same key selects a different argument.
+  await fallback(source.replace("55667788", "11223344"), "0x11223344");
+  await fallback(source, key, rows => { delete rows[1].branch; });
+  await fallback(source, key, rows => { rows[1].branch.readingStart = rows[0].branch.readingStart; });
+  await fallback(source, key, rows => { rows[1].branch.end++; });
+  await fallback(source, key, rows => { rows.push({...rows[1], branch: null}); });
+  await fallback(source, "0x12345678", rows => { rows[1].selector = "0x12345678"; });
+  await fallback("0x00", key);
+  await page.goto(origin + "/decompiler?source=0xf1&entry=" + key);
+  await notice.waitFor();
+  assert.ok(await code.isHidden());
+  assert.ok(await page.locator("#download-text").isDisabled());
+  assert.match(await page.locator("#formal-error").textContent(), /PC 0/);
+  assert.equal(reads, 0);
+  assert.deepEqual(errors, []);
+});
+
 test("WETH keeps a full-width reader, mapped selection and source drawer across fullscreen changes",
     {timeout: watchdog(45000)}, async t => {
   const source = "0x" + (await readFile(core + fixture, "utf8")).trim();

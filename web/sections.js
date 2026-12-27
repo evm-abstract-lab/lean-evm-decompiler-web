@@ -457,7 +457,10 @@ export function mountSections(model, code, actions, signal, restore) {
 
   const stack = [];
   const focus = total >= 1000 && (arms.length > 1 || regions.length);
-  const first = parts.get(restore) || (focus && parts.get("arm-0")) || entire;
+  // Pick the existing part before the first render. A deep link doesn't
+  // leave a default excerpt on the back stack or move keyboard focus.
+  const first = parts.get(restore) || entries.get(actions.entry?.selector) ||
+    (focus && parts.get("arm-0")) || entire;
   let active = first, view, metered, list = [], outgoing = [], anchor, restored;
   function show(part, remember = true, call) {
     if (!part || part === active) return;
@@ -587,7 +590,11 @@ export function mountSections(model, code, actions, signal, restore) {
     CSS.highlights?.delete("section-target");
     return view;
   }
-  select.onchange = () => show(parts.get(select.value));
+  select.onchange = () => {
+    const part = parts.get(select.value);
+    show(part);
+    if (part?.selector) actions.entry?.select(part.selector);
+  };
   jump.onchange = () => {
     const run = list[jump.value];
     jump.value = "";
@@ -599,10 +606,12 @@ export function mountSections(model, code, actions, signal, restore) {
     const head = view.lines(from, end).firstEnd;
     if (from < head) mark(from, head);
   };
-  back.onclick = () => {
+  back.onclick = event => {
     const dest = stack.pop();
     if (!dest) return;
     show(dest.part, false);
+    if (event && dest.part.selector && actions.entry?.selector && dest.part.selector !== actions.entry.selector)
+      actions.entry.select(dest.part.selector);
     if (dest.call) mark(...location(dest.call));
     else if (dest.metered === metered) code.scrollTo(dest.left, dest.top);
   };
@@ -676,6 +685,11 @@ export function mountSections(model, code, actions, signal, restore) {
     get view() { return view; },
     get current() { return active; },
     get selected() { return active.selector; },
+    // Re-resolve the linked selector on a new gas policy. Preserve other
+    // reading positions, including a temporary jump to a different caller.
+    get restoreId() {
+      return active.selector && active.selector === actions.entry?.selector ? undefined : active.id;
+    },
     expand() {
       if (active === entire) return;
       const origin = active;

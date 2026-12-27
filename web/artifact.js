@@ -868,6 +868,49 @@ function inferredLayouts({a, full, reading}, project) {
     .map(f => ({...f, params: f.params.map(withUses), branch: validArm(f) ? f.branch : undefined}));
 }
 
+// A missing arm must not make another comparison look unique. Count
+// the original records, then use only the checked paired branch. Different
+// selectors may legitimately share a body.
+function exactEntry(model, key) {
+  if (!/^0x[0-9a-fA-F]{8}$/.test(key)) return;
+  const selector = key.toLowerCase();
+  const layout = model.layouts?.find(item => item.selector === selector);
+  if (!layout?.branch || model.a.layouts.filter(item =>
+    typeof item?.selector === "string" && item.selector.toLowerCase() === selector).length !== 1) return;
+  // Check the claimed key at its own comparison, never search the body
+  // for a matching string. Small uint256 literals may be decimal.
+  const test = model.reading.slice(layout.readingStart, layout.readingEnd);
+  const literal = /^\((0x[\da-f]+|\d+) [!=]= | [!=]= (0x[\da-f]+|\d+)\)$/.exec(test);
+  if (literal && Number(literal[1] ?? literal[2]) === Number(selector) && displayedOperation(test, "=="))
+    return selector;
+}
+
+function entryLink(model) {
+  const url = new URL(location.href), params = url.searchParams;
+  const inputs = params.getAll("example").length + params.getAll("source").length;
+  if (!inputs) return;
+  const requested = params.getAll("entry");
+  const explicit = inputs === 1 && !params.has("address") && params.getAll("context").length <= 1;
+  const selector = explicit && requested.length === 1 ? exactEntry(model, requested[0]) : undefined;
+  const notice = $("entry-notice");
+  notice.hidden = !requested.length || !!selector;
+  if (!explicit) return;
+  // URLSearchParams.set would re-encode the user's source and other
+  // fields. Preserve those verbatim, including escaped whitespace.
+  const fields = url.search.slice(1).split("&").filter(field => !new URLSearchParams("&" + field).has("entry"));
+  return {
+    selector,
+    select(key) {
+      if (url.href !== location.href) return;
+      const selected = exactEntry(model, key);
+      url.search = (selected ? [...fields, "entry=" + selected] : fields).join("&");
+      if (url.href !== location.href) history.replaceState(history.state, "", url);
+      this.selector = selected;
+      notice.hidden = true;
+    }
+  };
+}
+
 // Descend through the same disjoint sibling ranges used by renderFormal.
 // Between two children the renderer appends a single text node. Only that
 // node's prefix needs to be converted from UTF-8 bytes to a DOM character count.
@@ -1299,6 +1342,7 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
     () => saveFile(fileBase + ".evm", "text/plain;charset=utf-8", formal.text) : null;
   let expanded = false;
   const sections = mountSections(model, formalPane, {
+    entry: expected.address ? undefined : entryLink(model),
     change() {
       termHelp.close();
       layouts?.clear();
@@ -1611,6 +1655,7 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
   document.querySelector(".physical-scroll").scrollTo(0, 0);
   if (!certified && pcIndex.has(formal.pc)) reverse(sites[pcIndex.get(formal.pc)], "pc");
   else renderPhysical();
+  return sections;
 }
 
 // A meter can move a line by thousands of pixels in wrapped mode. Anchor
@@ -1757,6 +1802,7 @@ export function createExplorer(listing, showReader, suspendReader) {
     $("artifact").setAttribute("aria-busy", "false");
     $("reading").hidden = sourceMode;
     $("artifact-progress").textContent = "";
+    $("entry-notice").hidden = true;
     document.querySelector(".artifact-version").open = false;
     $("raw-error").hidden = true;
     for (const id of ["download-json", "download-text",
@@ -1785,10 +1831,11 @@ export function createExplorer(listing, showReader, suspendReader) {
     // A pasted contract belongs in the POST body. If the page was opened
     // through a sample link, avoid leaving its old bytes in the address bar.
     const url = new URL(location.href);
-    if (!url.searchParams.has("source") && !url.searchParams.has("example")) return;
+    if (!url.searchParams.has("source") && !url.searchParams.has("example") && !url.searchParams.has("entry")) return;
     url.searchParams.delete("example");
     url.searchParams.delete("source");
-    history.replaceState(null, "", url);
+    url.searchParams.delete("entry");
+    history.replaceState(history.state, "", url);
   }
 
   async function request(input, url, opts, profile, position = null) {
@@ -1811,7 +1858,7 @@ export function createExplorer(listing, showReader, suspendReader) {
       if (controller !== current) return;
       const model = inspectArtifact(envelope.artifact, expected);
       $("artifact-result").hidden = false;
-      mountArtifact(model, envelope.wire, envelope.analysisMs, expected, termHelp, current.signal, position);
+      const sections = mountArtifact(model, envelope.wire, envelope.analysisMs, expected, termHelp, current.signal, position);
       context.onchange = () => {
         const next = context.value;
         const link = new URL(location.href);
@@ -1826,7 +1873,7 @@ export function createExplorer(listing, showReader, suspendReader) {
         // the viewport but build new occurrence maps for the selected file.
         request(input, url, opts, next, {
           top: code.scrollTop, left: code.scrollLeft,
-          section: code.dataset.section,
+          section: sections?.restoreId,
           full: $("toggle-gas").getAttribute("aria-pressed") === "true"
         });
       };
@@ -1867,6 +1914,7 @@ export function createExplorer(listing, showReader, suspendReader) {
   $("back-to-reading").onclick = () => { reset(); $("inspect-address").focus(); };
   $("raw-lookup").onsubmit = e => { e.preventDefault(); openRaw(rawInput.value); };
   rawInput.oninput = () => { forgetRawLink(); reset(); };
+  $("address").addEventListener("input", forgetRawLink);
   for (const item of document.querySelectorAll("[data-runtime]"))
     item.onclick = () => { forgetRawLink(); openRaw(item.dataset.runtime); };
   $("inspect-address").onclick = () => {
