@@ -1,4 +1,4 @@
-import {rangesAt} from "./lang-help.js";
+import {rangesAt, revealText} from "./lang-help.js";
 
 // Entry paths are observations. A selected branch can omit the common
 // prologue or continuation. The downloaded documents always stay intact.
@@ -19,7 +19,7 @@ function syntax(code, text) {
   if (!CSS.highlights) return;
   const spans = [], kinds = [], buckets = tones.map(() => new Highlight());
   const expression = text.length < 85000 ?
-    /((?:ascii|hex)?"[^"\n]*"|\b0x[0-9a-f]+\b)|\b(fn|let|mut|if|unless|else|loop|continue|break|return|stop|revert|invalid)\b|\b(f\d+)(?=\()|\b(evm\.(?:sstore|tstore|emit[0-4]|delegatecall_into|staticcall_into|call_into|callcode_into|create2?|selfdestruct))(?=\()/g :
+    /((?:ascii|hex)?"[^"\n]*"|\b0x[0-9a-f]+\b)|(\b(?:fn|let|mut|if|unless|else|loop|continue|break|return|stop|revert|invalid)\b|\|\||&&)|\b(f\d+)(?=\()|\b(evm\.(?:sstore|tstore|emit[0-4]|delegatecall_into|staticcall_into|callcode_into|create2?|selfdestruct))(?=\()/g :
     /("[^"\n]*")|(\bfn\b)|\b(f\d+)(?=\()/g;
   for (const match of text.matchAll(expression)) {
     if (text.length >= 85000 && match[1]) continue;
@@ -69,14 +69,20 @@ function labelOf(body, message) {
   if (pack) return "前缀 0x" + pack[1] + " 与一个 uint256";
   if (body.startsWith("if ")) {
     const test = body.slice(3, body.indexOf(" {\n"));
-    return "条件选择 · " + (test.length > 78 ? test.slice(0,75) + "…" : test);
+    const swap = /^if [^{}\n]+ \{\n +\((x\d+|0x[\da-f]+), (x\d+|0x[\da-f]+)\)\n +\} else \{\n +\(\2, \1\)\n +\}$/.exec(body);
+    return "条件选择 · " + (test.length > 78 ? test.slice(0,75) + "…" : test) +
+      (swap && swap[1] !== swap[2] ? " · 两项换序" : "");
   }
+  if (body.includes('"')) body = body.replace(/"[^"\n]*"/g, '""');
   if (body === "slice(x1, 0, x0)") return "转发调用返回数据";
   if (body.includes("slot.mapping(")) return "映射槽计算";
   if (body.includes("slot.array(")) return "数组槽计算";
   if (body.includes("evm.keccak256(")) return "编码与 Keccak";
   if (body.includes("storage.bytes_length(")) return "存储字节长度";
-  if (body.includes("abi.packed_store<bytes4")) return "含四字节前缀的编码";
+  if (body.includes("abi.packed_store<bytes4")) {
+    const prefix = /abi\.packed_store<bytes4(?:, \w+)*>\(x\d+, x\d+, \(0x([\da-f]{1,8}) << 224\)/.exec(body);
+    return prefix ? "打包四字节前缀 0x" + prefix[1].padStart(8, "0") : "含四字节前缀的编码";
+  }
   if (body.includes("abi.packed_store<")) return "打包写入";
   if (body.includes("overlay(")) return "缓冲区写入";
   if (body.includes("slice_zero_padded(")) return "缓冲区读取";
@@ -114,7 +120,10 @@ function landmarks(text, offset, helpers, visit) {
       hit[1] ? " · evm." + name : "";
     if (name === "revert") {
       const ref = /^revert (f\d+)\(/.exec(text.slice(last,last + 32));
-      if (ref) summary = helpers.get(ref[1])?.message;
+      if (ref) {
+        const fn = helpers.get(ref[1]);
+        summary = fn?.message || fn?.label;
+      } else if (/^revert hex""(?= \}|[);\n]|$)/.test(text.slice(last,last + 16))) summary = "空数据";
       if (summary) summary = " · " + summary;
     }
     visit(line, label + (summary || ""), byte, byte + hit[0].length, hit[3], name, hit.index);
@@ -127,8 +136,8 @@ function landmarks(text, offset, helpers, visit) {
 // interpretation. Use the validated byte range to navigate, even when two
 // operations have identical text or share a source program counter.
 const categories = [
-  ["main", "关键操作"], ["calls", "调用与创建"], ["write", "写入"], ["logs", "日志"],
-  ["exit", "正常退出"], ["fail", "回滚与异常"], ["loop", "循环"], ["all", "全部"]
+  ["main", "关键操作"], ["fail", "回滚与异常"], ["calls", "调用与创建"], ["write", "写入"],
+  ["logs", "日志"], ["exit", "正常退出"], ["loop", "循环"], ["all", "全部"]
 ];
 
 function category(kind) {
@@ -139,6 +148,90 @@ function category(kind) {
   if (kind === "sstore" || kind === "tstore") return "write";
   if (kind.startsWith("emit")) return "logs";
   return "calls";
+}
+
+// A hint is local to this particular token in this projection. Only accept
+// the codec's single expression, or a block with exactly one exit. Never
+// search upwards for a plausible branch or reconstruct a path predicate.
+const meter = /@gas\((?:[\w ,]|\([\w ,]+\))+\) /g;
+const meters = new RegExp("^(?:" + meter.source + ")+");
+function oneOperand(text) {
+  if (!text || /[";{}\n]|\b(?:let|mut|if|unless|else|revert|return|stop|invalid)\b|\/\/|\/\*/.test(text)) return false;
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "(") depth++;
+    else if (text[i] === ")") {
+      if (--depth < 0 || !depth && i !== text.length - 1) return false;
+    } else if (!depth && !/[\w@.!]/.test(text[i])) return false;
+  }
+  return depth === 0;
+}
+
+function guardAt(source, index) {
+  const before = source.slice(Math.max(0, index - 1024), index);
+  const after = source.slice(index, index + 512);
+  const newline = before.lastIndexOf("\n"), end = after.indexOf("\n");
+  if ((newline < 0 && before.length < index) || (end < 0 && index + after.length < source.length)) return;
+  let head = before.slice(newline + 1).trimStart().replace(meters, "");
+  let tail = end < 0 ? after : after.slice(0, end);
+  if (!head || head.startsWith("@frame(")) {
+    // A three-line arm must open immediately above and close immediately
+    // below. An annotated error frame has already passed projection checks.
+    const prev = before.slice(0, newline), at = prev.lastIndexOf("\n");
+    const next = after.slice(end + 1);
+    if (newline < 0 || (at < 0 && before.length < index) || end < 0 ||
+        (!next.includes("\n") && index + after.length < source.length) || !/^ *\};?(\n|$)/.test(next)) return;
+    if (head && (!tail.startsWith("revert abi.error_") ||
+        !/^@frame\(x\d+\) @base @arg @size @data @reload (?:@delta )?@length $/.test(head.replaceAll(meter, "")))) return;
+    head = prev.slice(at + 1).trimStart().replace(meters, "") + " ";
+    tail += " }";
+  }
+  const short = /^\((.+) (&&|\|\|) (.*)$/.exec(head);
+  const block = /^(if|unless) (.+) \{ (.*)$/.exec(head);
+  if ((!short && !block) || (short || block)[3].replace(meters, "")) return;
+  const op = short ? short[2] : block[1], condition = short ? short[1] : block[2];
+  const close = short ? ")" : " }";
+  tail = tail.replace(/;$/, "");
+  if (!tail.startsWith("revert ") || !tail.endsWith(close) ||
+      condition.length > 180 || !oneOperand(condition.replace(meters, ""))) return;
+  const data = tail.slice(7, -close.length);
+  if (!/^hex"(?:[a-f0-9]{2})*"$/.test(data) &&
+      !/^abi\.error_(?:copy|words)\(buffer, (?:ascii"[^"]*"|hex"[a-f0-9]*")\)$/.test(data) &&
+      !(/^f\d+\(/.test(data) && oneOperand(data))) return;
+  return {op, condition, when:op === "&&" || op === "if", short:!!short};
+}
+
+function outlineRow(source, row, i) {
+  const item = document.createElement("button");
+  item.type = "button";
+  item.dataset.row = String(i);
+  item.setAttribute("aria-controls", "formal-code");
+  const at = document.createElement("span"), label = document.createElement("span");
+  const snippet = document.createElement("code");
+  at.textContent = row.line + " 行";
+  label.textContent = row.name.split(" · evm.", 1)[0];
+  const text = source.slice(row.index, row.index + 180).split("\n", 1)[0].trimEnd();
+  const guard = row.kind === "revert" && guardAt(source, row.index);
+  item.append(at, label);
+  if (guard) {
+    const dir = document.createElement("span");
+    const ref = /^revert (f\d+)\(/.exec(text);
+    if (ref) label.textContent = label.textContent.replace(/^回滚/, "回滚 " + ref[1]);
+    const when = guard.when ? "为真" : "为假";
+    dir.className = "guard-direction";
+    dir.textContent = guard.op + (guard.short ? " 左侧" : " 条件") + when;
+    snippet.className = "guard-condition";
+    snippet.textContent = guard.condition;
+    const hint = "语法线索 · " + guard.op + " 中 " + guard.condition + " " + when +
+      "（" + guard.when + "）时进入" + (guard.short ? "右侧" : "分支");
+    item.title = hint + "\n" + text;
+    item.setAttribute("aria-label", at.textContent + "，" + label.textContent + "。" + hint);
+    item.append(dir);
+  } else {
+    snippet.textContent = text.length === 180 ? text.slice(0,177) + "…" : text;
+  }
+  item.append(snippet);
+  return item;
 }
 
 function operationOutline(signal, reveal) {
@@ -174,56 +267,82 @@ function operationOutline(signal, reveal) {
       item.textContent = title + " " + countText(counts[id]);
       menu.append(item);
     }
+    filter(selected);
+  }
+  function filter(selected) {
+    last = null;
     note.textContent = (truncated ? "仅列出前 1,024 个定位点中的操作。" : "") +
-      (selected === "main" ? "关键操作省略回滚与异常。" : "") + "按当前片段的行号排列，分支可能互斥。";
+      (selected === "main" ? "关键操作省略回滚与异常。" : "") + "语法线索 · 分支可能互斥。↑↓ 按行定位。";
     const batch = document.createDocumentFragment();
     rows.forEach((row, i) => {
       if (selected !== "all" && (selected === "main" ? row.group === "fail" : row.group !== selected)) return;
-      const item = document.createElement("button");
-      item.type = "button";
-      item.dataset.row = String(i);
-      item.setAttribute("aria-controls", "formal-code");
-      const at = document.createElement("span"), label = document.createElement("span");
-      const snippet = document.createElement("code");
-      at.textContent = row.line + " 行";
-      label.textContent = row.name.split(" · evm.", 1)[0];
-      const text = source.slice(row.index, row.index + 180).split("\n", 1)[0].trimEnd();
-      snippet.textContent = text.length === 180 ? text.slice(0,177) + "…" : text;
-      item.append(at, label, snippet);
+      // Build only visible rows. Reuse them until closing the outline
+      // or rendering a different excerpt or price projection.
+      const item = row.button ??= outlineRow(source, row, i);
+      item.removeAttribute("aria-current");
+      item.tabIndex = batch.firstElementChild ? -1 : 0;
       batch.append(item);
     });
-    body.append(batch);
+    body.replaceChildren(batch);
     body.scrollTop = 0;
   }
   toggle.addEventListener("click", () => {
     opened = !opened;
+    if (!opened) for (const row of rows) row.button = null;
     repaint();
   }, {signal});
   menu.addEventListener("click", e => {
     const item = e.target.closest("button[data-group]");
     if (!item) return;
     preference = item.dataset.group;
-    repaint();
-    menu.querySelector('[aria-pressed="true"]').focus({preventScroll:true});
+    if (item.getAttribute("aria-pressed") === "true") return;
+    menu.querySelector('[aria-pressed="true"]').setAttribute("aria-pressed", "false");
+    item.setAttribute("aria-pressed", "true");
+    filter(preference);
   }, {signal});
+  function choose(item) {
+    last?.removeAttribute("aria-current");
+    (last || body.firstElementChild).tabIndex = -1;
+    last = item;
+    item.tabIndex = 0;
+    item.setAttribute("aria-current", "location");
+  }
   body.addEventListener("click", e => {
     const item = e.target.closest("button[data-row]");
     if (!item) return;
-    last?.removeAttribute("aria-current");
-    last = item;
-    item.setAttribute("aria-current", "location");
+    choose(item);
+    item.scrollIntoView({block:"nearest", inline:"nearest"});
     const row = rows[Number(item.dataset.row)];
-    reveal(row.from, row.to);
+    reveal(row.from, row.to, row.kind);
+  }, {signal});
+  body.addEventListener("keydown", e => {
+    const item = e.target.closest("button[data-row]");
+    if (!item || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    const next = {ArrowDown:item.nextElementSibling, ArrowUp:item.previousElementSibling,
+      Home:body.firstElementChild, End:body.lastElementChild}[e.key];
+    if (!next) return;
+    e.preventDefault();
+    next.focus();
+    next.click();
   }, {signal});
   signal.addEventListener("abort", () => {
     box.hidden = toggle.hidden = true;
     reset();
   }, {once:true});
-  return (text, items, capped) => {
+  return (text, items, capped, from) => {
+    const prev = last && rows[Number(last.dataset.row)];
+    const top = prev ? body.scrollTop : 0;
     source = text;
     rows = items;
     truncated = capped;
     repaint();
+    if (!prev || from == null) return;
+    const index = rows.findIndex(row => row.from === from && row.kind === prev.kind);
+    const item = body.querySelector('[data-row="' + index + '"]');
+    if (!item) return;
+    choose(item);
+    body.scrollTop = top;
+    return rows[index];
   };
 }
 
@@ -272,7 +391,12 @@ export function mountSections(model, code, actions, signal, restore) {
   const entire = {id:"all", label:"完整程序", start:0, end:full.root.hi, readingStart:0, readingEnd:reading.root.hi};
   function add(parent, part) {
     part.count = reading.lines(part.readingStart, part.readingEnd).count;
-    part.option = option(parent, part.id, part.label + " · " + countText(part.count) + " 行");
+    const calls = part.def ? " · " + countText(part.def.calls.length) + " 处调用" : "";
+    part.option = option(parent, part.id, part.label + calls + " · " + countText(part.count) + " 行");
+    if (part.def) {
+      part.option.id = "section-" + part.id;
+      part.option.dataset.summary = part.label + calls;
+    }
     parts.set(part.id, part);
   }
   add(select, entire);
@@ -291,7 +415,7 @@ export function mountSections(model, code, actions, signal, restore) {
     }
   }
   if (defs.length) {
-    const head = group(select, "提取的纯函数 · " + defs.length);
+    const head = group(select, "提取的纯函数 · " + defs.length + " · 角色为语法线索");
     for (const def of defs) {
       const id = "f" + def.id, body = def.body;
       const source = reading.slice(body.readingStart, body.readingEnd);
@@ -334,25 +458,41 @@ export function mountSections(model, code, actions, signal, restore) {
   const stack = [];
   const focus = total >= 1000 && (arms.length > 1 || regions.length);
   const first = parts.get(restore) || (focus && parts.get("arm-0")) || entire;
-  let active = first, view, metered, list = [], outgoing = [];
-  function show(part, remember = true) {
+  let active = first, view, metered, list = [], outgoing = [], anchor, restored;
+  function show(part, remember = true, call) {
     if (!part || part === active) return;
     if (remember) {
-      stack.push({part:active, left:code.scrollLeft, top:code.scrollTop, metered});
+      stack.push({part:active, left:code.scrollLeft, top:code.scrollTop, metered, call});
       if (stack.length > 48) stack.shift();
     }
+    anchor = null;
     active = part;
     actions.change();
     code.scrollTo(0,0);
   }
-  function mark(from, to) {
+  function mark(from, to, kind) {
     const target = actions.range(view, from, to);
+    // Carry a selection through a gas toggle only via a paired occurrence
+    // beginning at this exact token. Equal text or a row number won't do.
+    const id = kind && target.startContainer.parentElement.closest(".occurrence")?.dataset.occurrence;
+    const loc = id && model.occurrences.get(id);
+    anchor = loc && location(loc)[0] === from ? loc : null;
     if (CSS.highlights) CSS.highlights.set("section-target", new Highlight(target));
     actions.reveal(target);
   }
   function location(item) {
     return metered ? [item.start, item.end] : [item.readingStart, item.readingEnd];
   }
+  // Inspect visibility before the old DOM is discarded. Leave a deliberate
+  // pan, a source selection or the ABI inspector in charge of its own view.
+  let follow = false;
+  $("toggle-gas").addEventListener("click", () => {
+    const hit = anchor && CSS.highlights?.get("section-target")?.values().next().value;
+    if (!hit || !$("source-panel").hidden || !$("abi-layouts").hidden) return;
+    const pane = code.getBoundingClientRect(), rect = hit.getBoundingClientRect();
+    follow = rect.left >= pane.left && rect.right <= pane.right &&
+      rect.top >= pane.top && rect.bottom <= pane.bottom;
+  }, {capture:true, signal});
   function tagRange(edge) {
     const start = location(edge.use)[0];
     const lo = start + (view.bytes[start] === 40 ? 1 : 0);
@@ -366,6 +506,7 @@ export function mountSections(model, code, actions, signal, restore) {
   function fillJumps() {
     const label = option(jump, "", "操作定位");
     list = [];
+    restored = null;
     outgoing = active.region || active.selector ? transfers.filter(({use}) =>
       active.start <= use.start && use.end <= active.end) : [];
     function link(parent, text, run) {
@@ -375,9 +516,16 @@ export function mountSections(model, code, actions, signal, restore) {
     if (active.def) {
       outline("", [], false);
       const first = group(jump, "回到调用点");
+      // Calls are ordered in both projections. Count only the new lines
+      // since the last visit to the same caller, even for large functions.
+      const cursors = new Map();
       for (const [i, use] of active.def.calls.entries()) {
-        const parent = containing(use);
-        link(first, (i+1) + " · " + (parent?.selector || parent?.label || "主程序"), () => visitCall(use));
+        const parent = containing(use) || parts.get("main");
+        const at = location(use)[0];
+        const previous = cursors.get(parent) || {at:location(parent)[0], line:1};
+        const line = previous.line + (metered ? full : reading).lines(previous.at, at).count - 1;
+        cursors.set(parent, {at, line});
+        link(first, (i+1) + " · " + (parent.selector || parent.label) + " · " + line + " 行", () => visitCall(use));
       }
       label.textContent = "调用位置 · " + list.length;
     } else {
@@ -403,11 +551,15 @@ export function mountSections(model, code, actions, signal, restore) {
       const positions = group(jump, "按当前片段的行号定位");
       const source = original.slice(start,end), rows = [];
       const n = landmarks(source,start,helpers,(line,name,from,to,helper,kind,index) => {
-        if (!helper) rows.push({line, name, from, to, index, group:category(kind)});
-        link(positions, line + " 行 · " + name, () =>
-          helper ? show(helpers.get(helper).part) : mark(from,to));
+        if (!helper) rows.push({line, name, from, to, index, kind, group:category(kind)});
+        link(positions, line + " 行 · " + name, () => {
+          if (!helper) return mark(from,to);
+          const part = helpers.get(helper).part;
+          const call = part.def.calls.find(use => location(use)[0] === from && location(use)[1] <= end);
+          if (call) show(part, true, call);
+        });
       });
-      outline(source, rows, n === 1024);
+      restored = outline(source, rows, n === 1024, anchor && location(anchor)[0]);
       label.textContent = successors.size ? "后续分支 " + successors.size + " · 操作 " + countText(n) :
         "操作定位 · " + (n === 1024 ? "前 1,024" : countText(n));
     }
@@ -451,7 +603,8 @@ export function mountSections(model, code, actions, signal, restore) {
     const dest = stack.pop();
     if (!dest) return;
     show(dest.part, false);
-    if (dest.metered === metered) code.scrollTo(dest.left, dest.top);
+    if (dest.call) mark(...location(dest.call));
+    else if (dest.metered === metered) code.scrollTo(dest.left, dest.top);
   };
   code.addEventListener("click", e => {
     if ((!helpers.size && !outgoing.length) || !window.getSelection()?.isCollapsed) return;
@@ -486,13 +639,14 @@ export function mountSections(model, code, actions, signal, restore) {
       const [lo,hi] = location(it);
       return lo >= view.root.lo && hi <= view.root.hi;
     });
-    if (!expected.some(item => {
+    const origin = expected.find(item => {
       const lo = location(item)[0] + (item === part ? 3 : 0);
       const range = actions.range(view,lo,lo + word[0].length);
       return range.compareBoundaryPoints(Range.START_TO_START,r) === 0;
-    })) return;
+    });
+    if (!origin) return;
     e.stopImmediatePropagation();
-    show(part);
+    show(part, true, origin === part ? undefined : origin);
   }, {capture:true, signal});
   signal.addEventListener("abort", () => {
     clearSyntax();
@@ -503,6 +657,16 @@ export function mountSections(model, code, actions, signal, restore) {
     render,
     paint() {
       syntax(code,code.textContent);
+      if (CSS.highlights && restored) {
+        const range = actions.range(view, restored.from, restored.to);
+        CSS.highlights.set("section-target", new Highlight(range));
+        // An added @gas prefix can move the selected word off a phone
+        // screen. Check both axes after the normal projection reflow.
+        if (follow) queueMicrotask(() => {
+          if (code.contains(range.startContainer)) revealText(code, range.getClientRects()[0]);
+        });
+      }
+      follow = false;
       if (CSS.highlights && outgoing.length) {
         const marks = new Highlight();
         for (const edge of outgoing.slice(0,1024)) marks.add(tagRange(edge));

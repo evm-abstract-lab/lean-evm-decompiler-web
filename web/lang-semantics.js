@@ -305,12 +305,12 @@ value(">=", 412, "(a >= b) → bool", "检查左边是否大于或等于右边�
   "按无符号数比较，a ≥ b 时为 true，否则为 false。", "(3 >= 4) → false");
 value("!", 408, "!(b) → bool", "把布尔条件取反。",
   "true 变为 false，false 变为 true。", "!(false) → true");
-machine("&&", 125, "(a && b) → bool", "两边都为真时才为真。左边为假时跳过右边。",
-  "先求 a。若为 false 就返回 false，否则求 b 并返回其结果。",
-  "(false && true) → false");
-machine("||", 126, "(a || b) → bool", "任一条件为真即可。左边为真时跳过右边。",
-  "先求 a。若为 true 就返回 true，否则求 b 并返回其结果。",
-  "(true || false) → true");
+machine("&&", 125, "(a && b) → bool", "短路与。左侧只求值一次。为假时返回 false，为真时才求右侧并使用其结果。",
+  "只有 a 为 true 才会执行右侧的 revert，包括计算回滚数据。外层 @gas 在判断前检查，跳过右侧也会跳过右侧的 @gas。支付失败会先触发 OutOfGas。",
+  '(false && true) → false\n(true && revert hex"") → 回滚');
+machine("||", 126, "(a || b) → bool", "短路或。左侧只求值一次。为真时返回 true，为假时才求右侧并使用其结果。",
+  "只有 a 为 false 才会执行右侧的 revert，包括计算回滚数据。外层 @gas 在判断前检查，跳过右侧也会跳过右侧的 @gas。支付失败会先触发 OutOfGas。",
+  '(true || false) → true\n(false || revert hex"") → 回滚');
 op("evm.exp", 61, "evm.exp(a, b) → uint256", "求 a 的 b 次方，保留低 256 位。",
   "结果为 a^b mod 2^256。指数为 0 时结果为 1，包括 0^0。", "evm.exp(2, 8) → 256\nevm.exp(2, 256) → 0");
 op("evm.not", 97, "evm.not(x) → uint256", "翻转整整 256 位，每位的 0 和 1 互换。",

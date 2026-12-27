@@ -345,7 +345,9 @@ export function createTermHelp(code) {
     if (!rect) return;
     active = hit;
     $("term-signature").textContent = entry.signature;
-    $("term-summary").textContent = entry.summary;
+    const fn = /^f\d+(?=\()/.exec(entry.signature)?.[0];
+    const role = fn && $("section-" + fn)?.dataset.summary;
+    $("term-summary").textContent = role ? "语法线索 · " + role : entry.summary;
     $("term-rule").textContent = entry.rule;
     $("term-example").textContent = entry.example;
     trace(hit);
@@ -402,6 +404,18 @@ export function createTermHelp(code) {
     const selection = window.getSelection();
     if (selection?.rangeCount && !selection.isCollapsed) {
       const range = selection.getRangeAt(0);
+      // Check the lexer boundary as well as the selection. A literal can
+      // contain the very same two characters as a short-circuit operator.
+      const node = range.startContainer;
+      if (node === range.endContainer && node.nodeType === Node.TEXT_NODE && code.contains(node) &&
+          /^(?:\|\||&&|f\d+)$/.test(range.toString())) {
+        for (const match of node.data.matchAll(lexeme)) {
+          if (match.index > range.startOffset) break;
+          if (match.index === range.startOffset && match[0] === range.toString())
+            return browse(termAt(node, match));
+        }
+        return;
+      }
       if (code.contains(range.commonAncestorContainer) && /^x\d+$/.test(selection.toString())) {
         const local = localBinding(code, {range}, excerpt);
         if (local) return browse({range: range.cloneRange(), entry: local.entry, local});
