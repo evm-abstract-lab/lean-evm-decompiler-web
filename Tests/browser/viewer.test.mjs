@@ -2586,6 +2586,18 @@ test("dynamic element fields and conditional head reads navigate their own spans
   assert.equal(await rows.first().locator(".abi-uses button").count(), 2);
   const amount = await load(prefix + "80602435106020575f5ffd5b6020025f5260205ff3");
   assert.match(await rows.first().textContent(), /uint256.*按原值的运算推断，位宽未校验/);
+  const mislabeled = structuredClone(amount);
+  const reportedUses = mislabeled.layouts[0].params[0].uses;
+  assert.deepEqual(reportedUses.map(u => u.operation), ["<", "*"]);
+  assert.equal(await rows.first().locator(".abi-uses button").last().getAttribute("title"), "定位 * 的参数用法");
+  // Both names denote arithmetic, and both byte ranges remain valid.
+  // Only a multiplication is present at these coordinates.
+  reportedUses[1].operation = "-";
+  await page.route(api, route => route.fulfill({json: {analysisMs: 1, artifact: mislabeled}}), {times: 1});
+  await load(mislabeled.source);
+  assert.match(await rows.first().textContent(), /unknown.*无符号运算/);
+  assert.equal(await rows.first().locator(".abi-uses button").count(), 1);
+  assert.equal(await code.textContent(), mislabeled.formal.reading);
   amount.layouts[0].params[0].uses.pop();
   await page.route(api, route => route.fulfill({json: {analysisMs: 1, artifact: amount}}), {times: 1});
   await load(amount.source);

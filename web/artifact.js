@@ -723,6 +723,34 @@ const operandUses = {
   slot: ["存储槽", "evm.sload", "evm.sstore", "evm.tload", "evm.tstore"]
 };
 
+// Match the root of the actual projected expression. An operator on a
+// nested operand cannot establish the role of its parent. A branch may
+// have reversed its predicate and a shifted size may now be aligned.
+function displayedOperation(term, op) {
+  const open = term.indexOf("(");
+  if (open < 0 || !term.endsWith(")")) return;
+  let found = open ? term.slice(0, open) : "";
+  let depth = 0, quoted = false;
+  for (let i = open; i < term.length; i++) {
+    const ch = term[i];
+    if (ch === '"') quoted = !quoted;
+    if (quoted) continue;
+    if (ch === "(") depth++;
+    if (ch === ")" && --depth === 0 && i + 1 !== term.length) return;
+    if (!open && depth === 1 && ch === " ") {
+      const token = /^ (==|!=|<=|>=|[<>+*/%-]) /.exec(term.slice(i, i + 4));
+      if (!token) continue;
+      if (found || i === 1 || i + token[0].length >= term.length - 1) return;
+      found = token[1];
+    }
+  }
+  if (quoted || depth) return;
+  if (found === op) return found;
+  if (op === "+" && (found === "abi.ceil32" || found === "abi.dynamic_size")) return found;
+  const opposite = {"<":">=", ">=":"<", ">":"<=", "<=":">", "==":"!=", "!=":"=="};
+  if (opposite[op] === found) return found;
+}
+
 // Layouts are optional observations. Only enable links with intact ranges in
 // both renderings. Never derive a PC, a source occurrence or a name from them.
 function inferredLayouts({a, full, reading}, project) {
@@ -811,9 +839,10 @@ function inferredLayouts({a, full, reading}, project) {
       if (use && typeof use.role === "string" && Object.hasOwn(operandUses, use.role) &&
           operandUses[use.role].indexOf(use.operation) > 0 && corresponding(use) &&
           (use.role !== "zero" || againstZero(use)) &&
-          (!["stored", "modular"].includes(use.role) ||
-            reading.slice(use.readingStart, use.readingEnd).startsWith(use.operation + "(")) &&
-          !uses.some(other => other.role === use.role)) uses.push(use);
+          !uses.some(other => other.role === use.role)) {
+        const visible = displayedOperation(reading.slice(use.readingStart, use.readingEnd), use.operation);
+        if (visible) uses.push({...use, visible});
+      }
     }
     const upperBound = checkedBound(p.upperBound);
     if (p.evidence.includes("byUse") &&
@@ -1078,7 +1107,7 @@ function mountLayouts(model, elements, isFull, termHelp, signal, sections) {
         const uses = element("small", "abi-uses", "原值用于");
         for (const use of p.uses) {
           const label = operandUses[use.role][0];
-          uses.append(readLink(use, label, "定位 " + use.operation + " 的参数用法"));
+          uses.append(readLink(use, label, "定位 " + use.visible + " 的参数用法"));
         }
         evidence.append(uses);
       }
