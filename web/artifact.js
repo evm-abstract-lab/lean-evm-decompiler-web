@@ -135,7 +135,7 @@ function inspectArtifact(a, expected) {
   }
   requireField(nextPC === inputSize, "反汇编没有覆盖完整源字节。");
   const formal = a.formal;
-  const model = {a, sites, hir, pcIndex, byPC: new Map(), byHIR: new Map(),
+  const model = {a, sites, hir, pcIndex, byPC: new Map(),
     occurrences: new Map(), resources: []};
   if (formal?.status === "hir-only") {
     requireField((formal.pc === null || nat(formal.pc)) && typeof formal.reason === "string" &&
@@ -171,9 +171,7 @@ function inspectArtifact(a, expected) {
       requireField(site && o.hirIndex === site.pc &&
         nat(o.start) && nat(o.end) && o.start >= site.pc && o.start < o.end &&
         o.end <= site.end && typeof o.kind === "string", "来源引用或字节范围无效。");
-      const edge = {loc, o};
-      indexValue(model.byPC, o.pc, edge);
-      indexValue(model.byHIR, o.hirIndex, edge);
+      indexValue(model.byPC, o.pc, {loc, o});
     }
   }
   const full = encoder.encode(formal.text);
@@ -1334,7 +1332,7 @@ async function readEnvelope(response) {
 }
 
 function mountArtifact(model, wire, elapsed, expected, termHelp, signal, position) {
-  const {a, sites, hir, byPC, byHIR, pcIndex, occurrences} = model;
+  const {a, sites, hir, byPC, pcIndex, occurrences} = model;
   const formal = a.formal;
   const certified = formal.status === "certified";
   const formalPane = $("formal-code");
@@ -1475,7 +1473,8 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
     if (!active) return [];
     if (active.loc) return (sharedSites.get(active.loc.id) || [active.loc])
       .flatMap(loc => loc.origins.map(o => ({loc, o})));
-    const edges = active.mode === "hir" ? byHIR.get(active.site.pc) : byPC.get(active.site.pc);
+    // inspectArtifact checked every hirIndex against its instruction PC.
+    const edges = byPC.get(active.site.pc);
     return (edges ?? []).filter(({o}) => active.mode !== "byte" ||
       (active.offset >= o.start && active.offset < o.end));
   }

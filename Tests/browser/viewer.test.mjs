@@ -2885,6 +2885,15 @@ test("sparse memory return tags retain their original destinations and entry sta
     await page.locator("#artifact-progress").filter({hasText:"共享分支的标签"}).waitFor();
     assert.ok(await page.locator("#artifact-result").isHidden());
   }
+  // The HIR and disassembly share an index only for the same opcode.
+  // Even another real JUMPDEST at an instruction boundary is unrelated.
+  const originAt = artifact.mapping.find(m => m.id === regions[1].step + ".statement").origins[0];
+  assert.equal(originAt.hirIndex, regions[1].pc);
+  originAt.hirIndex = regions[2].pc;
+  await page.route(api, req => req.fulfill({json:{analysisMs: 1, artifact}}), {times:1});
+  await page.reload();
+  await page.locator("#artifact-progress").filter({hasText:"来源引用或字节范围无效"}).waitFor();
+  assert.ok(await page.locator("#artifact-result").isHidden());
   assert.deepEqual(errors, []);
 });
 
