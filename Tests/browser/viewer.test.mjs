@@ -2595,6 +2595,21 @@ test("dynamic element fields and conditional head reads navigate their own spans
   await load(array("21"));
   assert.match(await rows.first().textContent(), /unknown\[\]/);
 
+  // This cursor is a statically known address. The original copy
+  // supplies the index evidence, and both links target the final code.
+  const pointer = offset => "0x60806040525f3560e01c6312345678146016575f80fd5b" +
+    "604051600435600401803560200290602001826020013760" + offset +
+    "015173" + "ff".repeat(20) + "165f5260205ff3";
+  const fixed = await load(pointer("20"));
+  assert.ok(fixed.formal.reading.includes("overlay(buffer, 160,"));
+  assert.match(await rows.first().textContent(), /address\[\].*uint160\[\]/);
+  await rows.first().getByRole("button").first().click();
+  assert.equal(await selected(), "abi.head(0)");
+  await page.locator("#toggle-gas").click();
+  assert.equal(await selected(), "abi.head(0)");
+  await load(pointer("21"));
+  assert.match(await rows.first().textContent(), /unknown\[\]/);
+
   const signed = await load(prefix + "80601c575f5ffd5b5f135f5260205ff3");
   assert.match(await rows.first().textContent(), /int256.*按原值的运算推断.*与零比较.*有符号运算/);
   await rows.first().locator(".abi-uses button").last().click();
