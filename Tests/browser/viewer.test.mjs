@@ -8,6 +8,20 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 
+// The workbench and the CLI share the runner's CPU quota. On a
+// throttled host scale wall-clock watchdogs only. Keep the original
+// assertions, application clocks and response measurements unchanged.
+const waitScale = Number(process.env.LEAN_EVM_BROWSER_WAIT_SCALE ?? 1);
+assert.ok(Number.isSafeInteger(waitScale) && waitScale >= 1 && waitScale * 180000 <= 0x7fffffff,
+  "LEAN_EVM_BROWSER_WAIT_SCALE must be a positive integer within the timer range");
+const watchdog = ms => ms * waitScale;
+
+async function readerPage(browser, options) {
+  const page = await browser.newPage(options);
+  if (waitScale !== 1) page.setDefaultTimeout(watchdog(30000));
+  return page;
+}
+
 const root = fileURLToPath(new URL("../../", import.meta.url));
 // Compare the web service with the exact CLI and fixtures in its pinned dependency.
 const core = fileURLToPath(new URL("../../.lake/packages/lean_evm_decompiler/", import.meta.url));
@@ -500,7 +514,7 @@ async function startWorkbench(t, lookupCode) {
   return /127\.0\.0\.1:(\d+)/.exec(ready)[1];
 }
 
-test("query a pinned address, fold highlighted code and recover from an empty address", {timeout: 60000}, async (t) => {
+test("query a pinned address, fold highlighted code and recover from an empty address", {timeout: watchdog(60000)}, async (t) => {
   const started = performance.now();
   const stage = name => console.log(`browser +${Math.round(performance.now() - started)}ms: ${name}`);
   const code = (await readFile(core + fixture, "utf8")).trim();
@@ -515,7 +529,7 @@ test("query a pinned address, fold highlighted code and recover from an empty ad
   });
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 390, height: 844}});
+  const page = await readerPage(browser, {viewport: {width: 390, height: 844}});
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   const readListing = async (view) => {
@@ -1041,7 +1055,7 @@ test("query a pinned address, fold highlighted code and recover from an empty ad
   stage("all browser assertions passed");
 });
 
-test("inspect the complete contextual Router listing and its original analysis duration", {timeout: 180000}, async (t) => {
+test("inspect the complete contextual Router listing and its original analysis duration", {timeout: watchdog(180000)}, async (t) => {
   const code = (await readFile(core + "Tests/Fixtures/router02.hex", "utf8")).trim();
   const port = await startWorkbench(t, (account) => account === router ? "0x" + code : "0x");
   const origin = "http://127.0.0.1:" + port;
@@ -1054,7 +1068,7 @@ test("inspect the complete contextual Router listing and its original analysis d
   assert.equal(cold.listing.memoryDetail, "contextual");
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 390, height: 844}});
+  const page = await readerPage(browser, {viewport: {width: 390, height: 844}});
   await page.goto(origin + "/decompiler" + query);
   await page.waitForFunction(() => !document.querySelector("#listing").hidden &&
     document.querySelector("#editor").getAttribute("aria-busy") === "false");
@@ -1075,14 +1089,14 @@ test("inspect the complete contextual Router listing and its original analysis d
 // Lean establishes the production result. This exercises separate integration
 // boundaries: native JSON, HTTP, exact DOM text, download bytes and navigation.
 test("formal and HIR-only artifacts preserve identity, source ranges and downloads",
-    {timeout: 45000}, async t => {
+    {timeout: watchdog(45000)}, async t => {
   const source = "0x60015f5260205ff3";
   const port = await startWorkbench(t, account => account === weth ? source : "0x");
   const origin = "http://127.0.0.1:" + port;
   const api = origin + "/api/artifact";
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 1180, height: 800}});
+  const page = await readerPage(browser, {viewport: {width: 1180, height: 800}});
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
   const cli = (...args) => new Promise((resolve, reject) => {
@@ -1242,12 +1256,12 @@ test("formal and HIR-only artifacts preserve identity, source ranges and downloa
 });
 
 test("a certified branch preserves both source projections and an unsupported WETH arm exposes its verified prefix",
-    {timeout: 45000}, async t => {
+    {timeout: watchdog(45000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const api = origin + "/api/artifact";
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 390, height: 844}});
+  const page = await readerPage(browser, {viewport: {width: 390, height: 844}});
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
   const source = "0x606060405260043610600d57005b00";
@@ -1376,7 +1390,7 @@ test("a certified branch preserves both source projections and an unsupported WE
 });
 
 test("raw input pages physical instructions and follows noncontiguous writers without RPC",
-    {timeout: 20000}, async t => {
+    {timeout: watchdog(20000)}, async t => {
   let reads = 0;
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => { reads++; return "0x"; });
   // The code is longer than the HTTP parser's URI limit when hex encoded.
@@ -1386,7 +1400,7 @@ test("raw input pages physical instructions and follows noncontiguous writers wi
   assert.equal((await response.json()).artifact.source, longSource);
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage();
+  const page = await readerPage(browser);
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
   const source = "0x" + "5f50".repeat(73) + "00";
@@ -1414,11 +1428,11 @@ test("raw input pages physical instructions and follows noncontiguous writers wi
 });
 
 test("switching the gas context reloads the same runtime and exports the selected profile",
-    {timeout: 25000}, async t => {
+    {timeout: watchdog(25000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 390, height: 844}});
+  const page = await readerPage(browser, {viewport: {width: 390, height: 844}});
   const api = origin + "/api/artifact", source = "0x60015f5260205ff3";
   const context = page.locator("#artifact-context");
   const bad = await fetch(api + "?context=bad", {method: "POST", body: source});
@@ -1462,12 +1476,12 @@ test("switching the gas context reloads the same runtime and exports the selecte
 });
 
 test("pinned language examples need no RPC and a gas change keeps the reading position",
-    {timeout: 30000}, async t => {
+    {timeout: watchdog(30000)}, async t => {
   let reads = 0;
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => { reads++; return "0x"; });
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 390, height: 844}});
+  const page = await readerPage(browser, {viewport: {width: 390, height: 844}});
   const pane = page.locator("#formal-code");
   const sample = "/decompiler?example=weth9";
   await page.setViewportSize({width: 320, height: 568});
@@ -1491,12 +1505,12 @@ test("pinned language examples need no RPC and a gas change keeps the reading po
 });
 
 test("WETH keeps a full-width reader, mapped selection and source drawer across fullscreen changes",
-    {timeout: 45000}, async t => {
+    {timeout: watchdog(45000)}, async t => {
   const source = "0x" + (await readFile(core + fixture, "utf8")).trim();
   const port = await startWorkbench(t, account => account === weth ? source : "0x");
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 1440, height: 900}});
+  const page = await readerPage(browser, {viewport: {width: 1440, height: 900}});
   await page.goto("http://127.0.0.1:" + port + "/decompiler?address=" + weth);
   await page.locator("#inspect-address").click();
   const code = page.locator("#formal-code");
@@ -1552,11 +1566,11 @@ test("WETH keeps a full-width reader, mapped selection and source drawer across 
 });
 
 test("horizontal panning, wrap and source navigation remain independent on a narrow screen",
-    {timeout: 25000}, async t => {
+    {timeout: watchdog(25000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 320, height: 568}, hasTouch: true});
+  const page = await readerPage(browser, {viewport: {width: 320, height: 568}, hasTouch: true});
   const code = page.locator("#formal-code"), wrap = page.locator("#toggle-wrap");
   const drawer = page.locator("#source-panel");
   await page.goto(origin + "/decompiler?source=0x346040526002605efd");
@@ -1614,11 +1628,11 @@ async function termPoint(code, word) {
 }
 
 test("local references reveal scoped declarations without changing either projection",
-    {timeout: 35000}, async t => {
+    {timeout: watchdog(35000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 1220, height: 820}, hasTouch: true});
+  const page = await readerPage(browser, {viewport: {width: 1220, height: 820}, hasTouch: true});
   const errors = [];
   page.on("pageerror", err => errors.push(err.message));
   const code = page.locator("#formal-code"), card = page.locator("#term-card");
@@ -1656,7 +1670,7 @@ test("local references reveal scoped declarations without changing either projec
     if (await card.isVisible()) await page.keyboard.press("Escape");
     const hit = await point(word, index);
     await page.mouse.move(hit.x, hit.y);
-    await excerpt.filter({hasText: expected}).waitFor({timeout: 2500});
+    await excerpt.filter({hasText: expected}).waitFor({timeout: watchdog(2500)});
   };
   const highlighted = () => code.evaluate(el => {
     const range = CSS.highlights.get("lang-term")?.values().next().value;
@@ -1689,7 +1703,7 @@ test("local references reveal scoped declarations without changing either projec
   assert.deepEqual(await related(), []);
   await point("x1", 5, true);
   await page.keyboard.press("F2");
-  await excerpt.filter({hasText: /evm\.caller/}).waitFor({timeout: 2500});
+  await excerpt.filter({hasText: /evm\.caller/}).waitFor({timeout: watchdog(2500)});
   assert.equal(await page.locator("#term-signature").textContent(), "x1 · 第 6 行");
   assert.deepEqual(await related(), all(formal.reading, "x1").slice(3));
   await page.keyboard.press("Escape");
@@ -1705,7 +1719,7 @@ test("local references reveal scoped declarations without changing either projec
   await page.locator("#toggle-gas").click();
   const tap = await point("x1", 5);
   await page.touchscreen.tap(tap.x, tap.y);
-  await excerpt.filter({hasText: /evm\.caller/}).waitFor({timeout: 2500});
+  await excerpt.filter({hasText: /evm\.caller/}).waitFor({timeout: watchdog(2500)});
   assert.equal(await code.textContent(), formal.reading);
   await page.keyboard.press("Escape");
   // A DOM-only fixture covers a shadowing initializer and a range binder.
@@ -1735,11 +1749,11 @@ test("local references reveal scoped declarations without changing either projec
 });
 
 test("language help follows exact tokens across reading, metered, fullscreen and touch views",
-    {timeout: 45000}, async t => {
+    {timeout: watchdog(45000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 1220, height: 820}, hasTouch: true,
+  const page = await readerPage(browser, {viewport: {width: 1220, height: 820}, hasTouch: true,
     permissions: ["clipboard-read", "clipboard-write"]});
   const errors = [];
   page.on("pageerror", err => errors.push(err.message));
@@ -1755,7 +1769,7 @@ test("language help follows exact tokens across reading, metered, fullscreen and
   const hover = async (word, expected) => {
     const {x, y} = await termPoint(code, word);
     await page.mouse.move(x, y);
-    await signature.filter({hasText: expected}).waitFor({timeout: 2500});
+    await signature.filter({hasText: expected}).waitFor({timeout: watchdog(2500)});
     assert.ok((await page.locator("#term-summary").textContent()).length > 0);
     assert.ok((await page.locator("#term-rule").textContent()).length > 0);
     assert.ok((await page.locator("#term-example").textContent()).length > 0);
@@ -1778,7 +1792,7 @@ test("language help follows exact tokens across reading, metered, fullscreen and
   assert.equal(await code.innerHTML(), initial);
   const blank = await termPoint(code, ", 0, ");
   await page.mouse.move(blank.x, blank.y);
-  await card.waitFor({state: "hidden", timeout: 2500});
+  await card.waitFor({state: "hidden", timeout: watchdog(2500)});
   assert.equal(await page.locator("#origin-links button").count(), 0);
 
   // Both calls belong to one mapped value inside a larger statement.
@@ -1846,7 +1860,7 @@ test("language help follows exact tokens across reading, metered, fullscreen and
     await hover("return", /^return/);
     const point = await termPoint(code, text);
     await page.mouse.move(point.x, point.y);
-    await card.waitFor({state: "hidden", timeout: 2500});
+    await card.waitFor({state: "hidden", timeout: watchdog(2500)});
   }
   await hover("len", /^len\(/);
   await page.keyboard.press("F2");
@@ -1860,7 +1874,7 @@ test("language help follows exact tokens across reading, metered, fullscreen and
     const point = await termPoint(code, word);
     await page.mouse.move(point.x, point.y);
     await page.waitForFunction(expected =>
-      CSS.highlights.get("lang-term")?.values().next().value.toString() === expected, word, {timeout: 2500});
+      CSS.highlights.get("lang-term")?.values().next().value.toString() === expected, word, {timeout: watchdog(2500)});
     assert.ok(await card.isVisible());
     await page.keyboard.press("Escape");
   }
@@ -1885,7 +1899,7 @@ test("language help follows exact tokens across reading, metered, fullscreen and
   await code.scrollIntoViewIfNeeded();
   const tap = await termPoint(code, "call_into");
   await page.touchscreen.tap(tap.x, tap.y);
-  await signature.filter({hasText: /^evm\.call_into/}).waitFor({timeout: 2500});
+  await signature.filter({hasText: /^evm\.call_into/}).waitFor({timeout: watchdog(2500)});
   assert.ok(await card.evaluate(el => {
     const box = el.getBoundingClientRect();
     return box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight &&
@@ -1911,7 +1925,7 @@ test("language help follows exact tokens across reading, metered, fullscreen and
 // The wire fixture controls both sets of printed spans. Two identical
 // parameter reads swap order, and a guard and its continuation reuse x2.
 test("single-use expressions keep their original checkpoints and exact nested reading positions",
-    {timeout: 30000}, async t => {
+    {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const api = origin + "/api/artifact";
   const source = "0x5f3560e01c6311223344146017576024355f5260205ffd5b600435600435015f5260205ff3";
@@ -1967,14 +1981,14 @@ test("single-use expressions keep their original checkpoints and exact nested re
   ]}];
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage();
+  const page = await readerPage(browser);
   const code = page.locator("#formal-code");
   const load = async (projection = {}, links = mapping, problem) => {
     const data = {...artifact, formal: {...formal, text, reading, ...projection}, mapping: links, layouts};
     await page.route(api, route => route.fulfill({json: {analysisMs: 1, artifact: data}}), {times: 1});
     await page.goto(origin + "/decompiler?source=" + source);
-    if (!problem) return code.waitFor({timeout: 2500});
-    await page.locator("#artifact-progress").filter({hasText: problem}).waitFor({timeout: 2500});
+    if (!problem) return code.waitFor({timeout: watchdog(2500)});
+    await page.locator("#artifact-progress").filter({hasText: problem}).waitFor({timeout: watchdog(2500)});
     assert.ok(await page.locator("#artifact-result").isHidden());
   };
   await load();
@@ -2020,7 +2034,7 @@ test("single-use expressions keep their original checkpoints and exact nested re
 // A mocked wire image isolates shared payload positions from the backend's
 // choice of which Solidity error templates to abbreviate.
 test("both error frames validate exact role and gas anchors before revealing a common payload",
-    {timeout: 30000}, async t => {
+    {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const api = origin + "/api/artifact";
   const source = "0x34" + "6000".repeat(10) + "5f5ffd";
@@ -2029,7 +2043,7 @@ test("both error frames validate exact role and gas anchors before revealing a c
   const prefix = formal.text.split("\n", 2).join("\n") + "\n";
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 390, height: 844}});
+  const page = await readerPage(browser, {viewport: {width: 390, height: 844}});
   const code = page.locator("#formal-code");
   for (const [kind, message] of [["words", 'ascii"Move: NOT ENOUGH (x0)"'], ["copy", 'hex"00feff"']]) {
     const roles = ["@base", "@arg", "@size", "@data", "@reload"];
@@ -2061,8 +2075,8 @@ test("both error frames validate exact role and gas anchors before revealing a c
       const data = {...artifact, formal: {...formal, reading, text: document}, mapping: links};
       await page.route(api, route => route.fulfill({json: {analysisMs: 1, artifact: data}}), {times: 1});
       await page.goto(origin + "/decompiler?source=" + source);
-      if (!problem) return code.waitFor({timeout: 2500});
-      await page.locator("#artifact-progress").filter({hasText: problem}).waitFor({timeout: 2500});
+      if (!problem) return code.waitFor({timeout: watchdog(2500)});
+      await page.locator("#artifact-progress").filter({hasText: problem}).waitFor({timeout: watchdog(2500)});
       assert.ok(await page.locator("#artifact-result").isHidden());
     };
     await load(text, mapping);
@@ -2096,11 +2110,11 @@ test("both error frames validate exact role and gas anchors before revealing a c
 });
 
 test("array fields keep their element indices and offsets in both projections",
-    {timeout: 30000}, async t => {
+    {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 1140, height: 830}});
+  const page = await readerPage(browser, {viewport: {width: 1140, height: 830}});
   const errors = [];
   page.on("pageerror", err => errors.push(err.message));
   const source = "0x5f3560e01c6312345678146011575f80fd5b60043580806004013560a00201602401369011606657" +
@@ -2138,7 +2152,7 @@ test("array fields keep their element indices and offsets in both projections",
 });
 
 test("large artifacts preserve the CLI byte stream across response pieces and connections",
-    {timeout: 30000}, async t => {
+    {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const input = (await readFile(core + fixture, "utf8")).trim();
   const canonical = await new Promise((ok, fail) =>
@@ -2159,11 +2173,11 @@ test("large artifacts preserve the CLI byte stream across response pieces and co
 });
 
 test("the declaration card follows a chain of operands in both views and returns to the original use",
-    {timeout: 30000}, async t => {
+    {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport:{width:390,height:820},hasTouch:true});
+  const page = await readerPage(browser, {viewport:{width:390,height:820},hasTouch:true});
   const errors = [];
   page.on("pageerror", err => errors.push(err.message));
   const reply = page.waitForResponse(origin + "/api/artifact");
@@ -2222,11 +2236,11 @@ test("the declaration card follows a chain of operands in both views and returns
 });
 
 test("shared reply slices and nested decisions keep distinct caller locations",
-    {timeout: 30000}, async t => {
+    {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport:{width:1180, height:780}});
+  const page = await readerPage(browser, {viewport:{width:1180, height:780}});
   const errors = [];
   page.on("pageerror", err => errors.push(err.message));
   const api = origin + "/api/artifact";
@@ -2267,11 +2281,11 @@ test("shared reply slices and nested decisions keep distinct caller locations",
 });
 
 test("scalar helpers keep the first argument's fees and reject a renamed parameter",
-    {timeout: 30000}, async t => {
+    {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport:{width:1100, height:740}});
+  const page = await readerPage(browser, {viewport:{width:1100, height:740}});
   const errors = [];
   page.on("pageerror", err => errors.push(err.message));
   const api = origin + "/api/artifact";
@@ -2337,11 +2351,11 @@ test("scalar helpers keep the first argument's fees and reject a renamed paramet
 });
 
 test("shared prefixed words keep their literal arguments and all call sites",
-    {timeout: 30000}, async t => {
+    {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 390, height: 820}});
+  const page = await readerPage(browser, {viewport: {width: 390, height: 820}});
   const errors = [];
   page.on("pageerror", err => errors.push(err.message));
   const api = origin + "/api/artifact";
@@ -2374,11 +2388,11 @@ test("shared prefixed words keep their literal arguments and all call sites",
 });
 
 test("a shared transfer opens its checked destination and links back to the incoming tuple",
-    {timeout: 30000}, async t => {
+    {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 1160, height: 800}});
+  const page = await readerPage(browser, {viewport: {width: 1160, height: 800}});
   const errors = [];
   page.on("pageerror", err => errors.push(err.message));
   const input = (await readFile(core + "Tests/Fixtures/shared-transfers.hex", "utf8")).trim();
@@ -2450,12 +2464,12 @@ test("a shared transfer opens its checked destination and links back to the inco
       throw new Error("missing label assignment");
     });
     await page.keyboard.press("F2");
-    await page.getByRole("button", {name:"查看全文声明"}).click({timeout:2500});
+    await page.getByRole("button", {name:"查看全文声明"}).click({timeout: watchdog(2500)});
     assert.equal(await select.inputValue(), "all");
     assert.equal(await code.textContent(), artifact.formal[mode]);
     const activeTerm = () => page.evaluate(() => CSS.highlights.get("lang-term").values().next().value.toString());
     assert.equal(await activeTerm(), "x0..x3");
-    await page.getByRole("button", {name:"回到引用"}).click({timeout:2500});
+    await page.getByRole("button", {name:"回到引用"}).click({timeout: watchdog(2500)});
     assert.equal(await select.inputValue(), "route-0");
     assert.equal(await code.textContent(), snippet);
     assert.equal(await activeTerm(), "x0");
@@ -2470,11 +2484,11 @@ test("a shared transfer opens its checked destination and links back to the inco
 });
 
 test("dynamic element fields and conditional head reads navigate their own spans",
-    {timeout: 30000}, async t => {
+    {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 1140, height: 830}});
+  const page = await readerPage(browser, {viewport: {width: 1140, height: 830}});
   const errors = [];
   page.on("pageerror", err => errors.push(err.message));
   const prefix = "0x5f3560e01c6312345678146011575f80fd5b600435";
@@ -2660,11 +2674,11 @@ test("dynamic element fields and conditional head reads navigate their own spans
 // Use real, repeated CALLDATALOAD spans. Only the candidate annotations are
 // mocked here, independently of how the pinned backend classifies this sample.
 test("optional ABI candidates navigate both projections without changing the source map or downloads",
-    {timeout: 30000}, async t => {
+    {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 1240, height: 820}});
+  const page = await readerPage(browser, {viewport: {width: 1240, height: 820}});
   const errors = [];
   page.on("pageerror", err => errors.push(err.message));
   const source = "0x5f3560e01c80631122334414601c5780635566778814602e575f5ffd" +
@@ -2757,7 +2771,7 @@ test("optional ABI candidates navigate both projections without changing the sou
 });
 
 test("signature hints are lazy, optional and separate from observed ABI heads",
-    {timeout: 30000}, async t => {
+    {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const api = origin + "/api/artifact";
   const source = "0x5f3560e01c63a9059cbb146011575f5ffd5b600435602435015f5260205ff3";
@@ -2773,7 +2787,7 @@ test("signature hints are lazy, optional and separate from observed ABI heads",
   assert.equal(layout.selector, "0xa9059cbb");
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 390, height: 844}});
+  const page = await readerPage(browser, {viewport: {width: 390, height: 844}});
   const errors = [], requests = [];
   page.on("pageerror", e => errors.push(e.message));
   const toggle = page.locator("#toggle-abi"), hints = page.locator("#abi-signatures");
@@ -2874,12 +2888,12 @@ test("signature hints are lazy, optional and separate from observed ABI heads",
 });
 
 test("structured checkpoints require exact fixed-list and memory fee spans",
-    {timeout: 30000}, async t => {
+    {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const api = origin + "/api/artifact";
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage();
+  const page = await readerPage(browser);
   const code = page.locator("#formal-code");
   const load = async (artifact, bad = false) => {
     await page.route(api, route => route.fulfill({
@@ -2887,9 +2901,9 @@ test("structured checkpoints require exact fixed-list and memory fee spans",
     }), {times: 1});
     await page.goto(origin + "/decompiler?source=" + artifact.source);
     if (bad) {
-      await page.locator("#artifact-progress").filter({hasText: "资源检查点与证书行不一致"}).waitFor({timeout: 2500});
+      await page.locator("#artifact-progress").filter({hasText: "资源检查点与证书行不一致"}).waitFor({timeout: watchdog(2500)});
       assert.ok(await page.locator("#artifact-result").isHidden());
-    } else await code.waitFor({timeout: 2500});
+    } else await code.waitFor({timeout: watchdog(2500)});
   };
 
   // The two PUSH0s have equal prices and the same visible anchor.
@@ -3029,11 +3043,11 @@ test("structured checkpoints require exact fixed-list and memory fee spans",
   }
 });
 
-test("SSA language exports show conditional message calls and dynamic fees", {timeout: 45000}, async t => {
+test("SSA language exports show conditional message calls and dynamic fees", {timeout: watchdog(45000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage();
+  const page = await readerPage(browser);
   const errors = [];
   page.on("pageerror", err => errors.push(err.message));
   const code = page.locator("#formal-code");
@@ -3082,11 +3096,11 @@ test("SSA language exports show conditional message calls and dynamic fees", {ti
 });
 
 test("Router02 loads both complete projections and links its source with no RPC",
-    {timeout: 60000}, async t => {
+    {timeout: watchdog(60000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
-  const page = await browser.newPage();
+  const page = await readerPage(browser);
   const errors = [];
   page.on("pageerror", err => errors.push(err.message));
   const source = "0x" + (await readFile(core + "Tests/Fixtures/router02.hex", "utf8")).trim();
