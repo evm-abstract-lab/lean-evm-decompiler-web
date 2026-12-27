@@ -2619,9 +2619,10 @@ test("dynamic element fields and conditional head reads navigate their own spans
   const api = origin + "/api/artifact";
   const rows = page.locator("#abi-rows tr"), code = page.locator("#formal-code");
   const selected = () => code.evaluate(() => CSS.highlights.get("abi-target").values().next().value.toString());
-  async function load(source) {
-    const reply = page.waitForResponse(api);
-    await page.goto(origin + "/decompiler?source=" + source);
+  const unlimited = api + "?context=unrestricted";
+  async function load(source, unrestricted = false) {
+    const reply = page.waitForResponse(unrestricted ? unlimited : api);
+    await page.goto(origin + "/decompiler?source=" + source + (unrestricted ? "&context=unrestricted" : ""));
     const {artifact} = await (await reply).json();
     await code.waitFor();
     await page.locator("#toggle-abi").click();
@@ -2795,8 +2796,14 @@ test("dynamic element fields and conditional head reads navigate their own spans
   // With no bounds before two copies, both lengths matter. Keep the
   // observed type independent and navigate both actual length words.
   const allocate = "60040180356040518160200260200181016040528181529160200190602002908260200137";
-  const copied = await load("0x60806040525f3560e01c6312345678146016575f5ffd5b600435" +
-    allocate + "602435" + allocate + "506020015173" + "ff".repeat(20) + "165f5260205ff3");
+  const arrays = "0x60806040525f3560e01c6312345678146016575f5ffd5b600435" +
+    allocate + "602435" + allocate + "506020015173" + "ff".repeat(20) + "165f5260205ff3";
+  const metered = await load(arrays);
+  assert.equal(metered.layouts[0].params[0].candidate, "address[]");
+  assert.match(await rows.first().textContent(), /address\[\].*复制范围受入口 gas 限制/);
+  assert.equal(await rows.locator(".abi-condition").count(), 0);
+  const copied = await load(arrays, true);
+  assert.equal(metered.formal.reading, copied.formal.reading);
   const [firstArray, otherArray] = copied.layouts[0].params;
   assert.deepEqual(firstArray.ifLengthsFit64, {candidate: "address[]", words: [0, 1]});
   assert.equal(firstArray.candidate, "unknown[]");
@@ -2810,10 +2817,14 @@ test("dynamic element fields and conditional head reads navigate their own spans
   assert.equal(await selected(), copied.formal.text.slice(length.start, length.end));
   assert.equal(await code.textContent(), copied.formal.text);
   firstArray.ifLengthsFit64.words = [0];
-  await page.route(api, route => route.fulfill({
+  Object.assign(otherArray, {candidate:"address[]", bits:160});
+  otherArray.evidence.push("mask", "index", "paidCopy");
+  await page.route(unlimited, route => route.fulfill({
     contentType: "application/json", body: JSON.stringify({analysisMs: 1, artifact: copied})
   }), {times: 1});
-  await load(copied.source);
+  await load(copied.source, true);
+  assert.doesNotMatch(await rows.nth(1).textContent(), /address|复制范围受入口 gas 限制/);
+  assert.match(await rows.nth(1).textContent(), /unknown\[\]/);
   assert.equal(await rows.locator(".abi-condition").count(), 0);
   assert.equal(await rows.count(), 2);
   assert.match(await rows.first().textContent(), /unknown\[\].*复制/);

@@ -833,6 +833,15 @@ function inferredLayouts({a, full, reading}, project) {
     )));
   }
   function withUses(p) {
+    // A paid byte count is bounded only in the corresponding entry
+    // profile. Stale copies must not supply a type in a different one.
+    if (p.evidence.includes("paidCopy") &&
+        (a.versions.profile !== "evm64" || p.kind !== "array" || p.stride !== 32 ||
+         !p.lengthRead || !["head","length","copy","index"].every(e => p.evidence.includes(e)))) {
+      const stale = new Set(["paidCopy","mask","validated","boolean","signextend","leftAligned"]);
+      p = {...p, bits:null, candidate:p.kind === "array" ? "unknown[]" : "unknown",
+        evidence:p.evidence.filter(e => !stale.has(e))};
+    }
     if (p.uses === undefined && p.upperBound === undefined && !p.evidence.includes("byUse")) return p;
     const uses = [];
     if (Array.isArray(p.uses)) for (const use of p.uses) {
@@ -893,7 +902,7 @@ const abiEvidence = {
   head: "读头部", mask: "掩码", boolean: "转为 0 或 1", base: "动态偏移",
   validated: "与规范编码比较", nonzero: "非零检测", arithmetic: "原值参与算术",
   signextend: "符号扩展", leftAligned: "高位掩码",
-  length: "读长度", bounds: "边界检查", copy: "复制", index: "索引",
+  length: "读长度", bounds: "边界检查", copy: "复制", paidCopy: "复制范围受入口 gas 限制", index: "索引",
   fields: "字段偏移", conditional: "分支内读取", conflict: "证据冲突"
 };
 
