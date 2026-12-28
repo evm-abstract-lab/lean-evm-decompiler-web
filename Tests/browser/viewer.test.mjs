@@ -2013,6 +2013,27 @@ test("a shared indexed loop shows both physical loads, caller arguments and the 
   await scope.selectOption("arm-" + index);
   const view = await code.textContent();
   assert.ok(view.includes("buffer = " + name + "(buffer,"));
+  // The entries are separate spans inside this one grouped expression.
+  const store = "abi.packed_store<uint256, uint256>";
+  for (const paid of [false, true]) {
+    if (paid) await page.locator("#toggle-gas").click();
+    const body = await code.textContent();
+    const offset = body.indexOf(store + "(buffer, 64, x8, 96, x5)");
+    assert.ok(offset >= 0);
+    await inspectToken(page, code, store, offset);
+    assert.equal(await page.locator("#term-sample-label").textContent(), "本次写入顺序");
+    assert.equal(await page.locator("#term-example").textContent(),
+      "原缓冲区 buffer\n0 · uint256 · 偏移 64 ← x8\n1 · uint256 · 偏移 96 ← x5");
+    await page.getByRole("button", {name:"跟踪引用 x5", exact:true}).click();
+    assert.match(await page.locator("#term-example").textContent(), /storage\.bytes_length\(/);
+    await page.getByRole("button", {name:"回到上一层 " + store, exact:true}).click();
+    assert.equal(await page.locator("#term-sample-label").textContent(), "本次写入顺序");
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => getSelection().removeAllRanges());
+    assert.equal(await code.textContent(), body);
+  }
+  await page.locator("#toggle-gas").click();
+  assert.equal(await code.textContent(), view);
   const at = view.indexOf(name + "(buffer,");
   assert.ok(at > 0);
   await inspectToken(page, code, name, at);
@@ -2383,6 +2404,20 @@ test("local references reveal scoped declarations without changing either projec
   });
   await page.keyboard.press("F2");
   assert.ok(await card.isHidden());
+  // A nested comma or an apparent identifier in a literal cannot
+  // change the argument order or create another lexical link.
+  const fields = "abi.packed_store<uint256, bytes4>";
+  const words = fields + '(buffer, (32 + x0), pack_bits<uint128, uint128>(x1, x2), 64, evm.keccak256(ascii"x3, )"))';
+  await code.evaluate((el, source) => { el.textContent = source; }, words);
+  await inspectToken(page, code, fields, 0);
+  assert.equal(await excerpt.textContent(),
+    '原缓冲区 buffer\n0 · uint256 · 偏移 (32 + x0) ← pack_bits<uint128, uint128>(x1, x2)\n1 · bytes4 · 偏移 64 ← evm.keccak256(ascii"x3, )")');
+  assert.deepEqual(await page.locator("#term-inputs button").allTextContents(), ["x0","x1","x2"]);
+  await page.keyboard.press("Escape");
+  await code.evaluate((el, s) => { el.textContent = s; }, fields + "(buffer, 0, x1)");
+  await inspectToken(page, code, fields, 0);
+  assert.equal(await page.locator("#term-sample-label").textContent(), "示例");
+  assert.equal(await page.locator("#term-inputs button").count(), 0);
   assert.deepEqual(errors, []);
 });
 

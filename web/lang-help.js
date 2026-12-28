@@ -113,6 +113,48 @@ function callArguments(code, range, excerpt, resolve) {
   return {...call, links};
 }
 
+// Read the arguments in the displayed projection. A cast, tuple, layout
+// or quoted literal may itself contain commas. Fall back to the dictionary
+// when the complete call cannot be paired with its declared fields.
+function storeArguments(code, range) {
+  const token = range.toString();
+  const layout = /^abi\.packed_store<(\w+(?:, \w+)*)>$/.exec(token);
+  if (!layout) return;
+  const fields = layout[1].split(", ");
+  const start = textOffset(code, range) + token.length;
+  const body = code.textContent.slice(start, start + 2048);
+  if (body[0] !== "(") return;
+  let depth = 0, at = 1;
+  const args = [], links = [], seen = new Set();
+  const parts = /"[^"\n]*"|[a-zA-Z_]\w*(?:\.\w+)*<\w+(?:, \w+)*>|\bx(?:0|[1-9]\d*)\b|[(),";{}\n]/g;
+  parts.lastIndex = 1;
+  for (const match of body.matchAll(parts)) {
+    const part = match[0];
+    if (part === "(") { depth++; continue; }
+    if (part === ")" && depth) { depth--; continue; }
+    if (part === "," && depth) continue;
+    if (part === "," || part === ")") {
+      const value = body.slice(at, match.index);
+      if (!value || value !== value.trim()) return;
+      args.push(value);
+      if (part === ")") {
+        if (args.length !== 1 + fields.length * 2) return;
+        const rows = fields.map((field, i) =>
+          i + " · " + field + " · 偏移 " + args[2*i + 1] + " ← " + args[2*i + 2]);
+        return {bindings:["原缓冲区 " + args[0], ...rows].join("\n"), links};
+      }
+      if (body[match.index + 1] !== " ") return;
+      at = match.index + 2;
+    } else if (part.length === 1) {
+      return;
+    } else if (/^x\d+$/.test(part) && !seen.has(part)) {
+      seen.add(part);
+      const pos = start + match.index;
+      links.push({name:part, start:pos, end:pos + part.length});
+    }
+  }
+}
+
 // Offer the references on the initializer's first line. This is a
 // lexical link, including price operands in the metered view. Never
 // claim an enclosing tuple depends on every name used by its producer.
@@ -328,7 +370,7 @@ export function createTermHelp(code) {
   // of the size or depth of the program.
   function trace(hit) {
     inputs.replaceChildren();
-    const links = hit.local?.external ? [] : hit.call?.links ?? hit.local?.links ?? [];
+    const links = hit.local?.external ? [] : hit.call?.links ?? hit.store?.links ?? hit.local?.links ?? [];
     inputs.hidden = !hit.parent && !links.length;
     if (inputs.hidden) return;
     function control(text, label, run) {
@@ -346,7 +388,7 @@ export function createTermHelp(code) {
     }
     if (!links.length) return;
     const label = document.createElement("span");
-    label.textContent = hit.call ? "调用方变量" : "声明首行引用";
+    label.textContent = hit.call ? "调用方变量" : hit.store ? "写入参数" : "声明首行引用";
     inputs.append(label);
     for (const {name, start, end} of links) {
       control(name, "跟踪引用 " + name, () => {
@@ -375,17 +417,26 @@ export function createTermHelp(code) {
     if (!rect) return;
     const fn = /^f\d+(?=\()/.exec(entry.signature)?.[0];
     if (fn && !hit.call) hit = {...hit, call:callArguments(code, range, excerpt, resolveCall)};
+    if (!hit.store && entry.signature.startsWith("abi.packed_store<"))
+      hit = {...hit, store:storeArguments(code, range)};
     active = hit;
-    $("term-signature").textContent = entry.signature;
+    // Each actual field is named again in the ordered list. Leave room
+    // for the source buttons even on a narrow screen with full-width words.
+    const signature = $("term-signature");
+    signature.textContent = hit.store ? "abi.packed_store(…) → bytes" : entry.signature;
+    signature.title = hit.store ? entry.signature : "";
     const role = fn && $("section-" + fn)?.dataset.summary;
-    $("term-summary").textContent = role ? "语法线索 · " + role : entry.summary;
+    $("term-summary").textContent = hit.store ?
+      "每项写入完整的 32 字节大端字，后写覆盖先写。类型只标注字段前缀宽度。" :
+      role ? "语法线索 · " + role : entry.summary;
+    $("term-rule").hidden = !!hit.store;
     $("term-rule").textContent = hit.call?.offset ?? entry.rule;
-    $("term-example").textContent = hit.call?.bindings ?? entry.example;
+    $("term-example").textContent = hit.call?.bindings ?? hit.store?.bindings ?? entry.example;
     trace(hit);
     jump.hidden = !hit.openCall && (!hit.local || hit.local.atDefinition);
     jump.textContent = hit.openCall ? "查看函数定义" : hit.returning ? "回到引用" :
       hit.local?.external ? "查看全文声明" : "查看声明";
-    $("term-sample-label").textContent = hit.local ? "声明" : hit.call ?
+    $("term-sample-label").textContent = hit.local ? "声明" : hit.store ? "本次写入顺序" : hit.call ?
       "形参 ← 本次实参" + (hit.call.paid ? " · 省略前置计费" : "") : "示例";
     const source = $("term-source");
     source.textContent = "Lean 定义 · " + entry.path.split("/").at(-1) + ":" + entry.line + " ↗";
@@ -447,7 +498,7 @@ export function createTermHelp(code) {
         if (local) return browse({range: range.cloneRange(), entry: local.entry, local});
       }
       if (node === range.endContainer && node.nodeType === Node.TEXT_NODE && code.contains(node) &&
-          (variable || /^(?:\|\||&&|f\d+)$/.test(selected))) {
+          (variable || selected.startsWith("abi.packed_store<") || /^(?:\|\||&&|f\d+)$/.test(selected))) {
         for (const match of node.data.matchAll(lexeme)) {
           if (match.index > range.startOffset) break;
           if (match.index === range.startOffset && match[0] === range.toString())

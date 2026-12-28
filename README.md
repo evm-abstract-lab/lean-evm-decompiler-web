@@ -78,6 +78,12 @@ WETH9 的 `symbol()` 使用 `storage.bytes_length(evm.sload(1))` 表示字符串
 `storage.bytes_length(evm.sload(0))`。这里传递的是字节数，调用只接收更新后的缓冲区。
 该分支的另一处 `evm.sload(0)` 仍能独立定位。
 
+在同一分支悬停 `abi.packed_store<uint256, uint256>`，可以逐项读写入顺序。
+偏移 64 写入 `x8`，偏移 96 写入 `x5`。点击卡片上的变量即可查看声明。
+[Router02](http://127.0.0.1:8787/decompiler?example=router02) 的 `f6` 也有一组长写入。
+每个字段都写满一个 32 字节字，类型标注逻辑前缀，后写可能覆盖前一项的尾部。
+卡片按当前视图抽取参数，无法完整拆分时只展示通用语义。
+
 另一个例子是 `let (x116, x108) = f15(buffer, x111, x115)`。这里的第二项是
 检查是否通过。检查失败时，调用方的 `unless x108` 回滚。检查通过后还会使用第一个结果。
 
