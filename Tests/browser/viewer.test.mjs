@@ -1605,6 +1605,25 @@ test("entry links select the checked Router02 and WETH9 excerpts before the firs
     };
     if (name === "weth9") await writes(transfer);
     if (name === "router02") {
+      // Following the length out to the full prelude and back must
+      // restore the chain, including the original reference in this arm.
+      const from = reading.indexOf("x5 >= 160");
+      assert.ok(from > 0);
+      await inspectToken(page, code, "x5", from);
+      await page.getByRole("button", {name:"跟踪引用 x0", exact:true}).click();
+      await page.getByRole("button", {name:"查看全文声明"}).click();
+      assert.match(await page.locator("#term-example").textContent(), /let x0 = evm\.calldatasize\(\)/);
+      await page.getByRole("button", {name:"回到引用"}).click();
+      assert.equal(await code.textContent(), reading);
+      const up = page.getByRole("button", {name:"回到上一层 x5", exact:true});
+      assert.equal(await up.count(), 1);
+      await up.click();
+      assert.match(await page.locator("#term-example").textContent(), /let x5 = \(x0 - 4\)/);
+      await page.getByRole("button", {name:"查看声明", exact:true}).click();
+      await page.getByRole("button", {name:"回到引用"}).click();
+      assert.equal(await page.evaluate(() => CSS.highlights.get("lang-term").values().next().value.toString()), "x5");
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => getSelection().removeAllRanges());
       await page.setViewportSize({width:390,height:844});
       assert.ok(await page.evaluate(() => {
         const bounds = id => document.getElementById(id).getBoundingClientRect();
@@ -1613,6 +1632,42 @@ test("entry links select the checked Router02 and WETH9 excerpts before the firs
       }));
       await page.setViewportSize({width:1280,height:800});
     }
+    // Resolve by the checked body and source range. The most reused
+    // helper and the caller's lexical names can both change between builds.
+    async function checkWordAddress(view) {
+      if (name !== "router02") return;
+      const fragment = (text, start, end) => Buffer.from(text).subarray(start, end).toString();
+      const definition = a.formal.certificate.functions.find(fn => {
+        const body = fragment(a.formal.reading, fn.body.readingStart, fn.body.readingEnd);
+        return body === "unpack_bytes<uint256>(slice_zero_padded(x0, ((32 + (32 * x1)) + x2), 32))";
+      });
+      assert.ok(definition && definition.calls.length >= 12);
+      const fn = "f" + definition.id;
+      const call = definition.calls.find(x => branch.start <= x.start && x.end <= branch.end &&
+        /^f\d+\(buffer, x\d+, x\d+\)$/.test(fragment(a.formal.reading, x.readingStart, x.readingEnd)));
+      assert.ok(call);
+      const read = fragment(a.formal.reading, call.readingStart, call.readingEnd);
+      const [, idx, base] = /^f\d+\(buffer, (x\d+), (x\d+)\)$/.exec(read);
+      const text = await code.textContent();
+      const spelling = view === "text" ? fragment(a.formal.text, call.start, call.end) : read;
+      const at = text.indexOf(spelling);
+      assert.ok(at >= 0);
+      await inspectToken(page, code, fn, at);
+      assert.match(await page.locator("#term-summary").textContent(), /按索引读 32 字节/);
+      assert.ok((await page.locator("#term-rule").textContent()).includes(base + " + 32 + 32 × " + idx));
+      assert.equal(await page.locator("#term-example").textContent(), [
+        "x0: bytes ← buffer · 缓冲区", "x1: uint256 ← " + idx + " · 索引", "x2: uint256 ← " + base + " · 基址"
+      ].join("\n"));
+      await page.getByRole("button", {name:"跟踪引用 " + idx, exact:true}).click();
+      assert.match(await page.locator("#term-example").textContent(), /let \(x48\.\.x50\) = /);
+      assert.match(await page.locator("#term-summary").textContent(), /第 2 个结果/);
+      await page.getByRole("button", {name:"回到上一层 " + fn, exact:true}).click();
+      assert.match(await page.locator("#term-summary").textContent(), /按索引读 32 字节/);
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => getSelection().removeAllRanges());
+      assert.equal(await code.textContent(), text);
+    }
+    await checkWordAddress("reading");
     const value = code.locator(".role-value").first();
     const id = await value.getAttribute("data-occurrence");
     const mapped = a.mapping.find(row => row.id === id);
@@ -1624,6 +1679,7 @@ test("entry links select the checked Router02 and WETH9 excerpts before the firs
     assert.equal(await code.textContent(), excerpt(a.formal.text, branch.start, branch.end));
     assert.equal(await code.locator('.linked[data-occurrence="' + id + '"]').count(), 1);
     assert.equal(await download("#download-text"), a.formal.text);
+    await checkWordAddress("text");
     if (name === "weth9") {
       await writes(transfer);
       // The very same JUMPI has a charge here and a visible guard
@@ -1916,7 +1972,7 @@ test("a touch on a helper offers the arguments and the precise declaration jump"
   await page.touchscreen.tap(tap.x, tap.y);
   await page.locator("#term-card").waitFor({timeout:watchdog(2500)});
   assert.equal(await scope.inputValue(), current);
-  assert.match(await page.locator("#term-example").textContent(), /x1: uint256 ← x19\nx2: uint256 ← x18/);
+  assert.match(await page.locator("#term-example").textContent(), /x1: uint256 ← x5\nx2: uint256 ← x18/);
   await page.getByRole("button", {name:"跟踪引用 x18", exact:true}).tap();
   assert.match(await page.locator("#term-example").textContent(), /let x18 = \(32 \+ x16\)/);
   await page.getByRole("button", {name:"回到上一层 f0", exact:true}).tap();
@@ -1925,7 +1981,7 @@ test("a touch on a helper offers the arguments and the precise declaration jump"
   assert.ok(await page.locator("#term-card").isHidden());
   await page.locator("#section-back").tap();
   assert.equal(await page.evaluate(() => CSS.highlights.get("section-target").values().next().value.toString()),
-    "f0(buffer, x19, x18)");
+    "f0(buffer, x5, x18)");
   assert.equal(await code.textContent(), body);
   assert.equal(page.url(), url);
   assert.deepEqual(errors, []);
@@ -1961,7 +2017,11 @@ test("a shared indexed loop shows both physical loads, caller arguments and the 
   assert.ok(at > 0);
   await inspectToken(page, code, name, at);
   assert.equal(await page.locator("#term-example").textContent(),
-    "x0: bytes ← buffer\nx1: uint256 ← x19\nx2: uint256 ← x18");
+    "x0: bytes ← buffer\nx1: uint256 ← x5\nx2: uint256 ← x18");
+  await page.getByRole("button", {name:"跟踪引用 x5", exact:true}).click();
+  assert.match(await page.locator("#term-example").textContent(),
+    /let x5 = storage\.bytes_length\(evm\.sload\(0\)\);/);
+  await page.getByRole("button", {name:"回到上一层 " + name, exact:true}).click();
   await page.getByRole("button", {name:"跟踪引用 x18", exact:true}).click();
   assert.match(await page.locator("#term-example").textContent(), /let x18 = \(32 \+ x16\)/);
   await page.keyboard.press("Escape");
@@ -1987,6 +2047,35 @@ test("a shared indexed loop shows both physical loads, caller arguments and the 
   await checkCallAcrossGas(page, f, call, arm, true);
   await page.locator("#toggle-gas").click();
   assert.equal(await code.textContent(), view);
+  // Filtering a prior selection while the function is out of view
+  // must recover all PCs sharing the expression, even before it is painted.
+  await jump.selectOption(await target.getAttribute("value"));
+  await load.press("Enter");
+  const filter = page.locator("#origin-filter");
+  await filter.selectOption("resource");
+  assert.equal(await links.count(), 0);
+  await page.locator("#close-source").click();
+  await page.locator("#section-back").click();
+  assert.equal(await code.textContent(), view);
+  await page.locator("#toggle-source").click();
+  await filter.selectOption("all");
+  assert.equal(await links.count(), 2);
+  for (const pc of [253, 806]) assert.equal(await links.filter({hasText:"PC " + pc + " "}).count(), 1);
+  await page.locator("#close-source").click();
+  // A leading zero in a variable is not valid dictionary syntax. Keep
+  // the same lengths in both views so that span bounds alone cannot catch it.
+  const renamed = {...f};
+  for (const [key, start, end] of [["text", call.start, call.end],
+      ["reading", call.readingStart, call.readingEnd]]) {
+    const bytes = Buffer.from(f[key]), before = bytes.subarray(start, end).toString();
+    assert.ok(before.endsWith("x18)"));
+    bytes.write("x08", end - 4);
+    renamed[key] = bytes.toString();
+  }
+  await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact:{...artifact, formal:renamed}}}), {times:1});
+  await page.reload();
+  await page.locator("#artifact-progress").filter({hasText:"函数声明、调用位置与正文不一致"}).waitFor();
+  assert.ok(await page.locator("#artifact-result").isHidden());
   // Keep the byte positions and the two projections in agreement while
   // feeding the wrong loop variable back to the image register.
   for (const key of ["text", "reading"]) {
@@ -2277,6 +2366,22 @@ test("local references reveal scoped declarations without changing either projec
   const quoted = await point("x4", 2);
   await page.mouse.move(quoted.x, quoted.y);
   await page.waitForTimeout(250);
+  assert.ok(await card.isHidden());
+  // An unsupported binder has no declaration link. F2 should still
+  // explain the selected identifier, never the first unrelated token.
+  const unsupported = 'let x1 = 0;\nfor x2 in 0..<3 {\n  x2\n}';
+  await code.evaluate((el, value) => { el.textContent = value; }, unsupported);
+  await inspectToken(page, code, "x2", unsupported.lastIndexOf("x2"));
+  assert.equal(await page.locator("#term-signature").textContent(), "x2");
+  assert.ok(await jump.isHidden());
+  await page.keyboard.press("Escape");
+  await code.evaluate(el => {
+    el.textContent = 'let x4 = ascii"x4";';
+    el.focus();
+    const i = el.textContent.lastIndexOf("x4");
+    getSelection().setBaseAndExtent(el.firstChild, i, el.firstChild, i + 2);
+  });
+  await page.keyboard.press("F2");
   assert.ok(await card.isHidden());
   assert.deepEqual(errors, []);
 });

@@ -28,18 +28,22 @@ export function revealText(code, rect, center = false) {
     code.scrollLeft += Math.min(left - 8, Math.max(0, right - code.clientWidth + 8));
 }
 
+// Positions here are DOM UTF-16 offsets, never certificate byte offsets.
+function textOffset(code, range) {
+  const prefix = new Range();
+  prefix.selectNodeContents(code);
+  prefix.setEnd(range.startContainer, range.startOffset);
+  return prefix.toString().length;
+}
+
 // Resolve one name in the displayed projection on demand. A binder takes
 // effect only after the semicolon ending its initializer. Nested arms can
 // reuse the same number, even in the right-hand side of a new binding.
-// Positions here are DOM UTF-16 offsets, never certificate byte offsets.
 function localBinding(code, hit, excerpt) {
   const name = hit.range.toString();
   if (!/^x(?:0|[1-9]\d*)$/.test(name)) return;
-  const prefix = new Range();
-  prefix.selectNodeContents(code);
-  prefix.setEnd(hit.range.startContainer, hit.range.startOffset);
   const text = code.textContent;
-  const at = prefix.toString().length;
+  const at = textOffset(code, hit.range);
   const info = bindingAt(text, name, at);
   if (info) return {...info, origin: hit.range};
   // A section may start inside a larger binding. Resolve in the same
@@ -88,10 +92,7 @@ function sectionLines(excerpt, text) {
 function callArguments(code, range, excerpt, resolve) {
   if (!resolve) return;
   const name = range.toString();
-  const before = new Range();
-  before.selectNodeContents(code);
-  before.setEnd(range.startContainer, range.startOffset);
-  const offset = before.toString().length, text = code.textContent;
+  const offset = textOffset(code, range), text = code.textContent;
   let source = text, at = offset;
   if (excerpt) {
     const {lines} = excerpt.lines ??= sectionLines(excerpt, text);
@@ -103,7 +104,7 @@ function callArguments(code, range, excerpt, resolve) {
   const call = resolve(name, source, at);
   if (!call || !text.startsWith(call.raw, offset)) return;
   const links = [], seen = new Set();
-  for (const match of call.raw.slice(call.first).matchAll(/\bx\d+\b/g)) {
+  for (const match of call.raw.slice(call.first).matchAll(/\bx(?:0|[1-9]\d*)\b/g)) {
     if (seen.has(match[0])) continue;
     const start = offset + call.first + match.index;
     links.push({name:match[0], start, end:start + match[0].length});
@@ -124,7 +125,7 @@ function initializerLinks(line, offset) {
     const name = hit[0];
     if (name.startsWith('"')) continue;
     if (!name.startsWith("x")) break;
-    if (name.includes("..") || seen.has(name)) continue;
+    if (!/^x(?:0|[1-9]\d*)$/.test(name) || seen.has(name)) continue;
     seen.add(name);
     const start = offset + at + 3 + hit.index;
     links.push({name, start, end:start + name.length});
@@ -356,8 +357,8 @@ export function createTermHelp(code) {
         // itself is still a valid location with a generic language entry.
         const depth = (hit.depth ?? 0) + 1;
         const parent = depth > 16 ? {...hit, parent:null, depth:0} : hit;
-        browse({range, local, entry:local?.entry ?? describeTerm(name),
-          parent, depth:(parent.depth ?? 0) + 1});
+        const entry = local?.entry ?? describeTerm(name);
+        if (entry) browse({range, local, entry, parent, depth:(parent.depth ?? 0) + 1});
       });
     }
   }
@@ -378,7 +379,7 @@ export function createTermHelp(code) {
     $("term-signature").textContent = entry.signature;
     const role = fn && $("section-" + fn)?.dataset.summary;
     $("term-summary").textContent = role ? "语法线索 · " + role : entry.summary;
-    $("term-rule").textContent = entry.rule;
+    $("term-rule").textContent = hit.call?.offset ?? entry.rule;
     $("term-example").textContent = hit.call?.bindings ?? entry.example;
     trace(hit);
     jump.hidden = !hit.openCall && (!hit.local || hit.local.atDefinition);
@@ -439,8 +440,14 @@ export function createTermHelp(code) {
       // Check the lexer boundary as well as the selection. A literal can
       // contain the very same two characters as a short-circuit operator.
       const node = range.startContainer;
+      const selected = range.toString();
+      const variable = /^x\d+$/.test(selected) && code.contains(range.commonAncestorContainer);
+      if (variable) {
+        const local = localBinding(code, {range}, excerpt);
+        if (local) return browse({range: range.cloneRange(), entry: local.entry, local});
+      }
       if (node === range.endContainer && node.nodeType === Node.TEXT_NODE && code.contains(node) &&
-          /^(?:\|\||&&|f\d+)$/.test(range.toString())) {
+          (variable || /^(?:\|\||&&|f\d+)$/.test(selected))) {
         for (const match of node.data.matchAll(lexeme)) {
           if (match.index > range.startOffset) break;
           if (match.index === range.startOffset && match[0] === range.toString())
@@ -448,10 +455,7 @@ export function createTermHelp(code) {
         }
         return;
       }
-      if (code.contains(range.commonAncestorContainer) && /^x\d+$/.test(selection.toString())) {
-        const local = localBinding(code, {range}, excerpt);
-        if (local) return browse({range: range.cloneRange(), entry: local.entry, local});
-      }
+      if (variable) return;
     }
     const focus = document.activeElement;
     if (focus !== code && code.contains(focus)) {
@@ -466,6 +470,21 @@ export function createTermHelp(code) {
     browse(caret && code.contains(caret.node) ? adjacent(caret.node, caret.offset) : adjacent(code, 0));
   }
 
+  // Expanding an excerpt destroys its DOM ranges. Bookmark the bounded
+  // operand trail in that excerpt, including the reference a declaration
+  // can jump back to. Restore it only after returning to the same section.
+  function mapTrail(hit, convert) {
+    if (!hit) return;
+    const range = convert(hit.range);
+    if (!range) return;
+    const local = hit.local && {...hit.local};
+    if (local?.origin) {
+      local.origin = local.origin === hit.range ? range : convert(local.origin);
+      if (!local.origin) return;
+    }
+    return {...hit, range, local, parent:mapTrail(hit.parent, convert)};
+  }
+
   jump.onclick = () => {
     const {local, returning, backTo, openCall} = active;
     if (openCall) {
@@ -478,15 +497,21 @@ export function createTermHelp(code) {
       const {from, to} = backTo.local.external;
       if (!backTo.restore()) return close();
       const range = rangesAt(code, [[from, to]]).next().value;
-      if (range) browse({range, local:backTo.local, entry:backTo.local.entry});
+      const parent = mapTrail(backTo.parent, span => rangesAt(code, [span]).next().value);
+      if (range) browse({range, local:backTo.local, entry:backTo.local.entry, parent, depth:backTo.depth});
       return;
     }
     if (local.external) {
       const {whole, expand} = local.external;
+      const depth = active.depth;
+      const parent = mapTrail(active.parent, range => {
+        const start = textOffset(code, range);
+        return [start, start + range.toString().length];
+      });
       const restore = expand();
       if (!restore) return close();
       const range = rangesAt(code, [[whole.start, whole.end]]).next().value;
-      if (range) browse({range, local:whole, entry:whole.entry, returning:true, backTo:{local, restore}});
+      if (range) browse({range, local:whole, entry:whole.entry, returning:true, backTo:{local, restore, parent, depth}});
       else restore();
       return;
     }

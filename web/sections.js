@@ -65,9 +65,10 @@ function messageOf(body) {
 
 function labelOf(body, message, def) {
   if (message) return "错误消息 · " + message;
+  if (def.wordAddress) return "按索引读 32 字节 · 基址 x" + def.wordAddress.base + "，索引 x" + def.wordAddress.index;
   if (def.replyBuffer) return "保存返回数据 · 空时保留缓冲区，偏移为 " + def.sentinel +
     " · 非空时写入长度和原始字节";
-  if (def.indexed) return "循环更新缓冲区 · 每轮使用上次写入的结果，" +
+  if (def.indexed) return "循环更新缓冲区 · 每轮写回索引和缓冲区，" +
     (def.imageOnly ? "返回缓冲区" : "返回循环变量和缓冲区");
   if (def.copyImage) return "向前复制整字 · 每次 32 字节，返回更新后的缓冲区";
   if (def.copySuffix) return "向前复制整字 · 每次 32 字节，后续操作沿用循环写入的结果";

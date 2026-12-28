@@ -390,6 +390,16 @@ function indexedImage(body, k, imageOnly) {
     lines.at(-2) === "    continue" && lines.at(-1) === "  }";
 }
 
+// Match the complete expression, never an embedded string or a call
+// name. The caller may already have checked a bound, but the helper
+// itself only computes a word offset and reads with right-zero padding.
+function indexedWord(body) {
+  const found = /^unpack_bytes<uint256>\(slice_zero_padded\(x0, \(\(32 \+ \((?:32 \* x([12])|x([12]) \* 32)\)\) \+ x([12])\), 32\)\)$/.exec(body);
+  if (!found) return;
+  const index = Number(found[1] ?? found[2]), base = Number(found[3]);
+  if (base !== index) return {base, index};
+}
+
 // Function bodies are shared, while every use has its own leading
 // payments. Validate the actual call and body in both byte projections.
 function functionsIn(formal, full, visible, prefix, project) {
@@ -466,6 +476,9 @@ function functionsIn(formal, full, visible, prefix, project) {
     }
     index.push({...def, start: at, readingStart: readingAt, header: header.trimEnd(),
       word, reply, replyBuffer, sentinel, wordCopy:copy, copySuffix, copyImage, indexed, imageOnly, checked, buffered,
+      wordAddress:buffered && params.length === 3 && header.endsWith(") -> uint256 {\n  ") &&
+        start === "unpa" && p.readingEnd - p.readingStart < 128
+        ? indexedWord(decoder.decode(visible.subarray(p.readingStart, p.readingEnd))) : undefined,
       inputs:replyBuffer ? 3 : reply ? 2 : params.length,
       unpriced:select && !buffered && !replyBuffer && !checked});
     at = p.end + 4;
@@ -485,7 +498,8 @@ function functionsIn(formal, full, visible, prefix, project) {
         def.word ? literal && (literal[1].startsWith("0x") || Number(literal[1]) < 65536) :
         def.reply ? call === head + "evm.returndatasize(), evm.returndata())" :
         def.replyBuffer ? call === head + "evm.returndatasize(), buffer, evm.returndata())" :
-        (def.buffered ? /^f\d+\(buffer(?:, x\d+)*\)$/ : /^f\d+\(x\d+(?:, x\d+)*\)$/).test(call) &&
+        (def.buffered ? /^f\d+\(buffer(?:, x(?:0|[1-9]\d*))*\)$/ :
+          /^f\d+\(x(?:0|[1-9]\d*)(?:, x(?:0|[1-9]\d*))*\)$/).test(call) &&
           call.split(", ").length === def.inputs;
       requireField(valid && call.startsWith(head) &&
         decoder.decode(full.subarray(use.start, use.start + head.length)) === head, conflict);
@@ -872,6 +886,9 @@ function projection(bytes, locations, start, end) {
   const boundary = i => i === bytes.length || (bytes[i] & 0xc0) !== 0x80;
   const root = {lo: 0, hi: bytes.length, children: []};
   const stack = [root];
+  // Sharing belongs to the document. An active selection can refer to
+  // an unmounted section when the user reapplies a source filter.
+  const sharedSites = new Map();
   const ordered = [...locations].sort((a, b) => a[start] - b[start] || b[end] - a[end]);
   for (const loc of ordered) {
     const lo = loc[start], hi = loc[end];
@@ -882,7 +899,12 @@ function projection(bytes, locations, start, end) {
     requireField(boundary(lo) && boundary(hi), "高级文本位置不是 UTF-8 字符边界。");
     if (parent.loc && parent.lo === lo && parent.hi === hi && parent.loc.role === loc.role &&
         parent.loc.start === loc.start && parent.loc.end === loc.end) {
-      (parent.shared ??= [parent.loc]).push(loc);
+      if (!parent.shared) {
+        parent.shared = [parent.loc];
+        sharedSites.set(parent.loc.id, parent.shared);
+      }
+      parent.shared.push(loc);
+      sharedSites.set(loc.id, parent.shared);
       continue;
     }
     const child = {lo, hi, loc, children: []};
@@ -900,7 +922,7 @@ function projection(bytes, locations, start, end) {
     }
     return {count, firstEnd: first < 0 ? end : start + first, lastStart: start + last + 1};
   }
-  return {root, slice, boundary, lines, bytes};
+  return {root, slice, boundary, lines, bytes, sharedSites};
 }
 
 // One anchor for each observed use of the original argument word.
@@ -1534,7 +1556,16 @@ function callAt(model, full, name, source, unit) {
   const params = def.header.slice("fn ".length + first, def.header.indexOf(")")).split(", ");
   if (args.length !== params.length) return;
   const roles = def.wordCopy ? ["", "源偏移", "目标偏移", "字节数"] : [];
-  return {raw, first:first + raw.length - read.length, paid:raw !== read,
+  let offset;
+  if (def.wordAddress) {
+    const {base, index} = def.wordAddress;
+    roles[0] = "缓冲区";
+    roles[base] = "基址";
+    roles[index] = "索引";
+    offset = "在 " + args[0] + " 中从 " + args[base] + " + 32 + 32 × " + args[index] +
+      " 处按大端读取 32 字节。偏移按 256 位无符号整数计算，末尾不足时右侧补零。";
+  }
+  return {raw, first:first + raw.length - read.length, paid:raw !== read, offset,
     bindings:params.map((param, i) => param + " ← " + args[i] + (roles[i] ? " · " + roles[i] : "")).join("\n")};
 }
 
@@ -1549,7 +1580,6 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
   let selection = new Set();
   const selectedNodes = new Set();
   const nodeElements = new Map();
-  const sharedSites = new Map();
   const totalPages = Math.max(1, Math.ceil(sites.length / perPage));
   const status = $("formal-status");
   status.dataset.accepted = String(certified);
@@ -1687,8 +1717,11 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
 
   function currentEdges() {
     if (!active) return [];
-    if (active.loc) return (sharedSites.get(active.loc.id) || [active.loc])
-      .flatMap(loc => loc.origins.map(o => ({loc, o})));
+    if (active.loc) {
+      const view = expanded || active.loc.role === "resource" ? model.full : model.reading;
+      const sites = view.sharedSites.get(active.loc.id) ?? [active.loc];
+      return sites.flatMap(loc => loc.origins.map(o => ({loc, o})));
+    }
     // inspectArtifact checked every hirIndex against its instruction PC.
     const edges = byPC.get(active.site.pc);
     return (edges ?? []).filter(({o}) => active.mode !== "byte" ||
@@ -1818,7 +1851,6 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
     expanded = full;
     formalPane.replaceChildren();
     nodeElements.clear();
-    sharedSites.clear();
     selectedNodes.clear();
     const diagnostic = $("formal-error");
     diagnostic.replaceChildren();
@@ -1843,10 +1875,7 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
       if (child) {
         const item = occurrence(child.loc);
         if (child.shared) {
-          for (const loc of child.shared) {
-            nodeElements.set(loc.id, item);
-            sharedSites.set(loc.id, child.shared);
-          }
+          for (const loc of child.shared) nodeElements.set(loc.id, item);
           item.setAttribute("aria-description", "共用表达式，关联 " + child.shared.length + " 个指令位置");
         }
         frame.parent.append(slice(frame.previous, child.lo), item);
