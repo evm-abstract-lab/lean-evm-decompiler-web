@@ -2783,6 +2783,48 @@ test("both error frames validate exact role and gas anchors before revealing a c
   }
 });
 
+test("conditional gas links return to the retained comparison in both projections",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport:{width:360, height:780}});
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  const src = "0x5f3560203581818181106100135790610014565b5b8061001d575f80fd5b9190929081811061002e579061002f565b5b60005260205260405260605260805ff3";
+  const api = origin + "/api/artifact";
+  const code = page.locator("#formal-code");
+  const response = page.waitForResponse(api);
+  await page.goto(origin + "/decompiler?source=" + src);
+  const {artifact} = await (await response).json();
+  await code.waitFor();
+  const {text, reading} = artifact.formal;
+  assert.equal(await code.textContent(), reading);
+  assert.equal(reading.split("if (x1 < x0)").length, 2);
+  const bit = page.locator("#occurrence-links .choice-link");
+  for (const [pc, word, cost, when] of [[46, "branch(x4, 1, 0)", 1, "真"], [45, "branch(x4, 0, 8)", 8, "假"]]) {
+    if (!await page.locator("#source-panel").isVisible()) await page.locator("#toggle-source").click();
+    await page.locator('[data-hir-index="' + pc + '"]').click();
+    assert.equal(await code.textContent(), text);
+    assert.equal(await code.locator(".role-resource.linked").textContent(), word);
+    assert.equal(await bit.textContent(), "x4 为" + when + "时扣 " + cost + " gas · 查看判断");
+    await bit.click();
+    assert.ok((await code.locator(".linked").allTextContents()).includes("(x1 < x0)"));
+    assert.match(await page.locator("#selection-info").textContent(), /31\.statement/);
+    await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), reading);
+    assert.ok((await code.locator(".linked").allTextContents()).includes("(x1 < x0)"));
+  }
+  for (const invalid of ["branch(x5, 1, 0)", "branch(x4, 2, 0)", "branch(x4, 0, 1)", "branch(x4, 1, 1)"]) {
+    const edited = {...artifact, formal:{...artifact.formal, text:text.replace("branch(x4, 1, 0)", invalid)}};
+    await page.route(api, route => route.fulfill({json: {analysisMs:1, artifact:edited}}), {times:1});
+    await page.goto(origin + "/decompiler?source=" + src);
+    await page.locator("#artifact-progress").filter({hasText:/资源检查点|高级语言正文|条件费用/}).waitFor({timeout:watchdog(5000)});
+    assert.ok(await page.locator("#artifact-result").isHidden());
+  }
+  assert.deepEqual(errors, []);
+});
+
 test("array fields keep their element indices and offsets in both projections",
     {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
@@ -3483,6 +3525,68 @@ test("large dispatchers open the first transfer without skipping entry checks",
   assert.deepEqual(errors, []);
 });
 
+test("zero tests share the exact operand destination and keep foreign checks out",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport:{width:360, height:780}});
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  const prefix = "0x5f3560e01c6312345678146011575f80fd5b600435";
+  const api = origin + "/api/artifact";
+  const rows = page.locator("#abi-rows tr"), code = page.locator("#formal-code");
+  const selected = () => code.evaluate(() => CSS.highlights.get("abi-target").values().next().value.toString());
+  async function load(source) {
+    const reply = page.waitForResponse(api);
+    await page.goto(origin + "/decompiler?source=" + source);
+    const {artifact} = await (await reply).json();
+    await code.waitFor();
+    await page.locator("#toggle-abi").click();
+    return artifact;
+  }
+  // A single surviving unsigned comparison also isolates zero. It
+  // should offer one destination in both views. Moving the endpoint
+  // from 1 to 2 must invalidate a stale zero role on the same operator.
+  const check = await load(prefix + "8060019010156021575f80fd5b5f5500");
+  const checks = check.layouts[0].params[0].uses;
+  const boundary = checks.find(u => u.role === "zero");
+  const order = checks.find(u => u.role === "unsigned");
+  assert.equal(boundary.operation, ">=");
+  assert.deepEqual({...boundary, role:"unsigned"}, order);
+  const testLink = rows.first().getByRole("button", {name:/无符号零值判断/});
+  assert.equal(await rows.first().locator(".abi-uses button").count(), 2);
+  await testLink.click();
+  assert.equal(await selected(), "(x2 >= 1)");
+  await page.locator("#toggle-gas").click();
+  assert.equal(await selected(), Buffer.from(check.formal.text).subarray(boundary.start, boundary.end).toString());
+  const two = await load(prefix + "8060029010156021575f80fd5b5f5500");
+  const otherUses = two.layouts[0].params[0].uses;
+  two.layouts[0].params[0].candidate = "uint256"; // Missing byUse marker.
+  assert.ok(!otherUses.some(u => u.role === "zero"));
+  otherUses.push({...otherUses.find(u => u.role === "unsigned"), role:"zero"});
+  await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact:two}}), {times:1});
+  await load(two.source);
+  assert.match(await rows.first().textContent(), /unknown/);
+  assert.equal(await testLink.count(), 0);
+  await rows.first().getByRole("button", {name:/无符号运算/}).click();
+  assert.equal(await selected(), "(x2 >= 2)");
+  // Even intact projections of a real check can refer to a different
+  // argument. Reject its use as zero evidence for the first head.
+  const foreign = await load(prefix + "5f5560243560019010156025575f80fd5b00");
+  const [firstWord, secondWord] = foreign.layouts[0].params;
+  const later = secondWord.uses.find(u => u.role === "unsigned");
+  firstWord.uses.push({...later, role:"zero"});
+  await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact:foreign}}), {times:1});
+  await load(foreign.source);
+  assert.equal(await testLink.count(), 0);
+  await rows.nth(1).getByRole("button", {name:/无符号运算/}).click();
+  assert.equal(await selected(), "(abi.head(1) >= 1)");
+
+  assert.ok(await page.locator("#abi-layouts").evaluate(el => el.scrollWidth <= el.clientWidth));
+  assert.deepEqual(errors, []);
+});
+
 test("dynamic element fields and conditional head reads navigate their own spans",
     {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
@@ -3585,6 +3689,9 @@ test("dynamic element fields and conditional head reads navigate their own spans
   for (const [guard, term, limit] of [
     ["600160601b81106022", "(x2 < (1 << 96))", "2^96"],
     ["600160601b8181116023", "((1 << 96) > abi.head(0))", "2^96"],
+    ["608060f81b8111156023", "(x2 <= (128 << 248))", "0x8" + "0".repeat(62) + "1"],
+    ["638000000060601b8181116026", "((0x80000000 << 96) > abi.head(0))", "2^127"],
+    ["600560601b81106022", "(x2 < (5 << 96))", "0x5" + "0".repeat(24)],
     ["6001198111156021", "(x2 <= evm.not(1))", "0x" + "f".repeat(64)]
   ]) {
     const sample = await load(prefix + guard + "575f5ffd5b6020025f5260205ff3");

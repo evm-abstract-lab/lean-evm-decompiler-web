@@ -136,7 +136,7 @@ function inspectArtifact(a, expected) {
   requireField(nextPC === inputSize, "反汇编没有覆盖完整源字节。");
   const formal = a.formal;
   const model = {a, sites, hir, pcIndex, byPC: new Map(),
-    occurrences: new Map(), resources: []};
+    occurrences: new Map(), resources: [], choiceLinks: new Map()};
   if (formal?.status === "hir-only") {
     requireField((formal.pc === null || nat(formal.pc)) && typeof formal.reason === "string" &&
       Array.isArray(a.mapping) && a.mapping.length === 0 &&
@@ -211,6 +211,15 @@ function inspectArtifact(a, expected) {
         (!previous || previous.step < loc.step) && inOrder(loc) &&
         loc.origins.length === 1 && loc.origins[0].pc === r.pc && loc.origins[0].kind === "gas-checkpoint",
         "资源检查点与证书行不一致。");
+      if (charge.choice) {
+        const {bit, yes, count} = charge.choice;
+        const step = loc.step - count;
+        const test = model.occurrences.get(step + ".statement");
+        const jump = model.occurrences.get(step + ".resource");
+        requireField(test && jump && cert.rows[step]?.opcode === 0x57 &&
+          jump.readingStart === loc.readingStart, "条件费用与原先的跳转不一致。");
+        model.choiceLinks.set(loc.id, {test, bit, yes, cost:r.gas});
+      }
       previous = loc;
     }
   } else {
@@ -252,7 +261,7 @@ function dispatchIntro({regions, full, reading}, start, project) {
 
 // Separate a physical entry from its incoming label. The same byte
 // offset can have several checked entry layouts in the dispatch loop.
-function regionsIn({a, full, reading, occurrences}, project) {
+function regionsIn({a, full, reading, occurrences, functions, resources}, project) {
   const cert = a.formal.certificate, regions = cert.regions;
   if (regions === undefined) return [];
   const conflict = "共享分支的标签、跳转或目标位置与正文不一致。";
@@ -290,7 +299,18 @@ function regionsIn({a, full, reading, occurrences}, project) {
   }
   // Routes.menu? sorts the retained labels. Sharing or inlining a body
   // can leave gaps. Match the actual entry statement and both spans.
+  // Earlier packets serialized a transfer once per use of an
+  // outlined helper. A repeated location is valid only if every
+  // occurrence has a separate JUMP payment at that exact arm.
+  function counted(site, jumps) {
+    const helper = functions.find(f => f.body.start <= site.start && site.end <= f.body.end);
+    if (!helper || jumps !== helper.calls.length) return false;
+    return resources.filter(p => p.end + 2 === site.start &&
+      p.readingStart === site.readingStart && p.readingEnd === site.readingEnd &&
+      cert.rows[p.step].opcode === 0x56 && full.slice(p.start, site.start) === "8) ").length === jumps;
+  }
   let previous = 0, previousTag = -1;
+  const output = [];
   for (const r of regions) {
     const row = cert.rows[r?.step], p = r?.body;
     const entry = occurrences.get(r?.step + ".statement");
@@ -303,15 +323,35 @@ function regionsIn({a, full, reading, occurrences}, project) {
       Array.isArray(r.jumps) && preserves(r), conflict);
     previousTag = r.tag;
     previous = p.end;
+    const incoming = new Map();
     for (const jump of r.jumps) {
-      requireField(pair(jump) && !seen.has(jump.start), conflict);
+      requireField(pair(jump), conflict);
+      const old = incoming.get(jump.start);
+      if (old) {
+        const p = old.site;
+        requireField(p.end === jump.end && p.readingStart === jump.readingStart &&
+          p.readingEnd === jump.readingEnd, conflict);
+        old.count++;
+        continue;
+      }
+      requireField(!seen.has(jump.start), conflict);
+      incoming.set(jump.start, {site:jump, count:1});
       const prefix = reading.slice(jump.readingStart, Math.min(jump.readingStart + 24, jump.readingEnd));
       const match = /^\(?(\d+)(?:, |$)/.exec(prefix);
       requireField(match && match[1] === String(r.tag), conflict);
       seen.add(jump.start);
     }
+    if (incoming.size === r.jumps.length) output.push(r);
+    else {
+      const jumps = [];
+      for (const {site, count} of incoming.values()) {
+        requireField(count === 1 || counted(site, count), conflict);
+        jumps.push(site);
+      }
+      output.push({...r, jumps});
+    }
   }
-  return regions;
+  return output;
 }
 
 // Match the whole declaration body emitted by Outline.WordLoop. The
@@ -641,6 +681,26 @@ function checkPricePrefix(formal, resources, visibleLength, count) {
 }
 
 const operand = "(?:0|[1-9][0-9]*|x(?:0|[1-9][0-9]*))";
+const branchCharge = /^branch\((x(?:0|[1-9]\d*)), (0|[1-9]\d*), (0|[1-9]\d*)\)$/;
+
+// The saved condition is the third result of the preceding pair.
+// Index binding sites in source order, including x4..x6 shorthand.
+function choiceBits(text) {
+  const names = text.matchAll(/^ *let \(x(\d+)(?:, x\d+, |(\.\.))x(\d+)\) = /gm);
+  let item = names.next(), current;
+  return end => {
+    // An operand of the next tuple can carry the deferred charge.
+    // Its result names do not exist while its RHS is running.
+    const boundary = text.lastIndexOf(";\n", end);
+    while (!item.done && item.value.index < boundary) {
+      const [, first, range, last] = item.value;
+      current = !range || Number(last) === Number(first) + 2 ? "x" + last : undefined;
+      item = names.next();
+    }
+    return current;
+  };
+}
+
 const exponentCharge = new RegExp("^exponent\\(10, (" + operand + ")\\)$");
 const hashCharge = new RegExp("^memory\\(30, (" + operand + "), (" + operand + "), 6\\)$");
 const copyCharge = new RegExp("^(reply_range|ranges)\\(3, (" + operand + "), (" + operand + "), (" + operand + "), 3\\)$");
@@ -664,7 +724,12 @@ function structuredCharge(row, fee) {
     return row.width === 1 && row.gas === 3 && !!match &&
       match[1] === (row.opcode === 0x3e ? "reply_range" : "ranges") && match.slice(2).every(word);
   }
-  if (![0x37, 0x39, 0x51, 0x52, 0x53].includes(row.opcode)) return fee === String(row.gas);
+  if (![0x37, 0x39, 0x51, 0x52, 0x53].includes(row.opcode)) {
+    if (fee === String(row.gas)) return true;
+    const paid = branchCharge.exec(fee);
+    return !!paid && row.gas > 0 && ((paid[2] === String(row.gas) && paid[3] === "0") ||
+      (paid[3] === String(row.gas) && paid[2] === "0"));
+  }
   const match = memoryCharge.exec(fee);
   if (!match || row.width !== 1 || row.gas !== 3 || !word(match[1])) return false;
   return row.opcode === 0x37 || row.opcode === 0x39 ? word(match[2]) && match[3] === "3" :
@@ -794,7 +859,7 @@ function checkMeteredProjection(formal, body, prefix, requireMeter, visible) {
   const text = formal.text.slice(prefix.length);
   const cuts = [];
   let cursor = 0, byte = prefix.length, hidden = 0;
-  const payment = "(?:[0-9]+|exponent\\([0-9]+, " + operand + "\\)|memory\\([0-9]+, " +
+  const payment = "(?:[0-9]+|branch\\(x[0-9]+, [0-9]+, [0-9]+\\)|exponent\\([0-9]+, " + operand + "\\)|memory\\([0-9]+, " +
     operand + ", " + operand + ", [0-9]+\\)|(?:ranges|reply_range|account_range)\\([0-9]+, " +
     operand + ", " + operand + ", " + operand + ", [0-9]+\\))";
   const meter = "@gas\\(" + payment + "(?:, " + payment + ")*\\) ";
@@ -855,6 +920,7 @@ function checkMeteredProjection(formal, body, prefix, requireMeter, visible) {
   }), "正式文本与阅读位置不一致。");
   const charges = new Map();
   const prices = new RegExp(payment, "g");
+  let bits;
   let i = 0;
   for (const cut of cuts) {
     const at = cut.end - prefix.length - cut.hidden;
@@ -869,11 +935,31 @@ function checkMeteredProjection(formal, body, prefix, requireMeter, visible) {
     // Keep a single cut for body coordinates, but index each price in it.
     // The same grammar recognizes the outer list and each complete item,
     // so commas inside a dynamic charge cannot separate source steps.
+    const hasChoice = cut.fee.includes("branch(");
+    const bit = hasChoice ? (bits ??= choiceBits(text))(cut.start - prefix.length) : undefined;
+    let arm = 0, count = 0, prior;
+    // The two arm schedules are adjacent. The paid side changes once,
+    // after the last charge of the true arm.
     for (const match of cut.fee.matchAll(prices)) {
       const start = cut.start + 5 + match.index;
       const fee = match[0];
-      charges.set(start, {end: start + fee.length, fee, readingStart: cut.readingStart});
+      const info = {end: start + fee.length, fee, readingStart: cut.readingStart};
+      const choice = hasChoice && branchCharge.exec(fee);
+      if (choice) {
+        requireField(choice[1] === bit && (choice[2] === "0") !== (choice[3] === "0") &&
+          (arm || prior === "10"), conflict);
+        const yes = choice[3] === "0";
+        requireField(yes ? arm < 2 : arm === 1 || arm === 2, conflict);
+        arm = yes ? 1 : 2;
+        info.choice = {bit, yes, count:++count};
+      } else if (arm) {
+        requireField(arm !== 1, conflict);
+        arm = 3;
+      }
+      charges.set(start, info);
+      prior = fee;
     }
+    requireField(!hasChoice || arm >= 2, conflict);
   }
   return {project: position => expand(strip(position)), charges};
 }
@@ -931,7 +1017,7 @@ const operandUses = {
   signed: ["有符号运算", "evm.slt", "evm.sgt", "evm.sdiv", "evm.smod"],
   unsigned: ["无符号运算", "<", ">", "<=", ">=", "/", "%"],
   arithmetic: ["算术", "+", "-", "*"],
-  zero: ["与零比较", "==", "!="],
+  zero: ["与零比较", "==", "!=", "<", ">", "<=", ">="],
   modular: ["模运算", "evm.addmod", "evm.mulmod"],
   stored: ["存储写入值", "evm.sstore", "evm.tstore"],
   gas: ["调用 gas", "evm.call_into", "evm.callcode_into", "evm.delegatecall_into", "evm.staticcall_into"],
@@ -1030,12 +1116,32 @@ function inferredLayouts({a, full, reading}, project) {
       term.startsWith("(" + word + " " + b.operation + " ");
     const literal = x => x < 65536n ? String(x) : "0x" + x.toString(16);
     if (matches(literal(k)) || matches("evm.not(" + literal(BigInt.asUintN(256, ~k)) + ")")) return b;
-    if (k > 0n && (k & (k - 1n)) === 0n && matches("(1 << " + (k.toString(2).length - 1) + ")")) return b;
+    // A shifted literal can retain several significant bytes. Extract
+    // just the edge operand, then require its complete spelling at the
+    // outer comparison. Bound both inputs before doing BigInt arithmetic.
+    const operand = b.wordFirst ? term.slice(term.lastIndexOf("("), -1) :
+      term.slice(1, term.indexOf(")") + 1);
+    const shift = /^\((0x[0-9a-f]{1,64}|\d{1,5}) << (0|[1-9]\d{0,2})\)$/.exec(operand);
+    if (!shift || !matches(operand)) return;
+    const value = BigInt(shift[1]), bits = BigInt(shift[2]);
+    if (shift[1] === literal(value) && bits < 256n && BigInt.asUintN(256, value << bits) === k) return b;
   }
-  const againstZero = u => {
+  const againstZero = (u, word) => {
     const term = reading.slice(u.readingStart, u.readingEnd);
-    // A single-arm guard can invert == into != in the reading.
-    if (u.role === "zero") return /^\(0 [!=]= | [!=]= 0\)$/.test(term);
+    // Each pair is closed under the guard inversion allowed by
+    // displayedOperation. Only an outer comparison can isolate zero.
+    if (u.role === "zero") {
+      // When the original load is still visible, check the word too.
+      // A matching comparator on another argument is insufficient.
+      const direct = /^\(abi\.head\((\d+)\) (?:[<>]=?|[!=]=) [01]\)$/.exec(term) ||
+        /^\([01] (?:[<>]=?|[!=]=) abi\.head\((\d+)\)\)$/.exec(term);
+      if (direct && direct[1] !== String(word)) return false;
+      if (u.operation === "<" || u.operation === ">=")
+        return /^\(0 (?:<|>=) | (?:<|>=) 1\)$/.test(term);
+      if (u.operation === ">" || u.operation === "<=")
+        return /^\(1 (?:>|<=) | (?:>|<=) 0\)$/.test(term);
+      return /^\(0 [!=]= | [!=]= 0\)$/.test(term);
+    }
     return ["evm.sgt", "evm.slt"].includes(u.operation) &&
       (term.startsWith(u.operation + "(0, ") || (term.startsWith(u.operation + "(") && term.endsWith(", 0)")));
   };
@@ -1046,7 +1152,7 @@ function inferredLayouts({a, full, reading}, project) {
     if (candidate === "int256")
       return uses.every(u => ["zero", "signed"].includes(u.role)) &&
         uses.some(u => u.role === "signed" && againstZero(u) &&
-          uses.some(v => v.role === "zero" && different(u, v)));
+          uses.some(v => v.role === "zero" && ["==", "!="].includes(v.operation) && different(u, v)));
     if (candidate !== "uint256" || uses.some(u => ["signed", "account", "slot"].includes(u.role)))
       return false;
     return uses.some(u => uses.some(v => different(u, v) && (
@@ -1066,6 +1172,10 @@ function inferredLayouts({a, full, reading}, project) {
       p = {...p, bits:null, candidate:p.kind === "array" ? "unknown[]" : "unknown",
         evidence:p.evidence.filter(e => !stale.has(e))};
     }
+    // A full-word numerical candidate without a width check needs
+    // independent operand evidence and an explicit inference marker.
+    if (p.kind === "word" && p.bits == null && ["int256", "uint256"].includes(p.candidate) &&
+        !p.evidence.includes("byUse")) p = {...p, candidate:"unknown"};
     if (p.uses === undefined && p.upperBound === undefined && !p.evidence.includes("byUse")) return p;
     const uses = [];
     if (Array.isArray(p.uses)) for (const use of p.uses) {
@@ -1076,9 +1186,15 @@ function inferredLayouts({a, full, reading}, project) {
         const visible = displayedOperation(term, use.operation);
         // A loop register can start at zero and change on later trips.
         // Keep a link to the equality, with no zero or type evidence.
-        const comparisonOnly = use.role === "zero" && !againstZero(use);
-        if (visible && (!comparisonOnly || /^\(x\d+ [!=]= x\d+\)$/.test(term)))
-          uses.push({...use, visible, comparisonOnly});
+        const comparisonOnly = use.role === "zero" && !againstZero(use, p.word);
+        if (comparisonOnly) {
+          // Inlining may expose the original load on either side. A
+          // comparison with a different head cannot stand in for it.
+          const head = /^\(x\d+ [!=]= abi\.head\((\d+)\)\)$/.exec(term) ||
+            /^\(abi\.head\((\d+)\) [!=]= x\d+\)$/.exec(term);
+          if (head ? head[1] !== String(p.word) : !/^\(x\d+ [!=]= x\d+\)$/.test(term)) continue;
+        }
+        if (visible) uses.push({...use, visible, comparisonOnly});
       }
     }
     const upperBound = checkedBound(p.upperBound);
@@ -1413,7 +1529,13 @@ function mountLayouts(model, elements, isFull, termHelp, signal, sections) {
       if (p.uses?.length) {
         const uses = element("small", "abi-uses", "原值用于");
         for (const use of p.uses) {
-          const label = use.comparisonOnly ? "变量间比较" : operandUses[use.role][0];
+          // A comparison can be the only witness for both roles.
+          // Leave both in the metadata and show a single destination.
+          if (use.role === "unsigned" && p.uses.some(u => u.role === "zero" &&
+              u.start === use.start && u.end === use.end &&
+              u.readingStart === use.readingStart && u.readingEnd === use.readingEnd)) continue;
+          const orderTest = use.role === "zero" && ["<", ">", "<=", ">="].includes(use.visible);
+          const label = use.comparisonOnly ? "变量间比较" : orderTest ? "无符号零值判断" : operandUses[use.role][0];
           uses.append(readLink(use, label, "定位 " + use.visible + " 的参数用法"));
         }
         evidence.append(uses);
@@ -1765,6 +1887,14 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
         const label = roles[loc.role] + " · " + id + " · 正式文件 " + range(loc.start, loc.end);
         reverseLinks.append(button(label, "link-chip back-link", () => forward(loc)));
       }
+    }
+    const choices = new Set();
+    for (const id of ids) {
+      const link = model.choiceLinks.get(id);
+      if (!link || choices.has(link.test.id)) continue;
+      choices.add(link.test.id);
+      const label = link.bit + (link.yes ? " 为真时" : " 为假时") + "扣 " + link.cost + " gas · 查看判断";
+      reverseLinks.append(button(label, "link-chip choice-link", () => forward(link.test)));
     }
     const subject = active.loc ? roles[active.loc.role] + " " + active.loc.id :
       (active.mode === "byte" ? "字节 " + active.offset + " · " :
