@@ -864,7 +864,7 @@ export function mountSections(model, code, actions, signal, restore) {
           if (body.start <= item.start && item.end <= body.end) return show(part);
         }
       }
-      show((regions.length && containing(item)) || entire);
+      show(((followHelper || regions.length) && containing(item)) || entire);
     },
     rename(selector, hint) {
       const part = entries.get(selector);

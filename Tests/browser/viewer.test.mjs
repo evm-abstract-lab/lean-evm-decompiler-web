@@ -3561,6 +3561,61 @@ test("large dispatchers open the first transfer without skipping entry checks",
   assert.deepEqual(errors, []);
 });
 
+test("loop inputs retain a stable comparison and navigate the first iteration in both views",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport:{width:360,height:820}});
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  const source = "0x5f3560e01c6312345678146011575f80fd5b600435805f52600260205260405f205450803410" +
+    "61002d575f80fd5b5b600a90048061002e575f5260205ff3";
+  const api = origin + "/api/artifact", row = page.locator("#abi-rows tr").first();
+  const selected = () => page.evaluate(() => CSS.highlights.get("abi-target").values().next().value.toString());
+  async function load() {
+    const reply = page.waitForResponse(api);
+    await page.goto(origin + "/decompiler?source=" + source);
+    const {artifact} = await (await reply).json();
+    await page.locator("#formal-code").waitFor();
+    await page.locator("#toggle-abi").click();
+    return artifact;
+  }
+  const artifact = await load();
+  const [p] = artifact.layouts[0].params;
+  const [,stable,first] = p.uses;
+  assert.equal(stable.role, first.role);
+  assert.equal(await row.locator("code").first().textContent(), "uint256");
+  for (const [button, target, expected] of [
+    [/^无符号运算/, stable, "(evm.callvalue() < x2)"],
+    [/循环初值/, first.loopInput, "x2"],
+    [/首轮无符号运算/, first, "(x7 / 10)"]
+  ]) {
+    await row.getByRole("button", {name:button}).click();
+    assert.equal(await selected(), expected);
+    await page.locator("#toggle-gas").click();
+    assert.equal(await selected(), Buffer.from(artifact.formal.text).subarray(target.start, target.end).toString());
+    await page.locator("#toggle-gas").click();
+    assert.equal(await selected(), expected);
+  }
+  // The same argument occurs in the earlier order comparison. That
+  // occurrence is outside the initializer, even with both spans intact.
+  const input = first.loopInput;
+  const f = artifact.formal.text.indexOf("x2", stable.start);
+  const r = artifact.formal.reading.indexOf("x2", stable.readingStart);
+  assert.ok(f < stable.end && r < stable.readingEnd && f >= stable.start && r >= stable.readingStart);
+  for (const stale of [{...input, readingStart:input.readingEnd},
+      {start:f, end:f+2, readingStart:r, readingEnd:r+2}]) {
+    first.loopInput = stale;
+    await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact}}), {times:1});
+    await load();
+    assert.equal(await row.locator("code").first().textContent(), "unknown");
+    assert.equal(await row.getByRole("button", {name:/首轮|循环初值/}).count(), 0);
+    assert.equal(await row.getByRole("button", {name:/^无符号运算/}).count(), 1);
+  }
+  assert.deepEqual(errors, []);
+});
+
 test("zero tests share the exact operand destination and keep foreign checks out",
     {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");

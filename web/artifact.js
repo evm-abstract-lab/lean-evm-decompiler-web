@@ -1011,7 +1011,7 @@ function projection(bytes, locations, start, end) {
   return {root, slice, boundary, lines, bytes, sharedSites};
 }
 
-// One anchor for each observed use of the original argument word.
+// A first-iteration operand can supplement a stable use of the same kind.
 // These labels describe operands, independent of ABI type suggestions.
 const operandUses = {
   signed: ["有符号运算", "evm.slt", "evm.sgt", "evm.sdiv", "evm.smod"],
@@ -1162,6 +1162,19 @@ function inferredLayouts({a, full, reading}, project) {
       (u.role === "value" && ["arithmetic", "zero"].includes(v.role))
     )));
   }
+  function initialOperand(input, word) {
+    if (!corresponding(input)) return false;
+    const value = reading.slice(input.readingStart, input.readingEnd);
+    if (!/^x\d+$/.test(value) && value !== "abi.head(" + word + ")") return false;
+    // A different occurrence of the same name, including its declaration
+    // on the left of the assignment, is not the loop's incoming value.
+    const start = reading.bytes.subarray(0, input.readingStart).lastIndexOf(10) + 1;
+    const prefix = reading.slice(start, input.readingStart).trimStart();
+    const end = reading.bytes[input.readingEnd];
+    return prefix.startsWith("mut ") && prefix.includes(" = ") &&
+      (prefix.endsWith(" = ") || prefix.endsWith(" = (") || prefix.endsWith(", ")) &&
+      (end === 41 || end === 44 || end === 59);
+  }
   function withUses(p) {
     // A paid byte count is bounded only in the corresponding entry
     // profile. Stale copies must not supply a type in a different one.
@@ -1181,7 +1194,15 @@ function inferredLayouts({a, full, reading}, project) {
     if (Array.isArray(p.uses)) for (const use of p.uses) {
       if (use && typeof use.role === "string" && Object.hasOwn(operandUses, use.role) &&
           operandUses[use.role].indexOf(use.operation) > 0 && corresponding(use) &&
-          !uses.some(other => other.role === use.role)) {
+          !uses.some(other => other.role === use.role && !!other.loopInput === !!use.loopInput)) {
+        // A changing register witnesses the argument only on entry. A
+        // separate, stable site must support its numeric interpretation.
+        if (Object.hasOwn(use, "loopInput")) {
+          const input = use.loopInput;
+          if (p.candidate !== "uint256" || !p.evidence.includes("byUse") ||
+              !["unsigned", "arithmetic"].includes(use.role) || uses.some(other => other.loopInput) ||
+              !initialOperand(input, p.word) || input.start === use.start || input.readingStart === use.readingStart) continue;
+        }
         const term = reading.slice(use.readingStart, use.readingEnd);
         const visible = displayedOperation(term, use.operation);
         // A loop register can start at zero and change on later trips.
@@ -1417,10 +1438,10 @@ function mountLayouts(model, elements, isFull, termHelp, signal, sections) {
     CSS.highlights?.delete("abi-target");
   }
 
-  function locate(item, button, navigate = true) {
+  function locate(item, button, navigate = true, scoped = false) {
     termHelp.close();
     clear();
-    sections?.reveal(item);
+    sections?.reveal(item, scoped);
     button.setAttribute("aria-current", "true");
     const view = sections?.view || (isFull() ? model.full : model.reading);
     const target = isFull() ? layoutRange(view, code, elements, item.start, item.end) :
@@ -1432,8 +1453,8 @@ function mountLayouts(model, elements, isFull, termHelp, signal, sections) {
     $("formal-panel").scrollIntoView({block: "nearest"});
   }
 
-  function readLink(item, label, title) {
-    const link = button(label + " ↗", "", () => locate(item, link));
+  function readLink(item, label, title, scoped = false) {
+    const link = button(label + " ↗", "", () => locate(item, link, true, scoped));
     link.title = title;
     link.setAttribute("aria-controls", "formal-code");
     return link;
@@ -1531,12 +1552,17 @@ function mountLayouts(model, elements, isFull, termHelp, signal, sections) {
         for (const use of p.uses) {
           // A comparison can be the only witness for both roles.
           // Leave both in the metadata and show a single destination.
-          if (use.role === "unsigned" && p.uses.some(u => u.role === "zero" &&
+          if (!use.loopInput && use.role === "unsigned" && p.uses.some(u => u.role === "zero" &&
               u.start === use.start && u.end === use.end &&
               u.readingStart === use.readingStart && u.readingEnd === use.readingEnd)) continue;
           const orderTest = use.role === "zero" && ["<", ">", "<=", ">="].includes(use.visible);
           const label = use.comparisonOnly ? "变量间比较" : orderTest ? "无符号零值判断" : operandUses[use.role][0];
-          uses.append(readLink(use, label, "定位 " + use.visible + " 的参数用法"));
+          if (use.loopInput) {
+            uses.append(readLink(use.loopInput, "循环初值", "定位进入循环时的输入", true));
+            uses.append(readLink(use, "首轮" + label, "首次进入循环时若执行到此处，操作数来自该参数。后续迭代可以换值。", true));
+          } else {
+            uses.append(readLink(use, label, "定位 " + use.visible + " 的参数用法"));
+          }
         }
         evidence.append(uses);
       }
