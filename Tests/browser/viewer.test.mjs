@@ -1681,6 +1681,41 @@ test("entry links select the checked Router02 and WETH9 excerpts before the firs
     assert.equal(await code.locator('.linked[data-occurrence="' + id + '"]').count(), 1);
     assert.equal(await download("#download-text"), a.formal.text);
     await checkWordAddress("text");
+    if (name === "router02") {
+      // Follow the cost at this call to its own JUMPI, even though other
+      // callers share the same predicate text and the same function.
+      const fee = code.locator(".role-resource").filter({hasText:/^branch\(x\d+, 1, 0\)$/});
+      assert.equal(await fee.count(), 1);
+      const step = Number((await fee.getAttribute("data-occurrence")).split(".")[0]) - 1;
+      const test = a.mapping.find(m => m.id === step + ".statement");
+      const def = a.formal.certificate.functions.find(f => f.body.start <= test.start && test.end <= f.body.end);
+      assert.ok(def && def.calls.length > 1);
+      const predicate = "(cast<address>(x0) < cast<address>(x1))";
+      const target = code.locator(".linked");
+      await fee.click();
+      await page.locator("#occurrence-links .choice-link").click();
+      assert.equal(await page.locator("#section-select").inputValue(), "f" + def.id);
+      assert.equal(await target.textContent(), predicate);
+      const displayed = await target.getAttribute("data-occurrence");
+      const visible = a.mapping.find(m => m.id === displayed);
+      assert.deepEqual([visible.start, visible.end], [test.start, test.end]);
+      assert.ok((await page.locator("#selection-info").textContent()).includes(test.id));
+      const evidence = JSON.parse(await page.locator("#evidence-data").textContent());
+      assert.deepEqual(evidence.certificate, [{step, ...a.formal.certificate.rows[step]}]);
+      await page.locator("#toggle-gas").click();
+      assert.equal(await target.textContent(), predicate);
+      await target.click();
+      const shared = JSON.parse(await page.locator("#evidence-data").textContent());
+      const uses = a.mapping.filter(m => m.role === test.role &&
+        m.readingStart === test.readingStart && m.readingEnd === test.readingEnd);
+      assert.ok(uses.length > 1);
+      assert.deepEqual(new Set(shared.certificate.map(row => row.step)), new Set(uses.map(m => m.step)));
+      await page.locator("#section-back").click();
+      assert.equal(await page.locator("#section-select").inputValue(), "arm-" + index);
+      assert.equal(await code.textContent(), reading);
+      assert.equal(page.url(), url);
+      await page.locator("#toggle-gas").click();
+    }
     if (name === "weth9") {
       await writes(transfer);
       // The very same JUMPI has a charge here and a visible guard

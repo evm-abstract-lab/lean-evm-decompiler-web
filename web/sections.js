@@ -853,9 +853,17 @@ export function mountSections(model, code, actions, signal, restore) {
         return active === origin;
       };
     },
-    reveal(item) {
+    reveal(item, followHelper = false) {
       const [lo,hi] = location(item);
       if (lo >= view.root.lo && hi <= view.root.hi) return;
+      // A caller can pay for a choice computed inside a shared function.
+      // Use the checked span. Local names can recur in many different arms.
+      if (followHelper) {
+        for (const {part} of helpers.values()) {
+          const body = part.def.body;
+          if (body.start <= item.start && item.end <= body.end) return show(part);
+        }
+      }
       show((regions.length && containing(item)) || entire);
     },
     rename(selector, hint) {

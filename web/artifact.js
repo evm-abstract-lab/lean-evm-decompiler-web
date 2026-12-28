@@ -1841,7 +1841,9 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
     if (!active) return [];
     if (active.loc) {
       const view = expanded || active.loc.role === "resource" ? model.full : model.reading;
-      const sites = view.sharedSites.get(active.loc.id) ?? [active.loc];
+      // A click on a shared expression asks for every use. A cost link
+      // already identifies the exact jump in the caller's certificate.
+      const sites = active.fromChoice ? [active.loc] : view.sharedSites.get(active.loc.id) ?? [active.loc];
       return sites.flatMap(loc => loc.origins.map(o => ({loc, o})));
     }
     // inspectArtifact checked every hirIndex against its instruction PC.
@@ -1894,7 +1896,7 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
       if (!link || choices.has(link.test.id)) continue;
       choices.add(link.test.id);
       const label = link.bit + (link.yes ? " 为真时" : " 为假时") + "扣 " + link.cost + " gas · 查看判断";
-      reverseLinks.append(button(label, "link-chip choice-link", () => forward(link.test)));
+      reverseLinks.append(button(label, "link-chip choice-link", () => forward(link.test, true)));
     }
     const subject = active.loc ? roles[active.loc.role] + " " + active.loc.id :
       (active.mode === "byte" ? "字节 " + active.offset + " · " :
@@ -1913,8 +1915,9 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
     reveal(first);
   }
 
-  function forward(loc) {
-    active = {loc};
+  function forward(loc, fromChoice = false) {
+    if (fromChoice) sections?.reveal(loc, true);
+    active = {loc, fromChoice};
     $("origin-filter").value = "all";
     showSelection();
   }
