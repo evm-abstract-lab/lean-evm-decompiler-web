@@ -189,7 +189,7 @@ function inspectArtifact(a, expected) {
     requireField(cert.rows[7]?.opcode === 0x57 && cert.rows[7].pc === sites[7]?.pc,
       "入口条件与证书行不一致。");
     project = checkMeteredProjection(formal, body, header, true, visible).project;
-    checkFixedPrefix(formal, model.resources, visible.length, 4);
+    checkPricePrefix(formal, model.resources, visible.length, 4);
   } else if (cert.kind === "structured") {
     const prefix = header + '@code(hex"' + a.source.slice(2) + '")\n';
     const metered = checkMeteredProjection(formal, body, prefix, false, visible);
@@ -214,7 +214,7 @@ function inspectArtifact(a, expected) {
       previous = loc;
     }
   } else {
-    const shift = checkFixedPrefix(formal, model.resources, visible.length, cert.rows.length);
+    const shift = checkPricePrefix(formal, model.resources, visible.length, cert.rows.length);
     project = position => position - shift;
     requireField(formal.text.slice(shift) === formal.reading, "高级语言正文与正式文本不一致。");
     requireField(body.every(loc =>
@@ -262,8 +262,16 @@ function regionsIn({a, full, reading, occurrences}, project) {
     project(p.start) === p.readingStart && project(p.end) === p.readingEnd;
   requireField(cert.kind === "structured" && Array.isArray(regions) && regions.length <= cert.rows.length, conflict);
   const seen = new Set();
-  const bank = /^mut \(x0(?:\.\.x(\d+)|, x1)\) = /m.exec(a.formal.reading);
-  const width = bank ? Number(bank[1] ?? 1) : 0;
+  // The codec spells a long register list out when it exceeds the
+  // abbreviation limit. Verify each number before trusting its width.
+  const bank = /^mut \((x0(?:\.\.x(\d+)|(?:, x\d+)+))\) = /m.exec(a.formal.reading);
+  let width = 0;
+  if (bank?.[2]) width = Number(bank[2]);
+  else if (bank) {
+    const names = bank[1].split(", ");
+    requireField(names.length <= 1025 && names.every((name, i) => name === "x" + i), conflict);
+    width = names.length - 1;
+  }
   function preserves(r) {
     if (r.preserved === undefined) return true;
     if (!nat(r.preserved) || !r.preserved || r.preserved > width || width > 1024) return false;
@@ -306,6 +314,82 @@ function regionsIn({a, full, reading, occurrences}, project) {
   return regions;
 }
 
+// Match the whole declaration body emitted by Outline.WordLoop. The
+// source and destination may overlap. The loop reads the current image
+// on each iteration. A fused helper binds all four loop results
+// before running a separately charged suffix.
+const wordCopy = (source, target) => `mut (x4, x5, x6, x11) = (x1, x2, x3, x0);
+  loop -> (uint256, uint256, uint256, bytes) {
+    let (x7..x9) = if (x6 < 32) {
+      break (x4, x5, x6, x11)
+    } else {
+      let x10 = unpack_bytes<uint256>(slice_zero_padded(x11, x4, 32));
+      x11 = overlay(x11, x5, pack_bytes<uint256>(x10));
+      ((${source}), (${target}), (x6 - 32))
+    };
+    set x4..x6 = x7..x9;
+    continue
+  }`;
+
+// Each cursor can be either operand of its own addition. Enumerate
+// just the four emitted forms. The stride and remaining length are fixed.
+const wordCopies = ["32 + x4", "x4 + 32"].flatMap(a =>
+  ["32 + x5", "x5 + 32"].map(b => wordCopy(a, b)));
+const copyPrefixes = wordCopies.map(copy =>
+  "let (x12..x15) = {\n    " + copy.replaceAll("\n", "\n  ") + "\n  };\n  ");
+
+// WordEntry.operand also admits constants and a constant offset
+// added to one live register. Accept only those extra forms here.
+function copyOperand(arg) {
+  if (/^x(?:0|[1-9]\d*)$/.test(arg)) return true;
+  const offset = /^\((\w+) \+ x(?:0|[1-9]\d*)\)$/.exec(arg) ||
+    /^\(x(?:0|[1-9]\d*) \+ (\w+)\)$/.exec(arg);
+  const value = offset ? offset[1] : arg;
+  return /^0x[1-9a-f][0-9a-f]{4,63}$/.test(value) ||
+    (/^(?:0|[1-9]\d{0,4})$/.test(value) && Number(value) < 65536);
+}
+
+// ReplyBuffer.body returns the old image on an empty reply. In the other
+// arm the cursor word, the header and the strict copy refer to distinct
+// versions of the image. Do not label an arbitrary three-argument branch.
+function replySentinel(body, priced) {
+  const empty = /^if \(x0 == 0\) \{\n    \(x0, (0|[1-9]\d{0,4}|0x[1-9a-f][0-9a-f]{4,63}), x1\)/.exec(body);
+  if (!empty || (!empty[1].startsWith("0x") && Number(empty[1]) >= 65536)) return null;
+  if (body !== `if (x0 == 0) {
+    (x0, ${empty[1]}, x1)
+  } else {
+    let x3 = unpack_bytes<uint256>(slice_zero_padded(x1, 64, 32));
+    let x5 = overlay(x1, 64, pack_bytes<uint256>((x3 + abi.dynamic_size(x0))));
+    let x7 = overlay(x5, x3, pack_bytes<uint256>(x0));
+    let x8 = x0;
+    let x10 = overlay(x7, (x3 + 32), slice(x2, 0, x8));
+    (x0, x3, x10)
+  }`) return null;
+  const dynamic = priced.match(/(?:memory|ranges|reply_range|account_range|exponent)\([^)]+\)/g);
+  if (dynamic?.join(";") !== "memory(3, 64, 32, 0);memory(3, 64, 32, 0);" +
+      "memory(3, x3, 32, 0);reply_range(3, x9, 0, x8, 3)") return null;
+  if (!/@inline x4 = @gas\((?:\d+, )*2\) x0;/.test(priced) ||
+      !priced.includes("@inline x6 = @gas(2) x0;") || !priced.includes("let x8 = @gas(2) x0;")) return null;
+  return empty[1];
+}
+
+// The private loop starts with the caller's image and a word seed.
+// Both registers must advance together. Check which registers are
+// returned on break against the return type in the declaration.
+function indexedImage(body, k, imageOnly) {
+  const lines = body.split("\n");
+  const start = "mut (x" + (k + 1) + ", x" + k + ") = (x0, ";
+  const seed = lines[0].slice(start.length, -2);
+  return lines[0].startsWith(start) && lines[0].endsWith(");") &&
+    /^[0-9]/.test(seed) && copyOperand(seed) &&
+    lines[1] === (imageOnly ? "  loop -> bytes {" : "  loop -> (uint256, bytes) {") &&
+    lines[2]?.startsWith("    let (x" + (k + 2) + ", x" + (k + 3) + ") = if ") &&
+    lines.includes(imageOnly ? "      break x" + (k + 1) : "      break (x" + k + ", x" + (k + 1) + ")") &&
+    lines.at(-4) === "    x" + k + " = x" + (k + 2) + ";" &&
+    lines.at(-3) === "    x" + (k + 1) + " = x" + (k + 3) + ";" &&
+    lines.at(-2) === "    continue" && lines.at(-1) === "  }";
+}
+
 // Function bodies are shared, while every use has its own leading
 // payments. Validate the actual call and body in both byte projections.
 function functionsIn(formal, full, visible, prefix, project) {
@@ -332,18 +416,43 @@ function functionsIn(formal, full, visible, prefix, project) {
     const params = ordinary?.[2].split(", ") ?? [];
     const buffered = ordinary?.[3] === "bytes";
     const start = decoder.decode(visible.subarray(p.readingStart, p.readingStart + 4));
-    const select = start.startsWith("if ");
     const linear = start === "let ";
+    const code = (start === "mut " || linear) && decoder.decode(visible.subarray(p.readingStart, p.readingEnd));
+    const standalone = start === "mut " && wordCopies.includes(code);
+    const copySuffix = linear && (code.startsWith("let (x12..x15) = {") || code.includes("\n    loop -> "));
+    const copyImage = copySuffix && header.endsWith(") -> bytes {\n  ");
+    const copy = standalone || copySuffix;
+    const indexed = start === "mut " && !copy;
+    const imageOnly = indexed && header.endsWith(") -> bytes {\n  ");
+    if (indexed) requireField(buffered && params.length <= 7 &&
+      (imageOnly || header.endsWith(") -> (uint256, bytes) {\n  ")) &&
+      indexedImage(code, params.length, imageOnly), conflict);
+    if (copy) {
+      const signature = "fn f" + i + "(x0: bytes, x1: uint256, x2: uint256, x3: uint256) -> ";
+      requireField(header.startsWith(signature) && (standalone
+        ? header === signature + "(uint256, uint256, uint256, bytes) {\n  "
+        : copyImage ? copyPrefixes.some(prefix => code === prefix + "x15")
+        : copyPrefixes.some(prefix => code.startsWith(prefix) && code.length > prefix.length) &&
+          /^\((?:uint256, ){1,6}bytes\) \{\n  $/.test(header.slice(signature.length))), conflict);
+    }
+    const select = start.startsWith("if ");
+    const checked = select && header.endsWith(") -> (uint256, bool) {\n  ") &&
+      decoder.decode(visible.subarray(p.readingStart, p.readingEnd)).includes("(0, false)");
     const reply = header === "fn f" + i + "(x0: uint256, x1: bytes) -> bytes {\n  ";
+    const replyBuffer = header === "fn f" + i +
+      "(x0: uint256, x1: bytes, x2: bytes) -> (uint256, uint256, bytes) {\n  ";
     const word = !select && !linear && header === "fn f" + i + "(x0: uint256) -> bytes {\n  ";
     const typed = ordinary && ordinary[1] === String(i) &&
       params.every((s,n) => s === "x" + n + (buffered && !n ? ": bytes" : ": uint256")) &&
       (buffered || (select && params.length <= 6) || (linear && params.length <= 11));
     requireField(header === decoder.decode(visible.subarray(readingAt, p.readingStart)) &&
-      (word || reply || typed) &&
+      (word || reply || replyBuffer || typed) &&
       !header.slice(0, -3).includes("\n") &&
       decoder.decode(full.subarray(p.end, p.end + 4)) === "\n}\n\n" &&
       decoder.decode(visible.subarray(p.readingEnd, p.readingEnd + 4)) === "\n}\n\n", conflict);
+    const sentinel = replyBuffer ? replySentinel(decoder.decode(visible.subarray(p.readingStart, p.readingEnd)),
+      decoder.decode(full.subarray(p.start, p.end))) : null;
+    requireField(!replyBuffer || (sentinel !== null && def.calls.length >= 3), conflict);
     if (reply) {
       const body = decoder.decode(visible.subarray(p.readingStart, p.readingEnd));
       const priced = decoder.decode(full.subarray(p.start, p.end));
@@ -356,7 +465,9 @@ function functionsIn(formal, full, visible, prefix, project) {
         body === decoder.decode(full.subarray(p.start, p.end)), conflict);
     }
     index.push({...def, start: at, readingStart: readingAt, header: header.trimEnd(),
-      word, reply, buffered, inputs:params.length, unpriced:select && !buffered});
+      word, reply, replyBuffer, sentinel, wordCopy:copy, copySuffix, copyImage, indexed, imageOnly, checked, buffered,
+      inputs:replyBuffer ? 3 : reply ? 2 : params.length,
+      unpriced:select && !buffered && !replyBuffer && !checked});
     at = p.end + 4;
     readingAt = p.readingEnd + 4;
   }
@@ -367,17 +478,32 @@ function functionsIn(formal, full, visible, prefix, project) {
       requireField(pair(use) && use.start >= previous && use.readingStart >= readingAt, conflict);
       const call = decoder.decode(visible.subarray(use.readingStart, use.readingEnd));
       const literal = def.word && /^f\d+\((0|[1-9]\d{0,4}|0x[1-9a-f][0-9a-f]{4,63})\)$/.exec(call);
-      const valid = def.word ? literal && (literal[1].startsWith("0x") || Number(literal[1]) < 65536) :
-        def.reply ? call === "f" + def.id + "(evm.returndatasize(), evm.returndata())" :
+      const head = "f" + def.id + "(";
+      const parts = def.wordCopy && call.slice(head.length, -1).split(", ");
+      const valid = def.wordCopy ? call.endsWith(")") && parts.length === 4 &&
+        parts[0] === "buffer" && parts.slice(1).every(copyOperand) :
+        def.word ? literal && (literal[1].startsWith("0x") || Number(literal[1]) < 65536) :
+        def.reply ? call === head + "evm.returndatasize(), evm.returndata())" :
+        def.replyBuffer ? call === head + "evm.returndatasize(), buffer, evm.returndata())" :
         (def.buffered ? /^f\d+\(buffer(?:, x\d+)*\)$/ : /^f\d+\(x\d+(?:, x\d+)*\)$/).test(call) &&
           call.split(", ").length === def.inputs;
-      const head = "f" + def.id + "(";
       requireField(valid && call.startsWith(head) &&
         decoder.decode(full.subarray(use.start, use.start + head.length)) === head, conflict);
+      if (def.checked) {
+        // The real revert belongs to the caller. The tuple's second
+        // result must control it, including for a nested decoder.
+        const start = visible.lastIndexOf(10, use.readingStart - 1) + 1;
+        const binding = decoder.decode(visible.subarray(start, use.readingStart));
+        const result = /^ *let \((x\d+), (x\d+)\) = $/.exec(binding);
+        const after = visible.indexOf(59, use.readingEnd + 1);
+        requireField(result && result[1] !== result[2] && after > use.readingEnd &&
+          decoder.decode(visible.subarray(use.readingEnd, after)).replace(/\n +/g, " ") ===
+            '; unless ' + result[2] + ' { revert hex"" }', conflict);
+      }
       if (!def.buffered && !def.reply) {
         const original = decoder.decode(full.subarray(use.start, use.end));
-        // The projection check already parses each price. Only a linear
-        // helper may have a price here, right before the first word.
+        // The projection already parses each price. Linear helpers, checked
+        // decoders and reply captures may pay a prefix on their first argument.
         if (original !== call) {
           const args = call.slice(head.length);
           const price = original.slice(head.length, -args.length);
@@ -394,7 +520,10 @@ function functionsIn(formal, full, visible, prefix, project) {
   const main = decoder.decode(visible.subarray(readingAt));
   // Each full invocation has already been checked against its declaration.
   // Visit every unquoted function token and require exactly one anchor.
-  for (const hit of main.matchAll(/"[^"\n]*"|\bf(\d+)\((?:(?:(?:buffer|x\d+)(?:, x\d+)*|evm\.returndatasize\(\), evm\.returndata\(\)|0x[0-9a-f]+|\d+)\))?/g)) {
+  const arg = String.raw`(?:x\d+|0x[0-9a-f]+|\d+|\((?:0x[0-9a-f]+|\d+) \+ x\d+\)|\(x\d+ \+ (?:0x[0-9a-f]+|\d+)\))`;
+  const inputs = String.raw`(?:(?:buffer|${arg})(?:, ${arg})*|evm\.returndatasize\(\), (?:buffer, )?evm\.returndata\(\))`;
+  const token = new RegExp(String.raw`"[^"\n]*"|\bf(\d+)\((?:${inputs}\))?`, "g");
+  for (const hit of main.matchAll(token)) {
     if (!hit[1]) continue;
     pos += encoder.encode(main.slice(unit, hit.index)).length;
     const call = calls[i++];
@@ -437,26 +566,56 @@ function priceOrder(defs) {
   };
 }
 
-// A closed path and the eliminated guard initializer both start with
-// individually mapped charges in a single canonical attribute.
-function checkFixedPrefix(formal, resources, visibleLength, count) {
+// Each linear row records its whole price. A paid range also records
+// the new extent, which changes what the next expansion will cost.
+function closedPrice(row, token, words) {
+  if (token === String(row.gas)) return words;
+  if (row.width !== 1 || token.length > 265) return null;
+  const copy = row.opcode === 0x5e;
+  if (!token.startsWith(copy ? "ranges(" : "memory(") || !token.endsWith(")")) return null;
+  const args = token.slice(7, -1).split(", ");
+  if (args.length !== (copy ? 5 : 4) ||
+      args.some(x => !/^(?:0|[1-9]\d{0,77})$/.test(x) || BigInt(x) >= 2n ** 256n)) return null;
+  const price = args.map(BigInt);
+  const base = price.shift(), rate = price.pop(), length = price.pop();
+  switch (row.opcode) {
+    case 0x51: case 0x52: case 0x53:
+      if (base !== 3n || rate !== 0n || length !== (row.opcode === 0x53 ? 1n : 32n)) return null;
+      break;
+    case 0x20: if (base !== 30n || rate !== 6n) return null; break;
+    case 0x5e: if (base !== 3n || rate !== 3n) return null; break;
+    case 0xf3: case 0xfd: if (base !== 0n || rate !== 0n) return null; break;
+    default: return null;
+  }
+  if (length === 0n) return null;
+  const cost = n => 3n * n + n * n / 512n;
+  const end = (price.reduce((a, b) => a > b ? a : b) + length + 31n) / 32n;
+  const total = base + cost(end) - cost(words) + rate * ((length + 31n) / 32n);
+  return end > words && total === BigInt(row.gas) ? end : null;
+}
+
+// Closed paths and the guard initializer both map each checkpoint
+// to its own token in the canonical attribute.
+function checkPricePrefix(formal, resources, visibleLength, count) {
   const cert = formal.certificate;
   const gasProblem = "资源检查点与证书行不一致。";
   const prefix = fileHeader(cert.profile) + "@gas(";
-  let pos = prefix.length;
+  let pos = prefix.length, words = 0n;
   resources.sort((a, b) => a.step - b.step);
   requireField(formal.text.startsWith(prefix) && resources.length === count && count <= cert.rows.length,
     gasProblem);
   for (const [i, loc] of resources.entries()) {
     const row = cert.rows[i];
-    const cost = String(row.gas);
-    // All punctuation and charges in the attribute use ASCII. Numeric spans
-    // point only at the digits, even when neighbouring costs are identical.
-    requireField(loc.step === i && loc.start === pos && loc.end === pos + cost.length &&
-      nat(row.gas) && formal.text.startsWith(cost, pos) &&
+    requireField(loc.step === i && loc.start === pos && nat(loc.end) && loc.end > pos &&
+      loc.end <= formal.text.length && nat(row.gas) &&
       loc.origins.length === 1 && loc.origins[0].pc === row.pc &&
       loc.origins[0].kind === "gas-checkpoint" &&
       loc.readingStart === 0 && loc.readingEnd === visibleLength, gasProblem);
+    const token = formal.text.slice(pos, loc.end);
+    if (cert.kind === "linear") {
+      words = closedPrice(row, token, words);
+      requireField(words !== null, gasProblem);
+    } else requireField(token === String(row.gas), gasProblem);
     pos = loc.end;
     if (i + 1 < count) {
       requireField(formal.text.startsWith(", ", pos), gasProblem);
@@ -470,7 +629,7 @@ function checkFixedPrefix(formal, resources, visibleLength, count) {
 const operand = "(?:0|[1-9][0-9]*|x(?:0|[1-9][0-9]*))";
 const exponentCharge = new RegExp("^exponent\\(10, (" + operand + ")\\)$");
 const hashCharge = new RegExp("^memory\\(30, (" + operand + "), (" + operand + "), 6\\)$");
-const forwardedReply = /^reply_range\(3, 0, 0, x(?:0|[1-9][0-9]*), 3\)$/;
+const copyCharge = new RegExp("^(reply_range|ranges)\\(3, (" + operand + "), (" + operand + "), (" + operand + "), 3\\)$");
 const memoryCharge = new RegExp("^memory\\(3, (" + operand + "), (" + operand + "), ([03])\\)$");
 
 // A forwarded operation still pays its expansion or dynamic fee. The
@@ -486,16 +645,16 @@ function structuredCharge(row, fee) {
     const match = hashCharge.exec(fee);
     return row.width === 1 && row.gas === 30 && !!match && word(match[1]) && word(match[2]);
   }
-  if (row.opcode === 0x3e) {
-    return row.width === 1 && row.gas === 3 && forwardedReply.test(fee);
+  if (row.opcode === 0x3e || row.opcode === 0x5e) {
+    const match = copyCharge.exec(fee);
+    return row.width === 1 && row.gas === 3 && !!match &&
+      match[1] === (row.opcode === 0x3e ? "reply_range" : "ranges") && match.slice(2).every(word);
   }
-  if (![0x39, 0x51, 0x52].includes(row.opcode)) return fee === String(row.gas);
+  if (![0x37, 0x39, 0x51, 0x52, 0x53].includes(row.opcode)) return fee === String(row.gas);
   const match = memoryCharge.exec(fee);
   if (!match || row.width !== 1 || row.gas !== 3 || !word(match[1])) return false;
-  // CODECOPY copies a variable byte count at 3 gas per word. MLOAD and
-  // MSTORE always cover one word, with no additional copy charge.
-  return row.opcode === 0x39 ? word(match[2]) && match[3] === "3" :
-    match[2] === "32" && match[3] === "0";
+  return row.opcode === 0x37 || row.opcode === 0x39 ? word(match[2]) && match[3] === "3" :
+    match[2] === (row.opcode === 0x53 ? "1" : "32") && match[3] === "0";
 }
 
 // A frame names the stages used to build a single Error(string) payload.
@@ -634,6 +793,16 @@ function checkMeteredProjection(formal, body, prefix, requireMeter, visible) {
     if (attribute.startsWith('"')) {
       requireField(!attribute.includes("@"), conflict);
       return attribute;
+    }
+    // An erased copy may have arbitrary operands. A forwarded return
+    // must copy the very slice it returns, with both offsets zero.
+    if (attribute.includes("reply_range(")) {
+      const exit = /^(?:return|revert) slice\(evm\.returndata\(\), 0, (x\d+)\)/.exec(
+        text.slice(index + attribute.length, index + attribute.length + 80));
+      if (exit) {
+        const suffix = /[23], [23], reply_range\(3, 0, 0, (x\d+), 3\), 2, [23], memory\(0, 0, \1, 0\)\) $/;
+        requireField(suffix.exec(attribute)?.[1] === exit[1], "资源检查点与证书行不一致。");
+      }
     }
     byte += ascii ? index - cursor : encoder.encode(text.slice(cursor, index)).length;
     hidden += attribute.length;
@@ -1339,6 +1508,36 @@ async function readEnvelope(response) {
   return {artifact: body.artifact, analysisMs: body.analysisMs, wire: raw.slice(prefix[0].length, -1)};
 }
 
+// Resolve just the invocation the reader points at. The verified byte
+// spans distinguish a declaration from every use, including two calls
+// with identical arguments. Only the first argument may carry a price.
+function callAt(model, full, name, source, unit) {
+  const def = model.functions?.[Number(name.slice(1))];
+  if (!def || "f" + def.id !== name) return;
+  const at = encoder.encode(source.slice(0, unit)).length;
+  const field = full ? "start" : "readingStart";
+  let left = 0, right = def.calls.length;
+  while (left < right) {
+    const mid = (left + right) >>> 1;
+    if (def.calls[mid][field] < at) left = mid + 1;
+    else right = mid;
+  }
+  const use = def.calls[left];
+  if (use?.[field] !== at) return;
+  const read = model.reading.slice(use.readingStart, use.readingEnd);
+  const raw = full ? model.full.slice(use.start, use.end) : read;
+  // functionsIn accepts only single-line arguments without embedded
+  // commas. A price list can have commas, so split the reading form.
+  const first = name.length + 1;
+  if (!raw.endsWith(read.slice(first))) return;
+  const args = read.slice(first, -1).split(", ");
+  const params = def.header.slice("fn ".length + first, def.header.indexOf(")")).split(", ");
+  if (args.length !== params.length) return;
+  const roles = def.wordCopy ? ["", "源偏移", "目标偏移", "字节数"] : [];
+  return {raw, first:first + raw.length - read.length, paid:raw !== read,
+    bindings:params.map((param, i) => param + " ← " + args[i] + (roles[i] ? " · " + roles[i] : "")).join("\n")};
+}
+
 function mountArtifact(model, wire, elapsed, expected, termHelp, signal, position) {
   const {a, sites, hir, byPC, pcIndex, occurrences} = model;
   const formal = a.formal;
@@ -1368,7 +1567,8 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
     status.append(" · " + blocked + " 个内存区间超出 gas 上限");
   }
   $("artifact-input").textContent = expected.address ?
-    expected.address + " @ " + expected.blockHash : "直接输入的运行时代码";
+    expected.address + " @ " + expected.blockHash :
+    expected.example ? "内置示例 · " + expected.example : "直接输入的运行时代码";
   $("artifact-hash").textContent = a.sourceKeccak256;
   $("artifact-bytes").textContent = a.source;
   $("artifact-versions").textContent = JSON.stringify(a.versions, null, 2);
@@ -1380,6 +1580,14 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
   let expanded = false;
   const sections = mountSections(model, formalPane, {
     entry: expected.address ? undefined : entryLink(model),
+    previewCall(e, name, openCall) {
+      // A touch has no hover step. Preserve the exact validated call so
+      // the user can trace its operands before visiting the definition.
+      const hit = termHelp.atPoint(e.clientX, e.clientY);
+      if (hit?.range.toString() !== name) return false;
+      termHelp.show({...hit, openCall});
+      return true;
+    },
     change() {
       termHelp.close();
       layouts?.clear();
@@ -1605,7 +1813,8 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
   }
 
   function renderFormal(full = false) {
-    termHelp.setVersion(certified ? a.versions.language : null);
+    termHelp.setVersion(certified ? a.versions.language : null, (name, source, unit) =>
+      callAt(model, full, name, source, unit));
     expanded = full;
     formalPane.replaceChildren();
     nodeElements.clear();
@@ -1939,7 +2148,11 @@ export function createExplorer(listing, showReader, suspendReader) {
       return;
     }
     const runtime = "0x" + hex;
-    request({runtime}, "/api/artifact", {method: "POST", body: runtime,
+    const params = new URLSearchParams(location.search);
+    const pinned = raw === rawInput.defaultValue && !params.has("source") &&
+      params.getAll("example").length === 1 && params.get("example") === rawInput.dataset.example;
+    const example = pinned ? rawInput.dataset.title : undefined;
+    request({runtime, example}, "/api/artifact", {method: "POST", body: runtime,
       headers: {"Content-Type": "text/plain; charset=utf-8"}}, profile);
   }
 

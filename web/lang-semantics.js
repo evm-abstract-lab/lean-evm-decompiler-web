@@ -708,8 +708,9 @@ function layoutTerm(name, list) {
 const codecPattern = entries("Codec", templates);
 codecPattern("localRange", 666, "xA..xB", "连续的局部变量，包含起点和终点。",
   "从起始编号到末尾依次展开。每个变量保持独立的位置和类型，最多 128 项。", "x3..x6 → x3, x4, x5, x6");
-codecPattern("repeatedType", 708, "uint256*N", "循环返回的一组 256 位无符号整数。",
-  "星号右侧是结果个数，按声明顺序展开。", "uint256*3 → uint256, uint256, uint256");
+codecPattern("repeatedType", 708, "uint256*N", "连续 N 个结果的类型都是 uint256。",
+  "函数或循环的结果类型中，星号右侧是重复次数。每项都是一个 256 位无符号整数。",
+  "uint256*3 → uint256, uint256, uint256");
 
 export function describeTerm(token) {
   if (typeof token !== "string") return null;
@@ -720,8 +721,10 @@ export function describeTerm(token) {
     return size >= 3n && size <= 128n ? {...templates.get("localRange"), signature: token} : null;
   }
   const repeated = /^uint256\*([1-9]\d{0,2})$/.exec(token);
-  if (repeated && Number(repeated[1]) >= 3 && Number(repeated[1]) <= 128)
-    return {...templates.get("repeatedType"), signature: token};
+  if (repeated && Number(repeated[1]) >= 3 && Number(repeated[1]) <= 128) {
+    const term = templates.get("repeatedType");
+    return {...term, signature: token, summary: term.summary.replace("N", repeated[1])};
+  }
   const slot = /^(slot\.(?:mapping|mapping_bytes|array|strided|offset))\.[a-zA-Z_]\w*$/.exec(token);
   if (slot) {
     const term = terms.get(slot[1]);

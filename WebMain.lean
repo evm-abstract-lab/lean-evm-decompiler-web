@@ -11,15 +11,18 @@ private def indexPage := include_str "web" / "index.html"
     an RPC request or a second bytecode copy in the viewer repository. Only
     the two explicit sample pages include a hex image. -/
 private def home (sample : Option String) : String :=
-  let src := match sample with
+  let (title,src) := match sample with
     | some "router02" =>
-      include_str ".lake" / "packages" / "lean_evm_decompiler" / "Tests" / "Fixtures" / "router02.hex"
+      ("Router02", include_str ".lake" / "packages" / "lean_evm_decompiler" / "Tests" / "Fixtures" / "router02.hex")
     | some "weth9" =>
-      include_str ".lake" / "packages" / "lean_evm_decompiler" / "Tests" / "Fixtures" / "weth9.hex"
-    | _ => ""
+      ("WETH9", include_str ".lake" / "packages" / "lean_evm_decompiler" / "Tests" / "Fixtures" / "weth9.hex")
+    | _ => ("","")
   let hex := src.trimAscii.toString
   if hex.isEmpty || !(hex.toList.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')) then indexPage
-  else indexPage.replace "</textarea>" ("0x" ++ hex ++ "</textarea>")
+  else
+    let tag := "<textarea id=\"raw-source\""
+    let named := tag ++ " data-example=\"" ++ title.toLower ++ "\" data-title=\"" ++ title ++ "\""
+    (indexPage.replace tag named).replace "</textarea>" ("0x" ++ hex ++ "</textarea>")
 
 private def style := include_str "web" / "viewer.css"
 private def script := include_str "web" / "viewer.js"

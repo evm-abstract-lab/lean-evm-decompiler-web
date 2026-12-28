@@ -83,6 +83,35 @@ function sectionLines(excerpt, text) {
   return {start, lines};
 }
 
+// Locate the same UTF-16 character in the untrimmed source. Clipped
+// entries may start in a binding and omit indentation from every line.
+function callArguments(code, range, excerpt, resolve) {
+  if (!resolve) return;
+  const name = range.toString();
+  const before = new Range();
+  before.selectNodeContents(code);
+  before.setEnd(range.startContainer, range.startOffset);
+  const offset = before.toString().length, text = code.textContent;
+  let source = text, at = offset;
+  if (excerpt) {
+    const {lines} = excerpt.lines ??= sectionLines(excerpt, text);
+    const row = lines.find(r => r.local <= offset && offset < r.local + r.size);
+    if (!row) return;
+    source = excerpt.source;
+    at = row.full + offset - row.local;
+  }
+  const call = resolve(name, source, at);
+  if (!call || !text.startsWith(call.raw, offset)) return;
+  const links = [], seen = new Set();
+  for (const match of call.raw.slice(call.first).matchAll(/\bx\d+\b/g)) {
+    if (seen.has(match[0])) continue;
+    const start = offset + call.first + match.index;
+    links.push({name:match[0], start, end:start + match[0].length});
+    seen.add(match[0]);
+  }
+  return {...call, links};
+}
+
 // Offer the references on the initializer's first line. This is a
 // lexical link, including price operands in the metered view. Never
 // claim an enclosing tuple depends on every name used by its producer.
@@ -231,7 +260,7 @@ export function createTermHelp(code) {
   const button = $("term-help"), card = $("term-card");
   const jump = $("term-jump"), inputs = $("term-inputs");
   const prev = $("term-prev"), next = $("term-next");
-  let active = null, returnFocus = null, timer, excerpt;
+  let active = null, returnFocus = null, timer, excerpt, resolveCall;
   button.title = $("term-tip").textContent;
 
   function atPoint(x, y) {
@@ -298,7 +327,7 @@ export function createTermHelp(code) {
   // of the size or depth of the program.
   function trace(hit) {
     inputs.replaceChildren();
-    const links = hit.local?.external ? [] : hit.local?.links ?? [];
+    const links = hit.local?.external ? [] : hit.call?.links ?? hit.local?.links ?? [];
     inputs.hidden = !hit.parent && !links.length;
     if (inputs.hidden) return;
     function control(text, label, run) {
@@ -316,7 +345,7 @@ export function createTermHelp(code) {
     }
     if (!links.length) return;
     const label = document.createElement("span");
-    label.textContent = "声明首行引用";
+    label.textContent = hit.call ? "调用方变量" : "声明首行引用";
     inputs.append(label);
     for (const {name, start, end} of links) {
       control(name, "跟踪引用 " + name, () => {
@@ -343,17 +372,20 @@ export function createTermHelp(code) {
     // A tap may also have scrolled the original occurrence into view.
     const rect = range.getClientRects()[hit.fragment ?? 0];
     if (!rect) return;
+    const fn = /^f\d+(?=\()/.exec(entry.signature)?.[0];
+    if (fn && !hit.call) hit = {...hit, call:callArguments(code, range, excerpt, resolveCall)};
     active = hit;
     $("term-signature").textContent = entry.signature;
-    const fn = /^f\d+(?=\()/.exec(entry.signature)?.[0];
     const role = fn && $("section-" + fn)?.dataset.summary;
     $("term-summary").textContent = role ? "语法线索 · " + role : entry.summary;
     $("term-rule").textContent = entry.rule;
-    $("term-example").textContent = entry.example;
+    $("term-example").textContent = hit.call?.bindings ?? entry.example;
     trace(hit);
-    jump.hidden = !hit.local || hit.local.atDefinition;
-    jump.textContent = hit.returning ? "回到引用" : hit.local?.external ? "查看全文声明" : "查看声明";
-    $("term-sample-label").textContent = hit.local ? "声明" : "示例";
+    jump.hidden = !hit.openCall && (!hit.local || hit.local.atDefinition);
+    jump.textContent = hit.openCall ? "查看函数定义" : hit.returning ? "回到引用" :
+      hit.local?.external ? "查看全文声明" : "查看声明";
+    $("term-sample-label").textContent = hit.local ? "声明" : hit.call ?
+      "形参 ← 本次实参" + (hit.call.paid ? " · 省略前置计费" : "") : "示例";
     const source = $("term-source");
     source.textContent = "Lean 定义 · " + entry.path.split("/").at(-1) + ":" + entry.line + " ↗";
     source.href = "https://github.com/evm-abstract-lab/lean-evm-lang/blob/" +
@@ -435,7 +467,13 @@ export function createTermHelp(code) {
   }
 
   jump.onclick = () => {
-    const {local, returning, backTo} = active;
+    const {local, returning, backTo, openCall} = active;
+    if (openCall) {
+      close();
+      openCall();
+      code.focus({preventScroll:true});
+      return;
+    }
     if (backTo) {
       const {from, to} = backTo.local.external;
       if (!backTo.restore()) return close();
@@ -504,8 +542,9 @@ export function createTermHelp(code) {
   code.addEventListener("scroll", onScroll);
   window.addEventListener("scroll", onScroll);
   window.addEventListener("resize", close);
-  return {atPoint, show, close, setExcerpt(context) { excerpt = context; }, setVersion(version) {
+  return {atPoint, show, close, setExcerpt(context) { excerpt = context; }, setVersion(version, resolve) {
     close();
+    resolveCall = resolve;
     excerpt = null;
     button.hidden = version !== languageVersion;
     if (button.hidden) code.removeAttribute("aria-describedby");

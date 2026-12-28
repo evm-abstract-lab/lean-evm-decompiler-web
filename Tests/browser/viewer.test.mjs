@@ -1145,7 +1145,8 @@ test("formal and HIR-only artifacts preserve identity, source ranges and downloa
   await gas.click();
   assert.equal(await code.textContent(), artifact.formal.text);
   assert.deepEqual(await page.locator(".role-resource").allTextContents(),
-    artifact.formal.certificate.rows.map(row => String(row.gas)));
+    ["3", "2", "memory(3, 0, 32, 0)", "3", "2", "0"]);
+  assert.equal(artifact.formal.certificate.rows[2].gas, 6);
   await page.locator(".role-resource").first().click();
   assert.deepEqual(await page.locator("#physical-rows tr.linked").evaluateAll(
     rows => rows.map(row => Number(row.dataset.pc))), [0]);
@@ -1183,8 +1184,7 @@ test("formal and HIR-only artifacts preserve identity, source ranges and downloa
   await page.locator("#origin-filter").selectOption("resource");
   assert.equal(await code.textContent(), artifact.formal.text);
   assert.equal(await page.locator(".role-resource.linked").count(), 1);
-  assert.equal(await page.locator(".role-resource.linked").textContent(),
-    String(artifact.formal.certificate.rows.find(r => r.pc === 3).gas));
+  assert.equal(await page.locator(".role-resource.linked").textContent(), "memory(3, 0, 32, 0)");
   await page.locator('[data-pc="7"] .asm-link').click();
   assert.equal(await page.locator("#occurrence-links button").count(), 3);
   await page.locator("#back-to-reading").click();
@@ -1243,6 +1243,10 @@ test("formal and HIR-only artifacts preserve identity, source ranges and downloa
   };
   await malformed({...artifact, formal: {...artifact.formal,
     text: artifact.formal.text.replace("@gas(3", "@gas(4")}}, "资源检查点与证书行不一致");
+  for (const wrong of ["memory(3, 1, 32, 0)", "memory(3, 0, 31, 0)", "memory(3, 0, 32, 3)"]) {
+    await malformed({...artifact, formal: {...artifact.formal,
+      text: artifact.formal.text.replace("memory(3, 0, 32, 0)", wrong)}}, "资源检查点与证书行不一致");
+  }
   await malformed({...artifact, formal: {...artifact.formal,
     reading: artifact.formal.reading.replace("return", "revert")}},
     "高级语言正文与正式文本不一致");
@@ -1493,6 +1497,8 @@ test("pinned language examples need no RPC and a gas change keeps the reading po
   await page.goto(origin + sample);
   await pane.waitFor();
   assert.equal(await page.locator("#raw-source").inputValue(), "0x" + (await readFile(core + fixture, "utf8")).trim());
+  const provenance = page.locator("#artifact-input");
+  assert.equal(await provenance.textContent(), "内置示例 · WETH9");
   const topBar = await page.locator("#artifact-status").boundingBox();
   assert.ok(topBar.height < 40, JSON.stringify(topBar));
   assert.ok(await page.locator("#artifact-time").isVisible());
@@ -1504,10 +1510,50 @@ test("pinned language examples need no RPC and a gas change keeps the reading po
   assert.match(await pane.textContent(), /^evm-lang osaka message unrestricted\n/);
   assert.equal(await pane.evaluate(el => el.scrollTop), top);
   assert.equal(page.url(), origin + sample + "&context=unrestricted");
+  assert.equal(await provenance.textContent(), "内置示例 · WETH9");
   await page.locator("#raw-source").fill("0x00");
   assert.ok(!new URL(page.url()).searchParams.has("example"));
+  await page.locator("#raw-lookup").evaluate(el => el.requestSubmit());
+  await pane.waitFor();
+  assert.equal(await provenance.textContent(), "直接输入的运行时代码");
+  await page.goto(origin + sample + "&source=0x00");
+  await pane.waitFor();
+  assert.equal(await provenance.textContent(), "直接输入的运行时代码");
+  assert.equal(await pane.textContent(), "stop");
   assert.equal(reads, 0);
 });
+
+// Convert a certified UTF-8 interval to displayed text, removing only the shared margin.
+function excerpt(source, start, end) {
+  const bytes = Buffer.from(source);
+  const indent = bytes.subarray(0, start).toString().split("\n").at(-1);
+  assert.match(indent, /^ *$/);
+  return bytes.subarray(start, end).toString().replaceAll("\n" + indent, "\n");
+}
+
+async function checkCallAcrossGas(page, formal, call, arm, full = false) {
+  const toggle = page.locator("#toggle-gas");
+  for (const [i, gas] of [full, !full, full].entries()) {
+    if (i) await toggle.click();
+    assert.equal(await toggle.getAttribute("aria-pressed"), String(gas));
+    // Identical invocations can recur in one excerpt. Measure both DOM endpoints.
+    const actual = await page.locator("#formal-code").evaluate(pane => {
+      const mark = CSS.highlights.get("section-target")?.values().next().value;
+      if (!mark || !pane.contains(mark.startContainer) || !pane.contains(mark.endContainer)) return null;
+      const prefix = new Range();
+      prefix.selectNodeContents(pane);
+      prefix.setEnd(mark.startContainer, mark.startOffset);
+      const from = prefix.toString().length;
+      prefix.setEnd(mark.endContainer, mark.endOffset);
+      return [from, prefix.toString().length, mark.toString()];
+    });
+    const [source, start, from, to] = gas ? [formal.text, arm?.start, call.start, call.end] :
+      [formal.reading, arm?.readingStart, call.readingStart, call.readingEnd];
+    const before = excerpt(source, start ?? 0, from).length;
+    const through = excerpt(source, start ?? 0, to);
+    assert.deepEqual(actual, [before, through.length, through.slice(before)]);
+  }
+}
 
 test("entry links select the checked Router02 and WETH9 excerpts before the first render",
     {timeout: watchdog(60000)}, async t => {
@@ -1524,8 +1570,8 @@ test("entry links select the checked Router02 and WETH9 excerpts before the firs
     await page.locator(id).click();
     return readFile(await (await next).path(), "utf8");
   };
-  for (const [name, key] of [["router02", "0x38ed1739"], ["weth9", "0xA9059CbB"]]) {
-    if (name === "weth9") await page.setViewportSize({width: 320, height: 568});
+  for (const [name, key] of [["weth9", "0xA9059CbB"], ["router02", "0x38ed1739"]]) {
+    await page.setViewportSize(name === "weth9" ? {width: 320, height: 568} : {width: 1280, height: 800});
     const url = origin + "/decompiler?example=" + name + "&entry=" + key;
     await page.goto(url);
     await code.waitFor();
@@ -1535,6 +1581,8 @@ test("entry links select the checked Router02 and WETH9 excerpts before the firs
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     assert.equal(await page.locator("#abi-selector").inputValue(), key.toLowerCase());
     const a = JSON.parse(await download("#download-json"));
+    assert.equal(await page.locator("#artifact-input").textContent(),
+      "内置示例 · " + (name === "weth9" ? "WETH9" : "Router02"));
     assert.equal(a.source, "0x" + (await readFile(core + "Tests/Fixtures/" + name + ".hex", "utf8")).trim());
     const arms = a.layouts.filter(item => item.branch);
     const index = arms.findIndex(item => item.selector === key.toLowerCase());
@@ -1542,16 +1590,29 @@ test("entry links select the checked Router02 and WETH9 excerpts before the firs
     const {selector, branch} = arms[index];
     assert.equal(await page.locator("#section-select").inputValue(), "arm-" + index);
     assert.equal(await code.getAttribute("aria-label"), "入口 " + selector + " · 阅读节选");
-    // Compare both UTF-8 intervals, removing only the common left margin.
-    function excerpt(source, start, end) {
-      const bytes = Buffer.from(source);
-      const indent = bytes.subarray(0, start).toString().split("\n").at(-1);
-      assert.match(indent, /^ *$/);
-      return bytes.subarray(start, end).toString().replaceAll("\n" + indent, "\n");
-    }
     const reading = excerpt(a.formal.reading, branch.readingStart, branch.readingEnd);
     assert.equal(await code.textContent(), reading);
     assert.ok(reading.length < a.formal.reading.length / 4);
+    const transfer = [
+      "映射 3[调用者] ← 该槽读值 x13 − 参数字 1",
+      "映射 3[地址(参数字 0)] ← 该槽读值 x16 + 参数字 1"
+    ];
+    const writes = async expected => {
+      await page.locator("#outline-toggle").click();
+      await page.locator('#outline-options [data-group="write"]').click();
+      assert.deepEqual(await page.locator("#outline-rows .storage-hint").allTextContents(), expected);
+      await page.locator("#outline-toggle").click();
+    };
+    if (name === "weth9") await writes(transfer);
+    if (name === "router02") {
+      await page.setViewportSize({width:390,height:844});
+      assert.ok(await page.evaluate(() => {
+        const bounds = id => document.getElementById(id).getBoundingClientRect();
+        const menu = bounds("section-select"), jump = bounds("section-jump");
+        return menu.width >= 185 && jump.width >= 125 && jump.top >= menu.bottom && document.body.scrollWidth <= innerWidth;
+      }));
+      await page.setViewportSize({width:1280,height:800});
+    }
     const value = code.locator(".role-value").first();
     const id = await value.getAttribute("data-occurrence");
     const mapped = a.mapping.find(row => row.id === id);
@@ -1563,22 +1624,65 @@ test("entry links select the checked Router02 and WETH9 excerpts before the firs
     assert.equal(await code.textContent(), excerpt(a.formal.text, branch.start, branch.end));
     assert.equal(await code.locator('.linked[data-occurrence="' + id + '"]').count(), 1);
     assert.equal(await download("#download-text"), a.formal.text);
+    if (name === "weth9") {
+      await writes(transfer);
+      // The very same JUMPI has a charge here and a visible guard
+      // when the other entry supplies the caller's source address.
+      const inBranch = part => a.mapping.filter(m =>
+        part.start <= m.start && m.end <= part.end && a.formal.certificate.rows[m.step].pc === 1810);
+      const [fee] = inBranch(branch);
+      const paid = code.locator('[data-occurrence="' + fee.id + '"]');
+      assert.equal(fee.role, "resource");
+      assert.equal(await paid.textContent(), "10");
+      await paid.press("Enter");
+      assert.match(await page.locator("#origin-links").textContent(), /PC 1810 /);
+      assert.doesNotMatch(reading, /slot\.mapping\(4,/);
+      const other = arms.findIndex(item => item.selector === "0x23b872dd");
+      const [guard] = inBranch(arms[other].branch);
+      assert.equal(guard.role, "statement");
+      await page.locator("#section-select").selectOption("arm-" + other);
+      assert.match(await code.textContent(), /slot\.mapping\(4,/);
+      await writes([
+        "映射 4[地址(参数字 0)][调用者] ← 该槽读值 x20 − 参数字 2",
+        "映射 3[地址(参数字 0)] ← 该槽读值 x14 − 参数字 2",
+        "映射 3[地址(参数字 1)] ← 该槽读值 x17 + 参数字 2"
+      ]);
+      await code.locator('[data-occurrence="' + guard.id + '"]').press("Enter");
+      assert.match(await page.locator("#origin-links").textContent(), /PC 1810 /);
+      await page.locator("#section-select").selectOption("arm-" + index);
+    }
     await page.locator("#toggle-gas").click();
     assert.equal(await code.textContent(), reading);
-    assert.equal(page.url(), url);
     if (name === "weth9") {
+      assert.equal(new URL(page.url()).searchParams.get("entry"), selector);
+    } else {
+      assert.equal(page.url(), url);
       // Visiting a different caller isn't a new entry selection. A policy
       // change must retain this position even while the URL points back.
       await page.locator("#close-source").click();
       const jump = page.locator("#section-jump"), scope = page.locator("#section-select");
-      const helper = jump.locator("option").filter({hasText: /行 · f\d+ ·/}).first();
+      const helper = jump.locator("option").filter({hasText: /行 · f\d+ · 向前复制整字/}).first();
       await jump.selectOption(await helper.getAttribute("value"));
+      const copy = await scope.inputValue();
       const other = jump.locator('optgroup[label="回到调用点"] option')
         .filter({hasText: / · 0x/, hasNotText: selector}).first();
-      await jump.selectOption(await other.getAttribute("value"));
+      const choice = await other.getAttribute("value");
+      const call = a.formal.certificate.functions.find(def => "f" + def.id === copy).calls[Number(choice)];
+      const otherIndex = arms.findIndex(({branch}) => branch.start <= call.start && call.end <= branch.end);
+      await jump.selectOption(choice);
       const caller = await scope.inputValue(), body = await code.textContent();
       assert.notEqual(caller, "arm-" + index);
+      assert.equal(caller, "arm-" + otherIndex);
       assert.equal(page.url(), url);
+      await checkCallAcrossGas(page, a.formal, call, arms[otherIndex].branch);
+      const again = jump.locator("option").filter({hasText: "行 · " + copy + " ·"}).first();
+      await jump.selectOption(await again.getAttribute("value"));
+      assert.equal(await scope.inputValue(), copy);
+      assert.equal(page.url(), url);
+      await page.locator("#section-back").click();
+      assert.equal(await scope.inputValue(), caller);
+      assert.equal(page.url(), url);
+      await checkCallAcrossGas(page, a.formal, call, arms[otherIndex].branch);
       await page.locator("#artifact-context").selectOption("unrestricted");
       await code.waitFor();
       assert.equal(await scope.inputValue(), caller);
@@ -1723,6 +1827,179 @@ test("entry links reject malformed, duplicate, ambiguous or unpaired locations w
   assert.deepEqual(errors, []);
 });
 
+test("word copies keep the cursor order, caller offset and only the live results",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser);
+  const api = origin + "/api/artifact";
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  const push = n => "61" + n.toString(16).padStart(4, "0");
+  // One of the two pointers uses a reversed addition. Reading the
+  // final source pointer in SSTORE forces the return tuple to survive.
+  for (const live of [true, false]) {
+    let src = "335f52";
+    for (let i = 0; i < 9; ++i) {
+      src += "3460105f3560209001";
+      const at = src.length / 2;
+      const rest = "5780518252602090019060200190916020900391" + push(at) + "56";
+      src += "5b60208310" + push(at + 8 + rest.length / 2) + rest;
+      src += live ? "5b5f555050" : "5b505050";
+    }
+    const pending = page.waitForResponse(api);
+    await page.goto(origin + "/decompiler?source=0x" + src + "60405ff3");
+    const {artifact} = await (await pending).json();
+    const f = artifact.formal;
+    const [def] = f.certificate.functions;
+    assert.equal(def.calls.length, 9);
+    assert.ok(f.reading.includes("((x4 + 32), (32 + x5), (x6 - 32))"));
+    const select = page.locator("#section-select"), code = page.locator("#formal-code");
+    await code.waitFor();
+    const label = await select.locator("#section-f0").textContent();
+    assert.ok(label.includes(live ? "返回两个游标" : "返回更新后的缓冲区"));
+    assert.ok(f.reading.includes((live ? "= " : "buffer = ") + "f0(buffer, (x2 + 32), 16, x1)"));
+    assert.equal(f.reading.includes("evm.sstore(0, x4)"), live);
+    const reading = Buffer.from(f.reading);
+    const call = def.calls.find(use => reading.subarray(use.readingStart, use.readingEnd).toString() ===
+      "f0(buffer, (x2 + 32), 16, x1)");
+    assert.ok(call);
+    for (const [view, start] of [["reading", call.readingStart], ["text", call.start]]) {
+      if (view === "text") await page.locator("#toggle-gas").click();
+      assert.equal(await code.textContent(), f[view]);
+      await inspectToken(page, code, "f0", Buffer.from(f[view]).subarray(0, start).toString().length);
+      assert.equal(await page.locator("#term-example").textContent(),
+        "x0: bytes ← buffer\nx1: uint256 ← (x2 + 32) · 源偏移\nx2: uint256 ← 16 · 目标偏移\nx3: uint256 ← x1 · 字节数");
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => getSelection().removeAllRanges());
+    }
+    if (!live) {
+      const jump = page.locator("#section-jump");
+      const calls = jump.locator("option").filter({hasText:"行 · f0 ·"});
+      assert.equal(await calls.count(), 9);
+      await jump.selectOption(await calls.last().getAttribute("value"));
+      assert.equal(await select.inputValue(), "f0");
+      await page.locator("#section-back").click();
+      await checkCallAcrossGas(page, f, def.calls[8], undefined, true);
+      for (const k of ["reading", "text"]) {
+        assert.ok(f[k].includes("(x4 + 32)"));
+        f[k] = f[k].replace("(x4 + 32)", "(x4 + 31)");
+      }
+      await page.route(api, route => route.fulfill({json:{analysisMs:1,artifact}}), {times:1});
+      await page.reload();
+      await page.locator("#artifact-progress").filter({hasText:"函数声明、调用位置与正文不一致"}).waitFor();
+      assert.ok(await page.locator("#artifact-result").isHidden());
+    }
+  }
+  assert.deepEqual(errors, []);
+});
+
+test("a touch on a helper offers the arguments and the precise declaration jump",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport:{width:390,height:844}, hasTouch:true});
+  const code = page.locator("#formal-code"), scope = page.locator("#section-select");
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  const url = origin + "/decompiler?example=weth9&entry=0x06fdde03";
+  await page.goto(url);
+  await code.waitFor();
+  const current = await scope.inputValue(), body = await code.textContent();
+  const point = await termPoint(code, "f0");
+  await code.evaluate((pane, y) => {
+    pane.scrollTop += y - pane.getBoundingClientRect().top - pane.clientHeight / 3;
+  }, point.y);
+  const tap = await termPoint(code, "f0");
+  await page.touchscreen.tap(tap.x, tap.y);
+  await page.locator("#term-card").waitFor({timeout:watchdog(2500)});
+  assert.equal(await scope.inputValue(), current);
+  assert.match(await page.locator("#term-example").textContent(), /x1: uint256 ← x19\nx2: uint256 ← x18/);
+  await page.getByRole("button", {name:"跟踪引用 x18", exact:true}).tap();
+  assert.match(await page.locator("#term-example").textContent(), /let x18 = \(32 \+ x16\)/);
+  await page.getByRole("button", {name:"回到上一层 f0", exact:true}).tap();
+  await page.getByRole("button", {name:"查看函数定义", exact:true}).tap();
+  assert.equal(await scope.inputValue(), "f0");
+  assert.ok(await page.locator("#term-card").isHidden());
+  await page.locator("#section-back").tap();
+  assert.equal(await page.evaluate(() => CSS.highlights.get("section-target").values().next().value.toString()),
+    "f0(buffer, x19, x18)");
+  assert.equal(await code.textContent(), body);
+  assert.equal(page.url(), url);
+  assert.deepEqual(errors, []);
+});
+
+test("a shared indexed loop shows both physical loads, caller arguments and the current image",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser);
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  const source = "0x" + (await readFile(core + fixture, "utf8")).trim();
+  const api = origin + "/api/artifact";
+  const pending = page.waitForResponse(api);
+  await page.goto(origin + "/decompiler?source=" + source);
+  const {artifact} = await (await pending).json();
+  const code = page.locator("#formal-code"), scope = page.locator("#section-select");
+  await code.waitFor();
+  const f = artifact.formal;
+  const def = f.certificate.functions.find(d =>
+    f.reading.slice(d.body.readingStart, d.body.readingEnd).includes("loop -> bytes"));
+  assert.equal(def.calls.length, 2);
+  const name = "f" + def.id;
+  assert.match(await scope.locator("#section-" + name).textContent(), /循环更新缓冲区.*返回缓冲区.*2 处调用/);
+  const entries = artifact.layouts.filter(l => l.branch);
+  const index = entries.findIndex(l => l.selector === "0x06fdde03");
+  await scope.selectOption("arm-" + index);
+  const view = await code.textContent();
+  assert.ok(view.includes("buffer = " + name + "(buffer,"));
+  const at = view.indexOf(name + "(buffer,");
+  assert.ok(at > 0);
+  await inspectToken(page, code, name, at);
+  assert.equal(await page.locator("#term-example").textContent(),
+    "x0: bytes ← buffer\nx1: uint256 ← x19\nx2: uint256 ← x18");
+  await page.getByRole("button", {name:"跟踪引用 x18", exact:true}).click();
+  assert.match(await page.locator("#term-example").textContent(), /let x18 = \(32 \+ x16\)/);
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => getSelection().removeAllRanges());
+  const jump = page.locator("#section-jump");
+  const target = jump.locator("option").filter({hasText:"循环更新缓冲区"}).first();
+  await jump.selectOption(await target.getAttribute("value"));
+  assert.equal(await scope.inputValue(), name);
+  const load = code.locator(".role-value").filter({hasText:"slice_zero_padded(x4, (128 + x3),"}).last();
+  await load.press("Enter");
+  const links = page.locator("#origin-links").getByRole("button");
+  assert.equal(await links.count(), 2);
+  for (const pc of [253, 806]) assert.equal(await links.filter({hasText:"PC " + pc + " "}).count(), 1);
+  await page.locator("#close-source").click();
+  await page.locator("#toggle-gas").click();
+  assert.match(await code.textContent(), /memory\(3, x7, 32, 0\).*slice_zero_padded\(x4,/);
+  await page.locator("#section-back").click();
+  assert.equal(await page.evaluate(() => CSS.highlights.get("section-target").values().next().value.toString()),
+    f.text.slice(def.calls[0].start, def.calls[0].end));
+  const arm = entries[index].branch;
+  const call = def.calls.find(use => arm.start <= use.start && use.end <= arm.end);
+  assert.ok(call);
+  await checkCallAcrossGas(page, f, call, arm, true);
+  await page.locator("#toggle-gas").click();
+  assert.equal(await code.textContent(), view);
+  // Keep the byte positions and the two projections in agreement while
+  // feeding the wrong loop variable back to the image register.
+  for (const key of ["text", "reading"]) {
+    assert.ok(f[key].includes("x4 = x6;"));
+    f[key] = f[key].replace("x4 = x6;", "x4 = x5;");
+  }
+  await page.route(api, route => route.fulfill({json:{analysisMs:1,artifact}}), {times:1});
+  await page.reload();
+  await page.locator("#artifact-progress").filter({hasText:"函数声明、调用位置与正文不一致"}).waitFor();
+  assert.ok(await page.locator("#artifact-result").isHidden());
+  assert.deepEqual(errors, []);
+});
+
 test("WETH keeps a full-width reader, mapped selection and source drawer across fullscreen changes",
     {timeout: watchdog(45000)}, async t => {
   const source = "0x" + (await readFile(core + fixture, "utf8")).trim();
@@ -1829,6 +2106,31 @@ test("horizontal panning, wrap and source navigation remain independent on a nar
 });
 
 // Hit actual glyphs, including words sharing a single mapped text node.
+// Give F2 an exact token range, even when a price or a mapped value
+// splits the surrounding call into several text nodes.
+async function inspectToken(page, code, name, at) {
+  await code.evaluate((pane, {name, at}) => {
+    const nodes = document.createTreeWalker(pane, NodeFilter.SHOW_TEXT);
+    let start = at;
+    while (nodes.nextNode()) {
+      const node = nodes.currentNode;
+      if (start >= node.length) { start -= node.length; continue; }
+      if (!node.data.startsWith(name, start)) throw new Error("wrong token at " + at);
+      pane.focus();
+      const range = new Range();
+      range.setStart(node, start);
+      range.setEnd(node, start + name.length);
+      const selection = getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      return;
+    }
+    throw new Error("missing token at " + at);
+  }, {name, at});
+  await page.keyboard.press("F2");
+  await page.locator("#term-card").waitFor({timeout:watchdog(2500)});
+}
+
 async function termPoint(code, word) {
   return code.evaluate((pane, text) => {
     const walker = document.createTreeWalker(pane, NodeFilter.SHOW_TEXT);
@@ -1846,6 +2148,16 @@ async function termPoint(code, word) {
   }, word);
 }
 
+async function checkRepeatedTypeHelp(page, count) {
+  const signature = page.locator("#term-signature");
+  await signature.filter({hasText:"uint256*" + count}).waitFor({timeout:watchdog(2500)});
+  await page.keyboard.press("F2");
+  assert.ok(await page.locator("#term-card").evaluate(card => document.activeElement === card));
+  assert.equal(await signature.textContent(), "uint256*" + count);
+  assert.equal(await page.locator("#term-summary").textContent(), "连续 " + count + " 个结果的类型都是 uint256。");
+  assert.match(await page.locator("#term-rule").textContent(), /函数或循环.*重复次数/);
+}
+
 test("local references reveal scoped declarations without changing either projection",
     {timeout: watchdog(35000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
@@ -1857,7 +2169,9 @@ test("local references reveal scoped declarations without changing either projec
   const code = page.locator("#formal-code"), card = page.locator("#term-card");
   const jump = page.locator("#term-jump"), excerpt = page.locator("#term-example");
   const pending = page.waitForResponse(origin + "/api/artifact");
-  await page.goto(origin + "/decompiler?source=0x34600a573380015f55005b3480015f5500");
+  // A distinct entry sample lets the two arms define independent x1's.
+  // Re-reading the dispatcher's own field would now reuse the outer x0.
+  await page.goto(origin + "/decompiler?source=0x36600a573380015f55005b3480015f5500");
   await code.waitFor();
   const {formal} = (await (await pending).json()).artifact;
 
@@ -2095,6 +2409,7 @@ test("language help follows exact tokens across reading, metered, fullscreen and
     await page.waitForFunction(expected =>
       CSS.highlights.get("lang-term")?.values().next().value.toString() === expected, word, {timeout: watchdog(2500)});
     assert.ok(await card.isVisible());
+    if (word === "uint256*21") await checkRepeatedTypeHelp(page, 21);
     await page.keyboard.press("Escape");
   }
   await open("0x345f1215600a575f5ffd5b00");
@@ -2456,8 +2771,7 @@ test("the declaration card follows a chain of operands in both views and returns
 
 // DOM-only syntax samples. These are deliberately not artifact packets.
 // Keep the branch scanner independent of the backend's current spelling.
-test("the outline distinguishes direct short circuits, paid arms and unrelated exits",
-    {timeout: watchdog(25000)}, async t => {
+async function outlinePage(t) {
   const browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH || undefined});
   t.after(() => browser.close());
   const page = await readerPage(browser, {viewport:{width:1380,height:840}});
@@ -2475,6 +2789,99 @@ test("the outline distinguishes direct short circuits, paid arms and unrelated e
     return route.abort();
   });
   await page.goto("http://127.0.0.1/index.html");
+  return {page, errors};
+}
+
+async function showOutline(page, text, functions = []) {
+  await page.evaluate(async ({text, functions}) => {
+    const {mountSections} = await import("/sections.js");
+    const {createTermHelp, rangesAt, revealText} = await import("/lang-help.js");
+    const {languageVersion} = await import("/lang-semantics.js");
+    const $ = id => document.getElementById(id), code = $("formal-code");
+    $("artifact").hidden = $("artifact-result").hidden = false;
+    const bytes = new TextEncoder().encode(text);
+    const view = {root:{lo:0,hi:bytes.length,children:[]}, bytes,
+      slice:(a,b) => new TextDecoder().decode(bytes.subarray(a,b)),
+      lines:() => ({count:text.split("\n").length})};
+    const sections = mountSections({reading:view,full:view,functions}, code, {
+      range: (v,a,b) => rangesAt(code, [[v.slice(0,a).length, v.slice(0,b).length]]).next().value,
+      reveal: range => revealText(code, range.getClientRects()[0], true)
+    }, new AbortController().signal);
+    sections.render(false);
+    code.textContent = text;
+    sections.paint();
+    createTermHelp(code).setVersion(languageVersion);
+    $("artifact").scrollIntoView();
+  }, {text, functions});
+}
+
+test("a checked scalar choice labels the success flag without suggesting a buffer read",
+    {timeout: watchdog(25000)}, async t => {
+  const {page, errors} = await outlinePage(t);
+  const header = "fn f0(x0: uint256) -> (uint256, bool) {";
+  const text = [header, "  if (x0 != 0) {", "    (x0, true)", "  } else {", "    (0, false)", "  }", "}", "",
+    "let x0 = evm.callvalue();", "let (x1, x2) = f0(x0);", 'unless x2 { revert hex"" };',
+    "let (x3, x4) = f0(x1);", 'unless x4 { revert hex"" };', "stop"].join("\n");
+  // Supply the same display metadata that functionsIn produces after checking both guards.
+  const span = (start, end) => ({start, end, readingStart:start, readingEnd:end});
+  const calls = [...text.matchAll(/f0\(x\d+\)/g)].map(m => span(m.index, m.index + m[0].length));
+  await showOutline(page, text, [{id:0, header, start:0, readingStart:0, checked:true, buffered:false,
+    body:span(text.indexOf("if "), text.indexOf("\n}")), calls}]);
+  const label = await page.locator("#section-f0").textContent();
+  assert.match(label, /检查条件并取值 · 返回 uint256 和成功标志，标志为 false 时调用方回滚/);
+  assert.doesNotMatch(label, /缓冲区/);
+  assert.deepEqual(errors, []);
+});
+
+test("storage hints require matching loads within the local lexical scope",
+    {timeout: watchdog(25000)}, async t => {
+  const {page, errors} = await outlinePage(t);
+  const text = [
+    'let x1 = evm.caller();',
+    'let x2 = slot.mapping(5, x1);',
+    'let x3 = abi.head(1);',
+    'let x4 = evm.sload(x2);',
+    'evm.sstore(x2, (x4 + x3));',
+    'evm.tstore(x2, (x4 + x3));',
+    'evm.sstore(6, (x4 - x3));',
+    'let x5 = if (x3 == 0) {',
+    '  let x2 = 7;',
+    '  evm.sstore(x2, (x4 - x3));',
+    '  evm.sstore(x2, x3);',
+    '  0',
+    '} else {',
+    '  evm.sstore(x2, x3);',
+    '  1',
+    '};',
+    'evm.sstore(x2, x5);',
+    'evm.sstore(x2, (x4 - x3));',
+    'let x4 = evm.tload(x2);',
+    'evm.tstore(x2, (x4 - x3));',
+    'evm.sstore(x2, (x4 - x3));',
+    'mut x3 = 4;',
+    'evm.sstore(x2, x3);',
+    'let x1 = evm.caller();',
+    'let (x1, x2) = (1, 2);',
+    'evm.sstore(1, x1);',
+    'evm.sstore(3, x8);',
+    'return ascii"evm.sstore(4, evm.caller())"'
+  ].join("\n");
+  await showOutline(page, text);
+  await page.locator("#outline-toggle").click();
+  await page.locator('#outline-options [data-group="write"]').click();
+  const rows = page.locator("#outline-rows button");
+  assert.deepEqual(await rows.evaluateAll(list => list.map(row => row.querySelector(".storage-hint")?.textContent ?? null)), [
+    "映射 5[调用者] ← 该槽读值 x4 + 参数字 1", null, null, null, "槽 7 ← 参数字 1",
+    "映射 5[调用者] ← 参数字 1", null, "映射 5[调用者] ← 该槽读值 x4 − 参数字 1",
+    "瞬态映射 5[调用者] ← 该槽读值 x4 − 参数字 1", null, null, null, null
+  ]);
+  assert.equal(await page.locator("#formal-code").textContent(), text);
+  assert.deepEqual(errors, []);
+});
+
+test("the outline distinguishes direct short circuits, paid arms and unrelated exits",
+    {timeout: watchdog(25000)}, async t => {
+  const {page, errors} = await outlinePage(t);
   const text = [
     '(x1 || revert f2(buffer));',
     '@gas(1) @gas(3, memory(3, 64, 32, 0)) ((x2 == 0) && @gas(2) @gas(3) revert f3(@gas(3) x1));',
@@ -2496,26 +2903,7 @@ test("the outline distinguishes direct short circuits, paid arms and unrelated e
     '(x13 || x14 && revert f2(buffer));',
     'revert f2(buffer)'
   ].join("\n");
-  await page.evaluate(async text => {
-    const {mountSections} = await import("/sections.js");
-    const {createTermHelp, rangesAt, revealText} = await import("/lang-help.js");
-    const {languageVersion} = await import("/lang-semantics.js");
-    const $ = id => document.getElementById(id), code = $("formal-code");
-    $("artifact").hidden = $("artifact-result").hidden = false;
-    const bytes = new TextEncoder().encode(text);
-    const view = {root:{lo:0,hi:bytes.length,children:[]}, bytes,
-      slice:(a,b) => new TextDecoder().decode(bytes.subarray(a,b)),
-      lines:() => ({count:text.split("\n").length})};
-    const sections = mountSections({reading:view,full:view}, code, {
-      range: (v,a,b) => rangesAt(code, [[v.slice(0,a).length, v.slice(0,b).length]]).next().value,
-      reveal: range => revealText(code, range.getClientRects()[0], true)
-    }, new AbortController().signal);
-    sections.render(false);
-    code.textContent = text;
-    sections.paint();
-    createTermHelp(code).setVersion(languageVersion);
-    $("artifact").scrollIntoView();
-  }, text);
+  await showOutline(page, text);
   const code = page.locator("#formal-code"), rows = page.locator("#outline-rows button");
   await page.locator("#outline-toggle").click();
   await page.locator('#outline-options [data-group="fail"]').click();
@@ -2636,6 +3024,10 @@ test("scalar helpers keep the first argument's fees and reject a renamed paramet
   const f = artifact.formal;
   assert.equal(await code.textContent(), f.reading);
   assert.ok(f.reading.startsWith("fn f0(x0: uint256) -> (uint256*4) {"));
+  const point = await termPoint(code, "uint256*4");
+  await page.mouse.move(point.x, point.y);
+  await checkRepeatedTypeHelp(page, 4);
+  await page.keyboard.press("Escape");
   assert.ok(!f.reading.includes("buffer"));
   const [def] = f.certificate.functions;
   assert.equal(def.calls.length, 12);
@@ -2679,6 +3071,25 @@ test("scalar helpers keep the first argument's fees and reject a renamed paramet
     const selected = await page.evaluate(() => CSS.highlights.get("section-target").values().next().value.toString());
     assert.equal(selected, expected);
     assert.match(selected, gas ? /^f0\(@gas\(3, 3, 3\) x\d+\)$/ : /^f0\(x0\)$/);
+    const localStart = await code.evaluate(pane => {
+      const marked = CSS.highlights.get("section-target").values().next().value;
+      const prefix = new Range();
+      prefix.selectNodeContents(pane);
+      prefix.setEnd(marked.startContainer, marked.startOffset);
+      return prefix.toString().length;
+    });
+    await inspectToken(page, code, "f0", localStart);
+    assert.equal(await page.locator("#term-sample-label").textContent(),
+      gas ? "形参 ← 本次实参 · 省略前置计费" : "形参 ← 本次实参");
+    const local = gas ? "x132" : "x0", binding = "x0: uint256 ← " + local;
+    assert.equal(await page.locator("#term-example").textContent(), binding);
+    await page.getByRole("button", {name:"跟踪引用 " + local, exact:true}).click();
+    assert.equal(await page.locator("#term-example").textContent(), gas ?
+      "let x132 = @gas(3) evm.calldataload(48);" : "let x0 = abi.head(0);");
+    await page.getByRole("button", {name:"回到上一层 f0", exact:true}).click();
+    assert.equal(await page.locator("#term-example").textContent(), binding);
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => getSelection().removeAllRanges());
   }
   for (const view of ["text","reading"]) f[view] = f[view].replace("f0(x0:", "f0(x1:");
   await page.route(api, route => route.fulfill({json:{analysisMs:1,artifact}}), {times:1});
@@ -3605,7 +4016,8 @@ test("SSA language exports show conditional message calls and dynamic fees", {ti
     ["0x5fff", "evm.selfdestruct"],
     ["0x5000", "evm.stack_underflow"],
     ["0x3460805260206080fd", "pack_bytes"],
-    ["0x34515f5260205ff3", "unpack_bytes<uint256>"],
+    ["0x34515f5260205ff3", "pack_bytes<uint256>(0)"],
+    ["0x345f5233515f5260205ff3", "unpack_bytes<uint256>"],
     ["0x345f52601f5f60015e60205ff3", "overlay"],
     ["0x60205f5f333c60205ff3", "evm.accountCode"],
     ["0x" + (await readFile(core + fixture, "utf8")).trim(), "evm.sstore"],
@@ -3628,6 +4040,10 @@ test("SSA language exports show conditional message calls and dynamic fees", {ti
     if (operation === "evm.delegatecall_into") {
       assert.match(artifact.formal.reading, /slice\(evm\.returndata\(\),/);
       assert.match(artifact.formal.text, /reply_range\(/);
+    }
+    if (operation === "pack_bytes<uint256>(0)") {
+      assert.match(artifact.formal.text, /memory\(3, x0, 32, 0\)/);
+      assert.ok(!artifact.formal.reading.includes("unpack_bytes"));
     }
     if (operation === "pack_bytes") {
       assert.match(artifact.formal.text, /memory\(3, 128, 32, 0\)/);
@@ -3728,6 +4144,7 @@ test("Router02 loads both complete projections and links its source with no RPC"
   await page.mouse.move(pointAtCall.x, pointAtCall.y);
   await page.locator("#term-summary").filter({hasText:reason}).waitFor({timeout:watchdog(2500)});
   assert.match(await page.locator("#term-summary").textContent(), /语法线索.*处调用/);
+  assert.match(await page.locator("#term-example").textContent(), /^x0: bytes ← buffer/);
   await page.keyboard.press("Escape");
   await actions.selectOption(await error.getAttribute("value"));
   assert.equal((await code.textContent()).split('ascii"' + reason + '"').length, 3);
@@ -3754,6 +4171,67 @@ test("Router02 loads both complete projections and links its source with no RPC"
   await page.locator("#toggle-gas").click();
   await page.locator("#section-back").click();
   assert.equal(await code.textContent(), excerpt);
+  const reading = Buffer.from(artifact.formal.reading);
+  const bodyOf = def => reading.subarray(def.body.readingStart, def.body.readingEnd).toString();
+  const checked = defs.find(def => bodyOf(def).includes("(0, false)") && bodyOf(def).includes("slice_zero_padded("));
+  assert.ok(checked);
+  assert.match(await scopes.locator("#section-f" + checked.id).textContent(),
+    /检查缓冲区并取值 · 返回 uint256 和成功标志，标志为 false 时调用方回滚/);
+  // The word loop reads the image after each preceding write. Inspect
+  // the two cursor charges and the path back to this entry separately.
+  const copy = defs.find(def => bodyOf(def).startsWith("let (x12..x15) = {") &&
+    bodyOf(def).includes("break (x4, x5, x6, x11)"));
+  assert.ok(copy && copy.calls.length === 22);
+  const copyName = "f" + copy.id;
+  const copyLabel = copyName + " · 向前复制整字 · 每次 32 字节，后续操作沿用循环写入的结果";
+  assert.ok((await scopes.locator("#section-" + copyName).textContent()).includes(copyLabel));
+  const copyAction = actions.locator("option").filter({hasText:copyLabel}).first();
+  await actions.selectOption(await copyAction.getAttribute("value"));
+  assert.equal(await scopes.inputValue(), copyName);
+  const copied = await code.textContent();
+  assert.ok(copied.includes("break (x4, x5, x6, x11)"));
+  assert.ok(copied.includes("evm.exp(256, (32 - x14))"));
+  assert.ok(copied.includes("slice_zero_padded(x15, x12, 32)"));
+  await page.locator("#toggle-gas").click();
+  const charged = await code.textContent();
+  assert.match(charged, /memory\(3, x4, 32, 0\).*slice_zero_padded\(x11, x4, 32\)/);
+  assert.match(charged, /memory\(3, x5, 32, 0\).*overlay\(x11, x5,/);
+  await page.locator("#section-back").click();
+  const atCopy = copy.calls.find(use => arm.start <= use.start && use.end <= arm.end);
+  assert.ok(atCopy);
+  assert.equal(await page.evaluate(() => CSS.highlights.get("section-target").values().next().value.toString()),
+    Buffer.from(artifact.formal.text).subarray(atCopy.start, atCopy.end).toString());
+  await checkCallAcrossGas(page, artifact.formal, atCopy, arm, true);
+  await page.locator("#toggle-gas").click();
+  assert.equal(await code.textContent(), excerpt);
+  const reply = defs.find(def => bodyOf(def).includes("slice(x2, 0, x8)"));
+  assert.ok(reply && reply.calls.length === 22);
+  const replyLabel = "f" + reply.id + " · 保存返回数据 · 空时保留缓冲区，偏移为 96";
+  const replyName = "f" + reply.id;
+  const inlineReply = excerpt.indexOf(replyName + "(");
+  assert.ok(inlineReply > 0);
+  await inspectToken(page, code, replyName, inlineReply);
+  assert.equal(await page.locator("#term-example").textContent(),
+    "x0: uint256 ← evm.returndatasize()\nx1: bytes ← buffer\nx2: bytes ← evm.returndata()");
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => getSelection().removeAllRanges());
+  const replyOption = actions.locator("option").filter({hasText:replyLabel}).first();
+  const atReply = reply.calls.find(use => arm.start <= use.start && use.end <= arm.end);
+  assert.ok(atReply);
+  await actions.selectOption(await replyOption.getAttribute("value"));
+  assert.equal(await scopes.inputValue(), "f" + reply.id);
+  assert.equal(await actions.locator("option").count(), reply.calls.length + 1);
+  assert.ok((await code.textContent()).includes("(x0, 96, x1)"));
+  await page.locator("#toggle-gas").click();
+  assert.ok((await code.textContent()).includes("reply_range(3, x9, 0, x8, 3)"));
+  await page.locator("#section-back").click();
+  assert.equal(await page.evaluate(() => CSS.highlights.get("section-target").values().next().value.toString()),
+    Buffer.from(artifact.formal.text).subarray(atReply.start, atReply.end).toString());
+  await page.locator("#toggle-gas").click();
+  assert.equal(await code.textContent(), excerpt);
+  const readWord = defs.find(def => bodyOf(def) === "unpack_bytes<uint256>(slice_zero_padded(x0, x1, 32))");
+  assert.ok(readWord);
+  assert.match(await scopes.locator("#section-f" + readWord.id).textContent(), /从偏移 x1 读取 32 字节 · 右侧补零/);
   const helper = defs.find(def => def.calls.some(use =>
     arm.start <= use.start && use.end <= arm.end));
   assert.ok(helper);

@@ -63,10 +63,23 @@ function messageOf(body) {
   if (found) return found[1].length > 90 ? found[1].slice(0,87) + "…" : found[1];
 }
 
-function labelOf(body, message) {
+function labelOf(body, message, def) {
   if (message) return "错误消息 · " + message;
+  if (def.replyBuffer) return "保存返回数据 · 空时保留缓冲区，偏移为 " + def.sentinel +
+    " · 非空时写入长度和原始字节";
+  if (def.indexed) return "循环更新缓冲区 · 每轮使用上次写入的结果，" +
+    (def.imageOnly ? "返回缓冲区" : "返回循环变量和缓冲区");
+  if (def.copyImage) return "向前复制整字 · 每次 32 字节，返回更新后的缓冲区";
+  if (def.copySuffix) return "向前复制整字 · 每次 32 字节，后续操作沿用循环写入的结果";
+  if (def.wordCopy) return "向前复制整字 · 每次 32 字节，返回两个游标、剩余长度和更新后的缓冲区";
+  if (body === "unpack_bytes<uint256>(slice_zero_padded(x0, x1, 32))")
+    return "从偏移 x1 读取 32 字节 · 右侧补零";
   const pack = /^\(hex"([a-f\d]{8})" \+\+ pack_bytes<uint256>\(x0\)\)$/.exec(body);
   if (pack) return "前缀 0x" + pack[1] + " 与一个 uint256";
+  if (def.checked) {
+    const role = def.buffered && body.includes("slice_zero_padded(") ? "检查缓冲区并取值" : "检查条件并取值";
+    return role + " · 返回 uint256 和成功标志，标志为 false 时调用方回滚";
+  }
   if (body.startsWith("if ")) {
     const test = body.slice(3, body.indexOf(" {\n"));
     const swap = /^if [^{}\n]+ \{\n +\((x\d+|0x[\da-f]+), (x\d+|0x[\da-f]+)\)\n +\} else \{\n +\(\2, \1\)\n +\}$/.exec(body);
@@ -201,6 +214,95 @@ function guardAt(source, index) {
   return {op, condition, when:op === "&&" || op === "if", short:!!short};
 }
 
+// Describe only closed operands in a short lexical prefix of this
+// view. All words in a label must resolve here, including the mapping root.
+// Keep the load's own binder and never call it the current storage value.
+function storageHint(source, row) {
+  const limit = Math.max(0, row.index - 6144);
+  const prefix = source.slice(limit, row.index);
+  if (limit && !prefix.includes("\n")) return;
+  const lines = prefix.slice(limit ? prefix.indexOf("\n") + 1 : 0).split("\n").slice(-48);
+  if (lines.pop().trimStart().replace(meters, "")) return;
+  let locals = new Map();
+  const scopes = [];
+  function word(text, depth = 0) {
+    if (depth > 5) return;
+    if (/^(?:\d{1,15}|0x[0-9a-f]{1,12})$/.test(text)) return text;
+    if (text === "evm.caller()") return "调用者";
+    if (text === "evm.callvalue()") return "调用金额";
+    if (text === "evm.address()") return "当前地址";
+    const head = /^abi\.head\((\d{1,5})\)$/.exec(text);
+    if (head) return "参数字 " + head[1];
+    const arg = /^cast<address>\((.+)\)$/.exec(text);
+    if (arg) {
+      const v = word(arg[1],depth+1);
+      if (v && v.length <= 36) return "地址(" + v + ")";
+      return;
+    }
+    const pair = /^slot\.mapping\((.+), ([^,]+)\)$/.exec(text);
+    if (pair) {
+      const root = word(pair[1],depth+1), key = word(pair[2],depth+1);
+      if (root && key && root.length + key.length <= 42) return root + "[" + key + "]";
+      return;
+    }
+    return locals.get(text)?.word;
+  }
+  function plain(row) {
+    return row.trim().replace(meters, "").replaceAll(/@use\((x\d+)\)/g, "$1");
+  }
+  for (const line of lines) {
+    const stmt = plain(line);
+    const binding = /^(?:let|@inline) (x\d+) = ([^;{}"]+);$/.exec(stmt);
+    if (binding) {
+      const value = binding[2].replace(meters, "");
+      const load = /^evm\.([st])load\((.+)\)$/.exec(value);
+      const v = word(value);
+      if (load) locals.set(binding[1], {kind:load[1], slot:word(load[2])});
+      else if (v) locals.set(binding[1], {word:v});
+      else locals.delete(binding[1]);
+      continue;
+    }
+    // Enter a branch with its incoming locals. Closing the expression
+    // hides any previous definition of the result, even if the arms agree.
+    const core = stmt.replaceAll(meter, "");
+    const branch = /^(?:let (x\d+) = )?(?:if|unless) [^{};"]+ \{$/.exec(core);
+    if (branch) {
+      scopes.push({before:locals, result:branch[1]});
+      locals = new Map(locals);
+    } else if (core === "} else {" && scopes.length) {
+      locals = new Map(scopes.at(-1).before);
+    } else if (core === "};" && scopes.length) {
+      const {before, result} = scopes.pop();
+      locals = before;
+      if (result) locals.delete(result);
+    } else if (/^(?:if|unless) [^{};"]+ \{ (?:revert hex""|invalid) \};$/.test(core)) {
+      continue;
+    } else if (!/^evm\.[st]store\([^{};"]+\);$/.test(core)) {
+      // An unsupported binder or expression supplies no local facts.
+      // Retain an outer scope only when this line has no block boundary.
+      locals.clear();
+      if (/[{}]/.test(core)) scopes.length = 0;
+    }
+  }
+  const tail = source.slice(row.index, row.index + 512);
+  const eol = tail.indexOf("\n");
+  if (eol < 0 && row.index + tail.length < source.length) return;
+  const store = /^evm\.([st])store\((.+), (.+)\);?$/.exec(plain(eol < 0 ? tail : tail.slice(0,eol)));
+  if (!store || store[1] + "store" !== row.kind) return;
+  const slot = word(store[2]);
+  if (!slot) return;
+  let value = word(store[3]);
+  const change = /^\((x\d+) ([+-]) (.+)\)$/.exec(store[3]);
+  if (change) {
+    const read = locals.get(change[1]), delta = word(change[3]);
+    if (read?.kind === store[1] && read.slot === slot && delta)
+      value = "该槽读值 " + change[1] + " " + (change[2] === "+" ? "+" : "−") + " " + delta;
+  }
+  if (!value || slot.length + value.length > 72) return;
+  const kind = store[1] === "t" ? "瞬态" : "";
+  return kind + (slot.endsWith("]") ? "映射 " : "槽 ") + slot + " ← " + value;
+}
+
 function outlineRow(source, row, i) {
   const item = document.createElement("button");
   item.type = "button";
@@ -228,6 +330,14 @@ function outlineRow(source, row, i) {
     item.setAttribute("aria-label", at.textContent + "，" + label.textContent + "。" + hint);
     item.append(dir);
   } else {
+    const hint = row.group === "write" && storageHint(source, row);
+    if (hint) {
+      const detail = document.createElement("span");
+      detail.className = "storage-hint";
+      detail.textContent = hint;
+      item.append(detail);
+      item.title = "语法线索 · " + hint + "\n" + text;
+    }
     snippet.textContent = text.length === 180 ? text.slice(0,177) + "…" : text;
   }
   item.append(snippet);
@@ -422,7 +532,7 @@ export function mountSections(model, code, actions, signal, restore) {
       const id = "f" + def.id, body = def.body;
       const source = reading.slice(body.readingStart, body.readingEnd);
       const message = messageOf(source);
-      const title = labelOf(source, message);
+      const title = labelOf(source, message, def);
       const part = {id, start:def.start, end:body.end + 2, readingStart:def.readingStart,
         readingEnd:body.readingEnd + 2, label:id + " · " + title, def};
       add(head, part);
@@ -479,7 +589,9 @@ export function mountSections(model, code, actions, signal, restore) {
   function show(part, remember = true, call) {
     if (!part || part === active) return;
     if (remember) {
-      stack.push({part:active, left:code.scrollLeft, top:code.scrollTop, metered, call});
+      // A temporary caller can display an arm other than the linked entry.
+      stack.push({part:active, linkedSelector:actions.entry?.selector,
+        left:code.scrollLeft, top:code.scrollTop, metered, call});
       if (stack.length > 48) stack.shift();
     }
     anchor = null;
@@ -489,11 +601,18 @@ export function mountSections(model, code, actions, signal, restore) {
   }
   function mark(from, to, kind) {
     const target = actions.range(view, from, to);
-    // Carry a selection through a gas toggle only via a paired occurrence
+    // Carry an outline selection through a gas toggle only via a paired occurrence
     // beginning at this exact token. Equal text or a row number won't do.
     const id = kind && target.startContainer.parentElement.closest(".occurrence")?.dataset.occurrence;
     const loc = id && model.occurrences.get(id);
-    anchor = loc && location(loc)[0] === from ? loc : null;
+    highlight(target, loc && location(loc)[0] === from ? {row:loc} : null);
+  }
+  function markCall(call) {
+    // Helper invocations have paired spans of their own, outside the outline.
+    highlight(actions.range(view, ...location(call)), {call});
+  }
+  function highlight(target, position) {
+    anchor = position;
     if (CSS.highlights) CSS.highlights.set("section-target", new Highlight(target));
     actions.reveal(target);
   }
@@ -517,8 +636,10 @@ export function mountSections(model, code, actions, signal, restore) {
   }
   function visitCall(use) {
     const caller = containing(use) || parts.get("main") || entire;
+    const fromHelper = active.def;
     show(caller);
-    mark(...location(use));
+    if (fromHelper) markCall(use);
+    else mark(...location(use));
   }
   function fillJumps() {
     const label = option(jump, "", "操作定位");
@@ -576,7 +697,11 @@ export function mountSections(model, code, actions, signal, restore) {
           if (call) show(part, true, call);
         });
       });
-      restored = outline(source, rows, n === 1024, anchor && location(anchor)[0]);
+      restored = outline(source, rows, n === 1024, anchor?.row && location(anchor.row)[0]);
+      if (anchor?.call) {
+        const [from,to] = location(anchor.call);
+        restored = {from,to};
+      }
       label.textContent = successors.size ? "后续分支 " + successors.size + " · 操作 " + countText(n) :
         "操作定位 · " + (n === 1024 ? "前 1,024" : countText(n));
     }
@@ -635,9 +760,9 @@ export function mountSections(model, code, actions, signal, restore) {
     const dest = stack.pop();
     if (!dest) return;
     show(dest.part, false);
-    if (event && dest.part.selector && actions.entry?.selector && dest.part.selector !== actions.entry.selector)
-      actions.entry.select(dest.part.selector);
-    if (dest.call) mark(...location(dest.call));
+    if (event && actions.entry && dest.linkedSelector !== actions.entry.selector)
+      actions.entry.select(dest.linkedSelector);
+    if (dest.call) markCall(dest.call);
     else if (dest.metered === metered) code.scrollTo(dest.left, dest.top);
   };
   code.addEventListener("click", e => {
@@ -680,7 +805,9 @@ export function mountSections(model, code, actions, signal, restore) {
     });
     if (!origin) return;
     e.stopImmediatePropagation();
-    show(part, true, origin === part ? undefined : origin);
+    const open = () => show(part, true, origin === part ? undefined : origin);
+    if (origin !== part && e.pointerType === "touch" && actions.previewCall?.(e, word[0], open)) return;
+    open();
   }, {capture:true, signal});
   signal.addEventListener("abort", () => {
     clearSyntax();

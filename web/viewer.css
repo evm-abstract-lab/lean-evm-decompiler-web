@@ -504,6 +504,11 @@ html:has(#formal-fullscreen[open]) { overflow: hidden; }
   grid-template-columns: minmax(6ch, max-content) minmax(8em, 31%) max-content minmax(0, 1fr);
 }
 #outline-rows .guard-direction { color: #ffcf9c; }
+#outline-rows .storage-hint {
+  grid-column: 2 / -1; grid-row: 2; color: #b5d4ff;
+  white-space: normal; overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
+}
+#outline-rows button:has(.storage-hint) code { grid-column: 3; grid-row: 1; }
 #outline-rows code { color: #e1e7f4; font: 12px/1.45 var(--mono); }
 #outline-rows :is(code, span) { overflow: hidden; text-overflow: ellipsis; }
 #formal-fullscreen #section-nav:not(.revealed) ~ #reading-panes #section-outline { display: none; }
@@ -525,6 +530,7 @@ html:has(#formal-fullscreen[open]) { overflow: hidden; }
     grid-template-columns: minmax(6ch, max-content) minmax(0, 1fr) auto; gap: 1px 7px; padding-inline: 3px;
   }
   #outline-rows code { grid-column: 2 / -1; }
+  #outline-rows button:has(.storage-hint) code { grid-column: 2 / -1; grid-row: 3; }
   #outline-rows .guard-condition, #outline-rows button:is(:focus, [aria-current]) span:nth-child(2) {
     white-space: normal; overflow-wrap: anywhere;
   }
@@ -562,12 +568,18 @@ html:has(#formal-fullscreen[open]) { overflow: hidden; }
 }
 @media (max-width: 560px) {
   #section-size { order: 5; margin: 0 0 0 auto; }
-  #section-nav:has(#section-all:disabled) :is(#section-size,#section-context) { display: none; }
+  #section-nav:has(#section-all:disabled) :is(#section-size,#section-context,#section-all,#section-back:disabled) {
+    display: none;
+  }
+  #section-nav:has(#section-all:disabled) #section-select { flex-basis: 0; }
+  #section-nav:has(#section-all:disabled) #section-jump { width: 122px; }
   #formal-fullscreen #formal-panel .copy { padding-inline: 2px; font-size: 11px; }
   #formal-fullscreen #toggle-source svg, #formal-fullscreen #toggle-wrap svg { display: none; }
-  #section-nav #section-select { width: 0; flex-basis: 20vw; }
-  #section-nav #section-jump { width: 29%; }
-  #section-context { order: 4; flex: 1 0 62%; font-size: 11px; }
+  /* Group the scope controls on the first line. The next line has
+     room for a four-digit operation count and the excerpt size. */
+  #section-nav #section-select { flex-basis: calc(100% - 172px); }
+  #section-nav #section-jump { width: 136px; }
+  #section-context { order: 4; flex: 1 0 6em; font-size: 11px; }
   #section-nav :is(select,button) { height: 30px; padding: 0 4px; }
   #section-size, #section-context { line-height: 1.2; }
 }
