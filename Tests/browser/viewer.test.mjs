@@ -1607,21 +1607,22 @@ test("entry links select the checked Router02 and WETH9 excerpts before the firs
     if (name === "router02") {
       // Following the length out to the full prelude and back must
       // restore the chain, including the original reference in this arm.
-      const from = reading.indexOf("x5 >= 160");
+      assert.ok(reading.includes("((x0 - 4) >= 160)"));
+      const from = reading.indexOf("x18 == 0");
       assert.ok(from > 0);
-      await inspectToken(page, code, "x5", from);
+      await inspectToken(page, code, "x18", from);
       await page.getByRole("button", {name:"跟踪引用 x0", exact:true}).click();
       await page.getByRole("button", {name:"查看全文声明"}).click();
       assert.match(await page.locator("#term-example").textContent(), /let x0 = evm\.calldatasize\(\)/);
       await page.getByRole("button", {name:"回到引用"}).click();
       assert.equal(await code.textContent(), reading);
-      const up = page.getByRole("button", {name:"回到上一层 x5", exact:true});
+      const up = page.getByRole("button", {name:"回到上一层 x18", exact:true});
       assert.equal(await up.count(), 1);
       await up.click();
-      assert.match(await page.locator("#term-example").textContent(), /let x5 = \(x0 - 4\)/);
+      assert.match(await page.locator("#term-example").textContent(), /let \(x13, x18\) = f\d+\(x10, x12, x0\)/);
       await page.getByRole("button", {name:"查看声明", exact:true}).click();
       await page.getByRole("button", {name:"回到引用"}).click();
-      assert.equal(await page.evaluate(() => CSS.highlights.get("lang-term").values().next().value.toString()), "x5");
+      assert.equal(await page.evaluate(() => CSS.highlights.get("lang-term").values().next().value.toString()), "x18");
       await page.keyboard.press("Escape");
       await page.evaluate(() => getSelection().removeAllRanges());
       await page.setViewportSize({width:390,height:844});
@@ -4407,14 +4408,16 @@ test("Router02 loads both complete projections and links its source with no RPC"
   assert.equal(await code.textContent(), excerpt);
   const ordering = defs.find(def =>
     artifact.formal.reading.startsWith("if (x0 < 0xc02a", def.body.readingStart));
-  assert.ok(ordering && ordering.calls.length > 4);
+  assert.ok(ordering && ordering.calls.length === 12);
   const decision = actions.locator("option").filter({hasText:"条件选择 · (x0 < 0xc02a"}).first();
   await actions.selectOption(await decision.getAttribute("value"));
   assert.equal(await scopes.inputValue(), "f" + ordering.id);
-  assert.match(await code.textContent(), /^fn f\d+\(x0: uint256\) -> \(uint256, uint256\)/);
+  assert.match(await code.textContent(), /^fn f\d+\(x0: uint256\) -> \(uint256, uint256, bool\)/);
+  assert.ok((await code.textContent()).includes("(" + weth + ", x0, true)"));
+  assert.ok((await code.textContent()).includes("(x0, " + weth + ", false)"));
   await page.locator("#toggle-gas").click();
-  assert.match(await code.textContent(), /@gas\(1, 3, 3\) \(0xc02a/);
-  assert.match(await code.textContent(), /@gas\(3, 3, 3, 8\) \(x0, 0xc02a/);
+  assert.ok((await code.textContent()).includes("@gas(1, 3, 3) (" + weth + ", x0, true)"));
+  assert.ok((await code.textContent()).includes("@gas(3, 3, 3, 8) (x0, " + weth + ", false)"));
   await page.locator("#toggle-gas").click();
   await page.locator("#section-back").click();
   assert.equal(await code.textContent(), excerpt);
