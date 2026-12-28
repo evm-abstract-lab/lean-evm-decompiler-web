@@ -1233,6 +1233,71 @@ function inferredLayouts({a, full, reading}, project) {
     .map(f => ({...f, params: f.params.map(withUses), branch: validArm(f) ? f.branch : undefined}));
 }
 
+// Only use the conditional fees paired with this exact test. The budget
+// starts after its unconditional jump. A zero on the inactive arm cannot
+// consume gas or move the first failing checkpoint.
+function choicePreview(model, selected) {
+  const arms = [[], []], total = [0, 0];
+  const rows = model.a.formal.certificate.rows;
+  for (let step = selected.test.step + 1; step < rows.length; step++) {
+    const fee = model.choiceLinks.get(step + ".resource");
+    if (fee?.test !== selected.test) break;
+    const arm = fee.yes ? 0 : 1;
+    total[arm] += fee.cost;
+    if (!nat(total[arm]) || arms[arm].length >= 64 || fee.bit !== selected.bit) return;
+    arms[arm].push({pc:rows[step].pc, cost:fee.cost});
+  }
+  if (!total[0] || !total[1]) return;
+  const panel = element("details", "fee-preview");
+  panel.append(element("summary", "", "试算 " + selected.bit + " 的两条路径"));
+  let arm = selected.yes ? 0 : 1;
+  const switches = element("div", "fee-switch");
+  const paths = total.map((sum, i) => button((i ? "假" : "真") + " · " + sum + " gas", "", () => {
+    arm = i;
+    update();
+  }));
+  switches.append(...paths);
+  const budget = element("input"), value = element("output");
+  budget.type = "range";
+  budget.min = "0";
+  budget.max = String(Math.max(...total));
+  budget.value = String(total[arm]);
+  budget.setAttribute("aria-label", "本组条件费用开始时的 gas");
+  const label = element("label", "fee-budget", "进入本组时");
+  label.append(budget, value);
+  const list = element("div", "fee-list"), status = element("p", "fee-status");
+  status.setAttribute("role", "status");
+  function update() {
+    paths.forEach((b, i) => b.setAttribute("aria-pressed", String(i === arm)));
+    let left = budget.valueAsNumber, failed;
+    value.textContent = left + " gas";
+    list.replaceChildren();
+    for (const row of arms[arm]) {
+      const paid = !failed && row.cost <= left;
+      const cell = element("span", failed ? "skipped" : paid ? "paid" : "failed");
+      cell.append(element("small", "", "PC " + row.pc), element("b", "", String(row.cost)));
+      cell.title = "PC " + row.pc + " · " + row.cost + " gas · " +
+        (failed ? "尚未执行" : paid ? "可以支付" : "余额不足");
+      list.append(cell);
+      if (paid) left -= row.cost;
+      else if (!failed) failed = row;
+    }
+    status.textContent = failed ?
+      "PC " + failed.pc + " 需要 " + failed.cost + " gas，余 " + left + "，支付失败。" :
+      "本组付完，剩余 " + left + " gas。";
+    status.append(element("span", "", failed ? "普通子调用返还 0 gas。" : "前后指令另计。"));
+  }
+  budget.oninput = update;
+  panel.append(switches, label, list, status);
+  panel.ontoggle = () => {
+    if (!panel.open || !panel.isConnected) return;
+    const pane = panel.closest(".trace-detail");
+    pane.scrollTop = Math.max(0, panel.offsetTop - 4);
+  };
+  update();
+  return panel;
+}
+
 // A missing arm must not make another comparison look unique. Count
 // the original records, then use only the checked paired branch. Different
 // selectors may legitimately share a body.
@@ -1917,12 +1982,18 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
       }
     }
     const choices = new Set();
+    let selectedFee;
     for (const id of ids) {
       const link = model.choiceLinks.get(id);
       if (!link || choices.has(link.test.id)) continue;
       choices.add(link.test.id);
+      selectedFee = link;
       const label = link.bit + (link.yes ? " 为真时" : " 为假时") + "扣 " + link.cost + " gas · 查看判断";
       reverseLinks.append(button(label, "link-chip choice-link", () => forward(link.test, true)));
+    }
+    if (choices.size === 1) {
+      const preview = choicePreview(model, selectedFee);
+      if (preview) reverseLinks.append(preview);
     }
     const subject = active.loc ? roles[active.loc.role] + " " + active.loc.id :
       (active.mode === "byte" ? "字节 " + active.offset + " · " :
