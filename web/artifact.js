@@ -313,6 +313,7 @@ function inspectArtifact(a, expected) {
         (!previous || previous.step < loc.step) && (early.get(loc) ?? inOrder)(loc) &&
         loc.origins.length === 1 && loc.origins[0].pc === r.pc && loc.origins[0].kind === "gas-checkpoint",
         "资源检查点与证书行不一致。");
+      if (charge.image) charge.step = loc.step;
       if (charge.sample !== undefined) {
         replySamples++;
         const value = model.occurrences.get(loc.step + ".value");
@@ -332,6 +333,8 @@ function inspectArtifact(a, expected) {
       }
       previous = loc;
     }
+    checkImagePrices(model, cert.rows, visible, metered.imageFees);
+    checkImageWrites(metered.updates, body, cert.rows);
     const replyCalls = model.functions.reduce((n, d) => d.replyBuffer ? n + d.calls.length : n, 0);
     requireField(replySamples === 3 * replyCalls, "资源检查点与证书行不一致。");
   } else {
@@ -829,6 +832,222 @@ function innerCalls(defs, full, visible, conflict) {
   return expected;
 }
 
+const imageTuple = / -> \((?:uint256, )+bytes\) \{$/;
+
+function imageWords(text, image) {
+  for (const [name,id] of text.matchAll(/\bx(\d+)\b/g))
+    if (name === image || Number(id) >= 65536) return false;
+  return true;
+}
+
+// A byte result is the last, uniquely named slot of a tuple with the
+// declared arity. Compact bindings name the same consecutive slots.
+function imageResult(header, line, conflict) {
+  if (header.endsWith(" -> bytes {")) {
+    requireField(/^ *buffer = $/.test(line), conflict);
+    return;
+  }
+  const result = imageTuple.exec(header);
+  const names = /^ *let \(([^)]+)\) = $/.exec(line)?.[1];
+  requireField(result && names, conflict);
+  const count = result[0].split(", ").length;
+  const span = /^x(0|[1-9]\d*)\.\.x(0|[1-9]\d*)$/.exec(names);
+  if (span) {
+    requireField(nat(Number(span[2])) && Number(span[2]) - Number(span[1]) === count - 1, conflict);
+    return "x" + span[2];
+  }
+  const slots = names.split(", ");
+  requireField(slots.length === count && new Set(slots).size === count &&
+    slots.every(x => /^x(?:0|[1-9]\d*)$/.test(x) && nat(Number(x.slice(1)))), conflict);
+  return slots.at(-1);
+}
+
+// Use the projection's parsed fees. A dynamic charge may itself contain
+// commas. The reading links must cover exactly the operand being charged.
+function imageMeter(metered, start, readingStart, readingEnd, conflict) {
+  const prices = [];
+  let at = start + 5; // @gas(
+  do {
+    const price = metered.charges.get(at);
+    requireField(price?.readingStart === readingStart && !price.image, conflict);
+    price.readingEnd = readingEnd;
+    price.image = true;
+    prices.push(price);
+    at = price.end + 2; // ", " or ") "
+  } while (metered.charges.has(at));
+  return {prices, end:at};
+}
+
+// Fee operands always print constants in decimal.
+const imageDecimal = s => s.startsWith("0x") ? BigInt(s).toString() : s;
+
+// An overlay can consume the last byte result in place of an immediate
+// install. Its final price belongs to the write itself. MCOPY still
+// reads buffer, so it must retain the separate installation.
+function imageWrite(full, visible, metered, start, first, output, conflict) {
+  const last = visible.indexOf(10, first) - 1;
+  requireField(last > first && visible[last] === 59, conflict);
+  const text = decoder.decode(visible.subarray(first, last));
+  const write = /^buffer = overlay\((x\d+), (\w+), (.+)\)$/.exec(text);
+  requireField(write && write[1] === output && copyOperand(write[2]), conflict);
+  const copy = /^slice_zero_padded\(evm\.calldata\(\), (\w+), (\w+)\)$/.exec(write[3]);
+  const store = /^pack_bytes<uint(8|256)>\((.+)\)$/.exec(write[3]);
+  // StoreBytes.encode may compact constants as a complement or shift.
+  const value = store && /^(?:evm\.not\((\w+)\)|\((\w+) << (0|[1-9]\d{0,2})\))$/.exec(store[2]);
+  requireField(copy ? copyOperand(copy[1]) && copyOperand(copy[2]) :
+    store && (copyOperand(store[2]) || (value && copyOperand(value[1] ?? value[2]) &&
+      (value[3] === undefined || Number(value[3]) < 256))), conflict);
+  requireField(imageWords(write[2] + ", " + write[3], output), conflict);
+  const opcode = copy ? 0x37 : store[1] === "8" ? 0x53 : 0x52;
+  const size = copy ? imageDecimal(copy[2]) : opcode === 0x53 ? "1" : "32";
+  const fee = "memory(3, " + imageDecimal(write[2]) + ", " + size + ", " + (copy ? 3 : 0) + ")";
+  const {prices, end} = imageMeter(metered, start, first, last, conflict);
+  requireField(prices.at(-1).fee === fee &&
+    decoder.decode(full.subarray(end, end + text.length + 2)) === text + ";\n", conflict);
+  const updates = (metered.updates ??= new Map());
+  requireField(!updates.has(first), conflict);
+  updates.set(first, {prices, opcode, start:end, end:end + text.length, readingEnd:last});
+}
+
+function checkImageWrites(updates, body, rows) {
+  if (!updates) return;
+  const conflict = "缓冲区写入、费用与来源位置不一致。";
+  let left = updates.size;
+  for (const loc of body) {
+    if (loc.role !== "statement") continue;
+    const write = updates.get(loc.readingStart);
+    if (!write) continue;
+    const {prices, opcode, start, end, readingEnd} = write;
+    const row = rows[loc.step];
+    const first = loc.step + 1 - prices.length;
+    requireField(!write.seen && loc.start === start && loc.end === end && loc.readingEnd === readingEnd &&
+      row.opcode === opcode && structuredCharge(row, prices.at(-1).fee) && loc.origins.length === 1 &&
+      loc.origins[0].pc === row.pc && loc.origins[0].kind === "operation" &&
+      prices.every((p,i) => p.step === (i + 1 === prices.length ? undefined : first + i)), conflict);
+    write.seen = true;
+    left--;
+  }
+  requireField(!left, conflict);
+}
+
+// Images.forward replaces the installation between two calls with a
+// priced byte argument. Check each adjacent pair in the message, never
+// a local with the same number in a different arm or a declaration.
+function imageCalls(calls, defs, full, visible, metered, conflict) {
+  const prefix = (bytes, at) => decoder.decode(bytes.subarray(bytes.lastIndexOf(10, at - 1) + 1, at));
+  const follows = (bytes, at, suffix) => decoder.decode(bytes.subarray(at, at + suffix.length)) === suffix;
+  for (const [i, {id, use, image}] of calls.entries()) {
+    const next = calls[i + 1]?.image;
+    const def = defs[id];
+    const tuple = imageTuple.test(def.header);
+    if (!image && !next && !tuple) continue;
+    const line = prefix(visible, use.readingStart);
+    const indent = /^ */.exec(line)[0];
+    const gap = ";\n" + indent;
+    const write = tuple && !next && follows(full, use.end, gap + "@gas(") &&
+      follows(visible, use.readingEnd, gap + "buffer = ");
+    // A plain named tuple must still be installed when no handoff
+    // follows. Keep legacy discard patterns outside this new path.
+    if (!image && !next && !write && (!def.buffered || !/^ *let \([x\d., ]+\) = $/.test(line))) continue;
+    requireField(line === prefix(full, use.start), conflict);
+    const output = imageResult(def.header, line, conflict);
+    requireField(!next || next === output, conflict);
+    const suffix = output && !next && !write ? gap + "buffer = " + output + ";\n" : ";\n";
+    requireField(follows(full, use.end, suffix) && follows(visible, use.readingEnd, suffix), conflict);
+    if (write) imageWrite(full, visible, metered, use.end + gap.length,
+      use.readingEnd + gap.length, output, conflict);
+    if (!image && (!def.buffered || (!next && !write))) continue;
+
+    // Check the first argument of both calls. Only the incoming local
+    // requires a price. A plain buffer can also be passed unpriced.
+    const head = ("f" + id + "(").length;
+    const first = use.readingStart + head;
+    const args = decoder.decode(visible.subarray(first, use.readingEnd));
+    const start = use.start + head;
+    if (!image && use.end - start === args.length) {
+      requireField(follows(full, start, args), conflict);
+      continue;
+    }
+    const {prices, end} = imageMeter(metered, start, first, first + (image || "buffer").length, conflict);
+    requireField(follows(full, start, "@gas(") && decoder.decode(full.subarray(end, use.end)) === args, conflict);
+    (metered.imageFees ??= []).push({def, use, args, prices});
+    if (!image) continue;
+    const prior = calls[i - 1];
+    requireField(prior && prior.use.end + 2 + line.length === use.start &&
+      prior.use.readingEnd + 2 + line.length === use.readingStart &&
+      prefix(full, prior.use.start).startsWith(indent + "let (") &&
+      imageWords(args.slice(image.length), image), conflict);
+    if (!def.images) {
+      // The receiver must use its private argument. Exclude ambient
+      // buffer accesses, nested calls and frame operations.
+      const b = def.body;
+      const body = decoder.decode(visible.subarray(b.readingStart, b.readingEnd)).replace(/"[^"\n]*"/g, '""');
+      const native = /\bevm\.(?!(?:addmod|mulmod|exp|not|byte|clz|sdiv|smod|sar|slt|sgt|signextend|iszero|keccak256)\b)/;
+      requireField(!def.composed && !native.test(body) &&
+        !/\b(?:buffer|stop|return|revert|invalid|resource|abi\.(?:head|field|element))\b/.test(body), conflict);
+      def.images = new Map();
+    }
+    def.images.set(use, prior.id);
+  }
+}
+
+// A single fee can be wholly represented by the first operation in
+// the declaration. Match that location only if each expanded invocation
+// has exactly one such step. Shared prefixes use priceOrder's call order.
+function firstImageSteps(model, def) {
+  const b = def.body;
+  const calls = paymentWindows(model.functions).find(d => d.body === b)?.calls;
+  const steps = [];
+  let first = b.end;
+  for (const loc of model.a.mapping) {
+    if (loc.start < b.start || loc.start > first || loc.end > b.end ||
+        !loc.origins.some(o => o.kind === "operation")) continue;
+    if (loc.start < first) {
+      first = loc.start;
+      steps.length = 0;
+    }
+    steps.push(loc.step);
+  }
+  const result = new Map();
+  if (steps.length === calls?.length && new Set(steps).size === steps.length) {
+    steps.sort((a,b) => a - b);
+    calls.forEach((use,i) => result.set(use.end, steps[i]));
+  }
+  return result;
+}
+
+// A trailing fee can be the first value or statement of the callee
+// (or its shared prefix). It has a body link instead of a resource.
+// For a plain word access, resolve a formal offset at this call.
+function checkImagePrices(model, rows, visible, imageFees) {
+  const conflict = "资源检查点与证书行不一致。";
+  const access = /^(?:overlay|unpack_bytes<uint256>\(slice_zero_padded)\(x\d+, (\w+), /;
+  const entries = new Map();
+  for (const {def, use, args, prices} of imageFees ?? []) {
+    const owner = model.functions[def.composed?.callee ?? def.id];
+    requireField(owner, conflict);
+    let first = prices[0].step;
+    if (first === undefined && prices.length === 1) {
+      if (!entries.has(owner)) entries.set(owner, firstImageSteps(model, owner));
+      first = entries.get(owner).get(use.end - Number(owner !== def));
+    }
+    requireField(nat(first) && prices.every((price, i) => {
+      const step = first + i;
+      if (price.step !== undefined) return price.step === step;
+      if (i + 1 !== prices.length || !rows[step] || !structuredCharge(rows[step], price.fee)) return false;
+      const loc = model.occurrences.get(step + ".value") ?? model.occurrences.get(step + ".statement");
+      const b = owner.body;
+      if (!loc || loc.step !== step || loc.start < b.start || loc.end > b.end ||
+          loc.readingStart < b.readingStart || loc.readingEnd > b.readingEnd ||
+          !loc.origins.some(o => o.pc === rows[step].pc && o.kind === "operation")) return false;
+      const offset = access.exec(decoder.decode(visible.subarray(loc.readingStart, loc.readingEnd)))?.[1];
+      if (!offset) return true;
+      const actual = offset.startsWith("x") ? args.slice(0, -1).split(", ")[Number(offset.slice(1))] : offset;
+      return actual && copyOperand(actual) && memoryCharge.exec(price.fee)?.[1] === imageDecimal(actual);
+    }), conflict);
+  }
+}
+
 function functionsIn(formal, full, visible, prefix, metered) {
   const {project} = metered;
   const conflict = "函数声明、调用位置与正文不一致。";
@@ -943,7 +1162,7 @@ function functionsIn(formal, full, visible, prefix, metered) {
     }
     const messages = failure ? guardMessages(decoder.decode(visible.subarray(p.readingStart, p.readingEnd))) : undefined;
     index.push({...def, choice, failure, pivot, messages, start: at, readingStart: readingAt, header: header.trimEnd(), cursor, wordLoad, wordPair, paddedRange, flagCondition,
-      word, reply, replyBuffer, sentinel, wordCopy:copy, copySuffix, copyImage, indexed, imageOnly, checked, buffered,
+      images:undefined, word, reply, replyBuffer, sentinel, wordCopy:copy, copySuffix, copyImage, indexed, imageOnly, checked, buffered,
       wordAddress:buffered && params.length === 3 && header.endsWith(") -> uint256 {\n  ") &&
         start === "unpa" && p.readingEnd - p.readingStart < 128
         ? indexedWord(decoder.decode(visible.subarray(p.readingStart, p.readingEnd))) : undefined,
@@ -971,19 +1190,20 @@ function functionsIn(formal, full, visible, prefix, metered) {
       const call = decoder.decode(visible.subarray(use.readingStart, use.readingEnd));
       const literal = def.word && /^f\d+\((0|[1-9]\d{0,4}|0x[1-9a-f][0-9a-f]{4,63})\)$/.exec(call);
       const head = "f" + def.id + "(";
+      const image = def.buffered && /^f\d+\((x(?:0|[1-9]\d*))(?=, |\))/.exec(call)?.[1];
       const parts = def.wordCopy && call.slice(head.length, -1).split(", ");
       const condition = def.failure && call.startsWith(head + "buffer, (") && call.endsWith(")") &&
         call.slice(head.length + "buffer, ".length, -1);
       let pricedChoice = false;
       const valid = condition ? supportedGuard(condition) :
         def.wordCopy ? call.endsWith(")") && parts.length === 4 &&
-        parts[0] === "buffer" && parts.slice(1).every(copyOperand) :
+        parts[0] === (image || "buffer") && parts.slice(1).every(copyOperand) :
         def.wordPair ? wordPairArguments(call) :
         def.wordLoad ? wordLoadArgument(call) :
         def.word ? literal && (literal[1].startsWith("0x") || Number(literal[1]) < 65536) :
         def.reply ? call === head + "evm.returndatasize(), evm.returndata())" :
         def.replyBuffer ? call === head + "evm.returndatasize(), buffer, evm.returndata())" :
-        (def.buffered ? /^f\d+\(buffer(?:, x(?:0|[1-9]\d*))*\)$/ :
+        (def.buffered && !image ? /^f\d+\(buffer(?:, x(?:0|[1-9]\d*))*\)$/ :
           /^f\d+\(x(?:0|[1-9]\d*)(?:, x(?:0|[1-9]\d*))*\)$/).test(call) &&
           call.split(", ").length === def.inputs;
       requireField(valid && call.startsWith(head) &&
@@ -1016,7 +1236,7 @@ function functionsIn(formal, full, visible, prefix, metered) {
             price.startsWith("@gas(") && price.endsWith(") ") && !price.includes("@", 1), conflict);
         }
       }
-      calls.push({id:def.id, use, condition, pricedChoice});
+      calls.push({id:def.id, use, condition, pricedChoice, image});
       previous = use.end;
     }
   }
@@ -1032,9 +1252,11 @@ function functionsIn(formal, full, visible, prefix, metered) {
         owner.calls.length >= 4 && owner.calls.every(use => use.start >= at)), conflict);
   }
   calls.sort((a,b) => a.use.start - b.use.start);
+  imageCalls(calls, index, full, visible, metered, conflict);
   guardedCalls(calls, index, visible, conflict);
   let i = 0, pos = readingAt, unit = 0;
   const main = decoder.decode(visible.subarray(readingAt));
+  requireField((main.match(/^ *buffer = overlay\(x/gm)?.length ?? 0) === (metered.updates?.size ?? 0), conflict);
   // Each full invocation has already been checked against its declaration.
   // Visit every unquoted function token and require exactly one anchor.
   const arg = String.raw`(?:x\d+|0x[0-9a-f]+|\d+|\((?:0x[0-9a-f]+|\d+) \+ x\d+\)|\(x\d+ \+ (?:0x[0-9a-f]+|\d+)\))`;
@@ -1363,15 +1585,17 @@ function joinedGuards(model, body, full, visible, metered, mainStart) {
     let lhs = before(start), target = {readingStart:here, readingEnd:one.readingEnd + 2};
     if (!lhs.fees.length) {
       // A forwarded field keeps its prefix. ReadTest moves the first
-      // jump's price list onto the literal to the right of ==.
+      // jump's price list onto its literal. Passing the first test must
+      // establish equality for both short-circuit polarities.
+      const comparison = pass ? " == " : " != ";
       const literal = / (0|[1-9]\d*|0x[1-9a-f][\da-f]*|evm\.not\(0\))\)$/.exec(raw(left.start, left.end))?.[1];
-      check(literal && text(left).endsWith(" == " + literal + ")"));
+      check(literal && text(left).endsWith(comparison + literal + ")"));
       const end = left.end - 1 - literal.length;
       lhs = before(end);
       target = {readingStart:project(end), readingEnd:left.readingEnd - 1};
       const field = direct(left.step - lhs.fees.length, "value");
       const prefix = before(field.start);
-      check(prefix.start === left.start + 1 && raw(field.end, lhs.start) === " == " &&
+      check(prefix.start === left.start + 1 && raw(field.end, lhs.start) === comparison &&
         raw(field.start, field.end) === text(field) && /^evm\.[a-z0-9]+\(\)$/.test(text(field)) &&
         site(rows[field.step]).name === text(field).slice(4, -2).toUpperCase());
       path(field.step - prefix.fees.length, field.step + 1);
@@ -2615,6 +2839,11 @@ function callAt(model, full, name, source, unit) {
     roles[index] = "索引";
     offset = "在 " + args[0] + " 中从 " + args[base] + " + 32 + 32 × " + args[index] +
       " 处按大端读取 32 字节。偏移按 256 位无符号整数计算，末尾不足时右侧补零。";
+  }
+  const from = def.images?.get(use);
+  if (from !== undefined) {
+    roles[0] = "输入缓冲区";
+    offset = args[0] + " 是上一条 f" + from + " 调用返回的缓冲区。" + (offset ?? "");
   }
   return {raw, first:first + raw.length - read.length, paid:raw !== read, offset,
     bindings:params.map((param, i) => param + " ← " + args[i] + (roles[i] ? " · " + roles[i] : "")).join("\n")};
