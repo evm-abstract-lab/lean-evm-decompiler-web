@@ -272,12 +272,16 @@ function storageHint(source, row) {
     // hides any previous definition of the result, even if the arms agree.
     const core = stmt.replaceAll(meter, "");
     const branch = /^(?:let (x\d+) = )?(?:if|unless) [^{};"]+ \{$/.exec(core);
-    if (branch) {
-      scopes.push({before:locals, result:branch[1]});
+    // A short circuit may bind locals in its right operand. Only its
+    // own closing delimiter restores the names visible before the test.
+    const short = /^let (x\d+) = \(([^{};"]+) (?:&&|\|\|) \{$/.exec(core);
+    const parent = scopes.at(-1);
+    if (branch || (short && oneOperand(short[2]))) {
+      scopes.push({before:locals, result:(branch || short)[1], close:branch ? "};" : "});"});
       locals = new Map(locals);
-    } else if (core === "} else {" && scopes.length) {
-      locals = new Map(scopes.at(-1).before);
-    } else if (core === "};" && scopes.length) {
+    } else if (core === "} else {" && parent?.close === "};") {
+      locals = new Map(parent.before);
+    } else if (core === parent?.close) {
       const {before, result} = scopes.pop();
       locals = before;
       if (result) locals.delete(result);

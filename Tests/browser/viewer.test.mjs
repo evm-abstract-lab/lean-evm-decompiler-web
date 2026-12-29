@@ -3259,6 +3259,46 @@ test("storage hints require matching loads within the local lexical scope",
   assert.deepEqual(errors, []);
 });
 
+test("storage hints respect nested short-circuit locals, result binders and closers",
+    {timeout: watchdog(25000)}, async t => {
+  const {page, errors} = await outlinePage(t);
+  const text = [
+    'let x1 = evm.caller();',
+    'let x2 = slot.mapping(5, x1);',
+    'let x3 = abi.head(1);',
+    'let x4 = evm.sload(x2);',
+    'let x5 = 7;',
+    'let x5 = @gas(3) ((x1 == 0) || @gas(10) {',
+    '  let x2 = 8;',
+    '  let x6 = (x3 && {',
+    '    let x2 = 9;',
+    '    evm.sstore(x2, x3);',
+    '    (x3 != 0)',
+    '  });',
+    '  evm.sstore(x2, x3);',
+    '  x6',
+    '});',
+    'evm.sstore(x2, (x4 - x3));',
+    'evm.sstore(x2, x5);',
+    'evm.sstore(x2, x6);',
+    'let x7 = (x3 || {',
+    '  let x2 = 1;',
+    '};',
+    'evm.sstore(x2, x3);'
+  ].join("\n");
+  await showOutline(page, text);
+  await page.locator("#outline-toggle").click();
+  await page.locator('#outline-options [data-group="write"]').click();
+  const rows = page.locator("#outline-rows button");
+  assert.deepEqual(await rows.evaluateAll(list => list.map(row =>
+    row.querySelector(".storage-hint")?.textContent ?? null)), [
+    "槽 9 ← 参数字 1", "槽 8 ← 参数字 1", "映射 5[调用者] ← 该槽读值 x4 − 参数字 1",
+    null, null, null
+  ]);
+  assert.equal(await page.locator("#formal-code").textContent(), text);
+  assert.deepEqual(errors, []);
+});
+
 test("the outline distinguishes direct short circuits, paid arms and unrelated exits",
     {timeout: watchdog(25000)}, async t => {
   const {page, errors} = await outlinePage(t);
