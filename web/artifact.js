@@ -31,8 +31,9 @@ function button(label, className, fn) {
 }
 
 function indexValue(map, key, value) {
-  if (!map.has(key)) map.set(key, []);
-  map.get(key).push(value);
+  const values = map.get(key);
+  if (values) values.push(value);
+  else map.set(key, [value]);
 }
 
 const roles = {statement: "整句", resource: "资源", value: "值"};
@@ -108,6 +109,39 @@ function checkGuardDiagnostic(guard, sites, pcIndex) {
 
 // The wire coordinates are half-open UTF-8 byte ranges. Decode slices only
 // at validated character boundaries. DOM UTF-16 positions are never PCs.
+// The native producer numbers links by step and role. Use a compact
+// table when the rows are dense and those names agree exactly. Older
+// identifiers and sparse maps retain the same exact string lookup.
+function indexOccurrences(links, count) {
+  const invalid = "高级节点或打印位置无效。";
+  const slot = role => role === "statement" ? 0 : role === "value" ? 1 : 2;
+  if (count >= 1024 && count <= links.length * 2) {
+    const table = new Uint32Array(count * 3);
+    let i = 0;
+    for (; i < links.length; i++) {
+      const loc = links[i];
+      if (loc.id !== loc.step + "." + loc.role) break;
+      const pos = 3 * loc.step + slot(loc.role);
+      requireField(!table[pos], invalid);
+      table[pos] = i + 1;
+    }
+    if (i === links.length) return {
+      get(id) {
+        if (typeof id !== "string") return;
+        const dot = id.indexOf(".");
+        if (dot < 1) return;
+        const pos = 3 * Number(id.slice(0, dot)) + slot(id.slice(dot + 1));
+        const loc = links[table[pos] - 1];
+        return loc?.id === id ? loc : undefined;
+      }
+    };
+  }
+  const map = new Map();
+  for (const loc of links) map.set(loc.id, loc);
+  requireField(map.size === links.length, invalid);
+  return map;
+}
+
 function inspectArtifact(a, expected) {
   requireField(a?.versions?.schema === "evm-decompiler-artifact" &&
     a.versions.producer === "lean-evm-decompiler" &&
@@ -158,12 +192,17 @@ function inspectArtifact(a, expected) {
     requireField(site && row.width === site.end - site.pc &&
       row.opcode === Number.parseInt(site.bytes.slice(2, 4), 16), "证书的指令位置与源字节不符。");
   }
+  const body = [];
+  let outOfOrder = false, prior = -1;
   for (const loc of a.mapping) {
-    requireField(typeof loc.id === "string" && !model.occurrences.has(loc.id) &&
+    requireField(typeof loc.id === "string" &&
       nat(loc.step) && loc.step < cert.rows.length && Object.hasOwn(roles, loc.role) &&
       Array.isArray(loc.origins), "高级节点或打印位置无效。");
-    model.occurrences.set(loc.id, loc);
-    if (loc.role === "resource") model.resources.push(loc);
+    if (loc.role === "resource") {
+      if (loc.step < prior) outOfOrder = true;
+      prior = loc.step;
+      model.resources.push(loc);
+    } else body.push(loc);
     for (const o of loc.origins) {
       const site = sites[pcIndex.get(o.pc)];
       // The current HIR stores the executable instruction at the physical
@@ -176,7 +215,7 @@ function inspectArtifact(a, expected) {
   }
   const full = encoder.encode(formal.text);
   const visible = encoder.encode(formal.reading);
-  const body = a.mapping.filter(loc => loc.role !== "resource");
+  model.occurrences = indexOccurrences(a.mapping, cert.rows.length);
   // Falling off the image has no physical STOP byte. A sequence of pushes
   // may have only resource links. A final value can also be unused.
   const last = cert.rows.at(-1);
@@ -194,23 +233,34 @@ function inspectArtifact(a, expected) {
     const prefix = header + '@code(hex"' + a.source.slice(2) + '")\n';
     const metered = checkMeteredProjection(formal, body, prefix, false, visible);
     project = metered.project;
-    model.functions = functionsIn(formal, full, visible, prefix, project);
+    model.functions = functionsIn(formal, full, visible, prefix, metered);
     const lastBody = model.functions.at(-1)?.body;
     mainStart = lastBody ? lastBody.end + 4 : prefix.length;
+    guardExits(model.functions, cert.rows, body, model.occurrences);
     const inOrder = priceOrder(model.functions);
+    let replySamples = 0;
     // Follow each call in order, then the individual charges in its
     // declaration. Inlining can reverse the visible positions.
-    model.resources.sort((left, right) => left.step - right.step);
+    if (outOfOrder) model.resources.sort((left, right) => left.step - right.step);
     let previous;
     for (const loc of model.resources) {
       const r = cert.rows[loc.step];
       const charge = metered.charges.get(loc.start);
       requireField(charge && loc.end === charge.end && structuredCharge(r, charge.fee) &&
         nat(loc.readingStart) && loc.readingStart === charge.readingStart &&
+        (charge.readingEnd === undefined || loc.readingEnd === charge.readingEnd) &&
         nat(loc.readingEnd) && loc.readingStart < loc.readingEnd && loc.readingEnd <= visible.length &&
         (!previous || previous.step < loc.step) && inOrder(loc) &&
         loc.origins.length === 1 && loc.origins[0].pc === r.pc && loc.origins[0].kind === "gas-checkpoint",
         "资源检查点与证书行不一致。");
+      if (charge.sample !== undefined) {
+        replySamples++;
+        const value = model.occurrences.get(loc.step + ".value");
+        requireField(r.opcode === 0x3d && value?.role === "value" && value.step === loc.step &&
+          value.start === charge.sample && value.end === charge.sample + 2 &&
+          value.origins.length === 1 && value.origins[0].pc === r.pc && value.origins[0].kind === "operation",
+          "资源检查点与证书行不一致。");
+      }
       if (charge.choice) {
         const {bit, yes, count} = charge.choice;
         const step = loc.step - count;
@@ -222,6 +272,8 @@ function inspectArtifact(a, expected) {
       }
       previous = loc;
     }
+    const replyCalls = model.functions.reduce((n, d) => d.replyBuffer ? n + d.calls.length : n, 0);
+    requireField(replySamples === 3 * replyCalls, "资源检查点与证书行不一致。");
   } else {
     const shift = checkPricePrefix(formal, model.resources, visible.length, cert.rows.length);
     project = position => position - shift;
@@ -389,27 +441,62 @@ function copyOperand(arg) {
     (/^(?:0|[1-9]\d{0,4})$/.test(value) && Number(value) < 65536);
 }
 
-// ReplyBuffer.body returns the old image on an empty reply. In the other
-// arm the cursor word, the header and the strict copy refer to distinct
-// versions of the image. Do not label an arbitrary three-argument branch.
-function replySentinel(body, priced) {
+// ReplyBuffer.body has two encodings. The older one binds each repeated
+// size. The other passes x0 to the two writes and the strict slice, keeping
+// each former read's payments *before* the next operation's own meter.
+function replySentinel(body, priced, start, {project, charges}) {
   const empty = /^if \(x0 == 0\) \{\n    \(x0, (0|[1-9]\d{0,4}|0x[1-9a-f][0-9a-f]{4,63}), x1\)/.exec(body);
   if (!empty || (!empty[1].startsWith("0x") && Number(empty[1]) >= 65536)) return null;
-  if (body !== `if (x0 == 0) {
+  const stored = body.includes("let x8 = x0;");
+  const names = stored ? ["@inline x4", "@inline x6", "let x8"] : ["@inline x5", "let x7", "@inline x9"];
+  const width = stored ? "x8" : "x0";
+  const samples = [];
+  // Normalize only variable fixed-price prefixes. The full body below
+  // determines the reading as compactProjection already checked every use.
+  const form = priced.replace(/((?:@inline|let) x\d+) = @gas\(((?:\d+, )*\d+)\) /g,
+    (attr, name, fees, index) => {
+      if (name !== names[samples.length]) return attr;
+      samples.push({fees, at:index + attr.indexOf("(") + 1});
+      return name + " = ";
+    })
+    .replace(/@gas\((?:\d+, )*(memory\([^)]+\))\) /g, "@gas($1) ")
+    .replace(/@gas\(\d+(?:, \d+)*\) (?=if |\(x0, |\(x3 \+ 32\);)/g, "");
+  if (samples.length !== 3 || !/^(?:\d+, )*2$/.test(samples[0].fees) ||
+      samples[1].fees !== "2" || samples[2].fees !== "2") return null;
+  const stores = stored ? `@inline x4 = x0;
+    let x5 = @gas(memory(3, 64, 32, 0)) overlay(x1, 64, pack_bytes<uint256>((x3 + abi.dynamic_size(@use(x4)))));
+    @inline x6 = x0;
+    let x7 = @gas(memory(3, x3, 32, 0)) overlay(x5, x3, pack_bytes<uint256>(@use(x6)));
+    let x8 = x0;` : `@inline x5 = @gas(memory(3, 64, 32, 0)) overlay(x1, 64, pack_bytes<uint256>((x3 + abi.dynamic_size(x0))));
+    let x7 = @gas(memory(3, x3, 32, 0)) overlay(@use(x5), x3, pack_bytes<uint256>(x0));`;
+  if (form !== `if (x0 == 0) {
     (x0, ${empty[1]}, x1)
   } else {
-    let x3 = unpack_bytes<uint256>(slice_zero_padded(x1, 64, 32));
-    let x5 = overlay(x1, 64, pack_bytes<uint256>((x3 + abi.dynamic_size(x0))));
-    let x7 = overlay(x5, x3, pack_bytes<uint256>(x0));
-    let x8 = x0;
-    let x10 = overlay(x7, (x3 + 32), slice(x2, 0, x8));
+    let x3 = @gas(memory(3, 64, 32, 0)) unpack_bytes<uint256>(slice_zero_padded(x1, 64, 32));
+    ${stores}
+    @inline x9 = (x3 + 32);
+    let x10 = @gas(reply_range(3, x9, 0, ${width}, 3)) overlay(x7, @use(x9), slice(x2, 0, ${width}));
     (x0, x3, x10)
   }`) return null;
-  const dynamic = priced.match(/(?:memory|ranges|reply_range|account_range|exponent)\([^)]+\)/g);
-  if (dynamic?.join(";") !== "memory(3, 64, 32, 0);memory(3, 64, 32, 0);" +
-      "memory(3, x3, 32, 0);reply_range(3, x9, 0, x8, 3)") return null;
-  if (!/@inline x4 = @gas\((?:\d+, )*2\) x0;/.test(priced) ||
-      !priced.includes("@inline x6 = @gas(2) x0;") || !priced.includes("let x8 = @gas(2) x0;")) return null;
+  // Each outer meter belongs to the original sample's x0, including
+  // the prefix before the first sample. Resolve the third one to the
+  // length in slice, after the destination and the dynamic copy price.
+  const uses = ["abi.dynamic_size(x0)", "pack_bytes<uint256>(x0)", "slice(x2, 0, x0)"];
+  for (const [i, {fees, at}] of samples.entries()) {
+    const arg = stored ? "x0;" : uses[i];
+    const operand = priced.indexOf(arg, at);
+    if (operand < 0) return null;
+    const use = start + operand + arg.indexOf("x0");
+    const reading = project(use);
+    if (reading == null || project(use + 2) !== reading + 2) return null;
+    for (const price of fees.matchAll(/\d+/g)) {
+      const charge = charges.get(start + at + price.index);
+      if (!charge) return null;
+      charge.readingStart = reading;
+      charge.readingEnd = reading + 2;
+      if (price.index + price[0].length === fees.length) charge.sample = use;
+    }
+  }
   return empty[1];
 }
 
@@ -440,7 +527,7 @@ function indexedWord(body) {
   if (base !== index) return {base, index};
 }
 
-// A constant in this position is only emitted for WordRead.declaration.
+// A constant in a two-argument read requires the WordRead declaration.
 // Check the complete signature and both bodies. A two-argument function
 // with the same signature can perform an entirely different computation.
 const wordLoadBody = "unpack_bytes<uint256>(slice_zero_padded(x0, x1, 32))";
@@ -451,9 +538,191 @@ function wordLoadArgument(call) {
   return offset && (offset.startsWith("x") || (offset !== "64" && Number(offset) < 65536));
 }
 
+// The second read has its own expansion charge inside the helper.
+// Check the projections for both the dedicated constant reader and
+// an ordinary shared body with the same signature and two local offsets.
+function wordPairText(paid) {
+  const second = paid ? "@gas(3, memory(3, x2, 32, 0)) " : "";
+  return "let x3 = " + wordLoadBody + ";\n  let x4 = " + second +
+    "unpack_bytes<uint256>(slice_zero_padded(x0, x2, 32));\n  (x3, x4)";
+}
+
+const pairReading = wordPairText(false);
+const pairFormal = wordPairText(true);
+
+function wordPairArguments(call) {
+  const match = /^f\d+\(buffer, (0|[1-9]\d{0,4}), (0|[1-9]\d{0,4})\)$/.exec(call);
+  if (match) return match.slice(1).every(s => s !== "64" && Number(s) < 65536);
+  return /^f\d+\(buffer, x(?:0|[1-9]\d*), x(?:0|[1-9]\d*)\)$/.test(call);
+}
+
+// A helper consisting entirely of increments can disappear into one
+// arithmetic expression in the reading. Rebuild it in use order. Each
+// additional increment must advance past its own metered memory range.
+function offsetChain(reading, text, start, charges) {
+  const lines = text.split(";\n  ");
+  const last = lines.length - 1;
+  const first = /^@inline x1 = \(x0 \+ (0|[1-9]\d{0,4})\)$/.exec(lines[0]);
+  if (!first || last < 2 || lines[last] !== "@use(x" + last + ")") return;
+  let sum = Number(first[1]), value = "(x0 + " + sum + ")";
+  let at = start + lines[0].length + 4;
+  const increments = [sum];
+  for (let n = 2; n <= last; n++) {
+    const prev = "x" + (n - 1);
+    const line = lines[n - 1];
+    const prefix = "@inline x" + n + " = @gas(";
+    const suffix = ") (@use(" + prev + ") + ";
+    const split = line.indexOf(suffix);
+    if (!line.startsWith(prefix) || split <= prefix.length || !line.endsWith(")")) return;
+    const stride = line.slice(split + suffix.length, -1);
+    if (!/^[1-9]\d{0,4}$/.test(stride)) return;
+    sum += Number(stride);
+    if (sum >= 65536) return;
+    let seen = false;
+    for (let p = at + prefix.length; p < at + split;) {
+      const fee = charges.get(p);
+      if (!fee || fee.end <= p || fee.end > at + split) return;
+      const block = memoryCharge.exec(fee.fee);
+      if (block && block[1] === prev && block[2] === stride && block[3] === "0") seen = true;
+      else if (!/^\d+$/.test(fee.fee)) return;
+      if (fee.end !== at + split && line.slice(fee.end - at, fee.end - at + 2) !== ", ") return;
+      p = fee.end + 2;
+    }
+    if (!seen) return;
+    value = "(" + value + " + " + stride + ")";
+    increments.push(Number(stride));
+    at += line.length + 4;
+  }
+  return value === reading ? {sum, increments} : undefined;
+}
+
+// An ordered pair of tests can share a failure builder. Match the
+// condition at this specific call, including casts and literal operands.
+const guardWord = String.raw`(?:x(?:0|[1-9]\d*)|cast<address>\(x(?:0|[1-9]\d*)\)|0|[1-9]\d{0,4}|0x[1-9a-f][0-9a-f]{4,63})`;
+const guardExpression = String.raw`\(${guardWord} != ${guardWord}\)`;
+const guardTest = new RegExp("^" + guardExpression + "$");
+function supportedGuard(test) {
+  return guardTest.test(test) &&
+    test.slice(1, -1).split(" != ").every(x => !/^\d+$/.test(x) || Number(x) < 65536);
+}
+const guardLink = new RegExp("^;\\n *\\((" + guardExpression + ") \\|\\| revert $");
+
+function choiceGuard(body, inputs) {
+  const line = body.indexOf("\n");
+  const term = body.slice(3, line - 2);
+  const words = "(x" + inputs + "..x" + (inputs + 2) + ")";
+  if (!supportedGuard(term) || !body.startsWith("if " + term + " {\n    let " + words + " = if ") ||
+      !body.endsWith("\n    " + words + "\n  } else {\n    (0, 0, false)\n  }")) return;
+  if ([...term.matchAll(/\bx(\d+)\b/g)].every(m => Number(m[1]) < inputs)) return term;
+}
+
+// Show the literal used to construct a failure only for the complete
+// cursor, size and window expressions below. A call may still run out
+// of gas or return a slice affected by previous writes.
+function errorLiteral(body) {
+  const rows = body.split("\n    ");
+  const [cursor, ...rest] = rows;
+  if (cursor !== "let x2 = unpack_bytes<uint256>(slice_zero_padded(x0, 64, 32));") return;
+  // One offset can stay as a separate priced binding when its next
+  // operation falls outside the codec's inlining budget.
+  const split = rest.length === 5 && rest[0] === "let x3 = (x2 + 4);" &&
+    rest[1] === "let x5 = ((x2 + 36) + 32);";
+  if (rest.length !== 4 && !split) return;
+  const [pointer, load, size, window] = split ? rest.slice(1) : rest;
+  const match = /^(abi\.error_(copy|words)_window\(x0, x2, (ascii"[\x20-\x21\x23-\x5b\x5d-\x7e]*"|hex"(?:[0-9a-f]{2})*"), )x6, (x[78])\)$/.exec(window);
+  if (!match || load !== "let x6 = unpack_bytes<uint256>(" + match[1] + "64, 32));") return;
+  const count = match[3].startsWith("ascii") ? match[3].length - 7 : (match[3].length - 5) / 2;
+  if (match[2] === "copy") {
+    if (match[4] !== "x7" || count <= 32 || count > 64 ||
+        pointer !== "let x5 = (32 + (32 + (4 + x2)));" || size !== "let x7 = ((64 + x5) - x6);") return;
+  } else if (match[4] !== "x8" || count < 1 || count > 32 ||
+             !(split || pointer === "let x5 = (((x2 + 4) + 32) + 32);") || size !== "let x8 = (100 + (x2 - x6));") return;
+  return match[3];
+}
+
+function guardMessages(body) {
+  if (!body.startsWith("if x1 {\n    ") || !body.endsWith("\n  }")) return;
+  const arms = body.slice("if x1 {\n    ".length, -4).split("\n  } else {\n    ");
+  if (arms.length !== 2) return;
+  const first = errorLiteral(arms[1]), second = errorLiteral(arms[0]);
+  if (first && second) return [first, second];
+}
+
+// The same call expression can legitimately have two source REVERTs.
+// Retain their separate PC and step identities in the ordinary mapping.
+function guardExits(defs, rows, locations, occurrences) {
+  const calls = new Map();
+  for (const d of defs) if (d.failure && d.ordered) {
+    for (const use of d.calls) calls.set(use.readingStart - 7, d.ordered.get(use));
+  }
+  if (!calls.size) return;
+  for (const loc of locations) {
+    if (loc.role !== "statement" || rows[loc.step].opcode !== 0xfd) continue;
+    const pair = calls.get(loc.readingStart);
+    if (!pair || loc.readingEnd !== pair.exit.readingEnd ||
+        loc.start + 7 !== pair.exit.start || loc.end !== pair.exit.end) continue;
+    const [origin] = loc.origins;
+    requireField(loc.origins.length === 1 && origin.kind === "operation" && origin.pc === rows[loc.step].pc,
+      "回退调用的退出位置与来源不一致。");
+    pair.exits.push(loc.step);
+  }
+  for (const d of defs) if (d.failure && d.ordered) {
+    for (const use of d.calls) {
+      const pair = d.ordered.get(use);
+      const [first, second] = pair.exits;
+      requireField(pair.exits.length === 2 && first < second, "回退调用缺少对应的两处退出指令。");
+      // Show the two PCs only if the price immediately before each
+      // REVERT independently identifies the right arm of this helper.
+      const before = step => occurrences.get((step - 1) + ".resource");
+      const early = before(first), late = before(second);
+      if (early?.role === "resource" && early.step === first - 1 && early.start >= d.pivot && early.end <= d.body.end &&
+          late?.role === "resource" && late.step === second - 1 && late.start >= d.body.start && late.end <= d.pivot)
+        pair.pcs = [rows[first].pc, rows[second].pc];
+    }
+  }
+}
+
+function guardedCalls(calls, defs, visible, conflict) {
+  const details = new Map();
+  for (const [i, {id, use, condition}] of calls.entries()) {
+    if (!condition) continue;
+    const previous = calls[i - 1];
+    const leading = defs[previous?.id]?.choice;
+    requireField(leading && defs[id].failure && !details.has(previous.use), conflict);
+    const site = previous.use;
+    const gap = decoder.decode(visible.subarray(site.readingEnd, use.readingStart));
+    const second = guardLink.exec(gap)?.[1];
+    const call = decoder.decode(visible.subarray(site.readingStart, site.readingEnd));
+    const args = call.slice(call.indexOf("(") + 1, -1).split(", ");
+    const test = leading.replace(/\bx(\d+)\b/g, (_, k) => args[k]);
+    requireField(test === condition && second && supportedGuard(second) && visible[use.readingEnd] === 41, conflict);
+    const start = visible.lastIndexOf(10, site.readingStart - 1) + 1;
+    const head = decoder.decode(visible.subarray(start, site.readingStart));
+    const named = /^ *let \((x\d+), (x\d+), (?:x\d+|_)\) = $/.exec(head);
+    const range = /^ *let \(x(\d+)\.\.x(\d+)\) = $/.exec(head);
+    const values = named ? named.slice(1, 3) : range && Number(range[2]) === Number(range[1]) + 2 ?
+      ["x" + range[1], "x" + (Number(range[1]) + 1)] : null;
+    requireField(values && values[0] !== values[1], conflict);
+    const compared = second.slice(1, -1).split(" != ");
+    const zero = s => s === "0" || values.includes(s) || values.some(v => s === "cast<address>(" + v + ")");
+    const info = {gate:site, exit:use, test, second, action:"f" + id, checked:compared.every(zero),
+      messages:defs[id].messages, exits:[]};
+    details.set(site,info);
+    details.set(use,info);
+  }
+  for (const call of calls) if (call.pricedChoice) requireField(details.has(call.use), conflict);
+  if (!details.size) return;
+  for (const d of defs) {
+    if (!d.calls.some(u => details.has(u))) continue;
+    requireField(d.calls.every(u => details.has(u)) && (d.choice || d.pivot), conflict);
+    d.ordered = details;
+  }
+}
+
 // Function bodies are shared, while every use has its own leading
 // payments. Validate the actual call and body in both byte projections.
-function functionsIn(formal, full, visible, prefix, project) {
+function functionsIn(formal, full, visible, prefix, metered) {
+  const {project} = metered;
   const conflict = "函数声明、调用位置与正文不一致。";
   const defs = formal.certificate.functions ?? [];
   requireField(Array.isArray(defs) && defs.length <= 1024, conflict);
@@ -507,6 +776,9 @@ function functionsIn(formal, full, visible, prefix, project) {
     // or computation. Only the leading parameter may be a byte image.
     const hasFlags = params.some(s => s.endsWith(": bool"));
     const scalars = params.length - Number(buffered);
+    const cursor = header === "fn f" + i + "(x0: uint256) -> uint256 {\n  " && start[0] === "(" &&
+      offsetChain(decoder.decode(visible.subarray(p.readingStart, p.readingEnd)),
+        decoder.decode(full.subarray(p.start, p.end)), p.start, metered.charges);
     const typed = ordinary && ordinary[1] === String(i) &&
       params.every((s,n) => buffered && n === 0 ? s === "x0: bytes" :
         s === "x" + n + ": uint256" || s === "x" + n + ": bool") &&
@@ -514,12 +786,12 @@ function functionsIn(formal, full, visible, prefix, project) {
         (select || linear || buffered) :
         buffered || (select && params.length <= 6) || (linear && params.length <= 11));
     requireField(header === decoder.decode(visible.subarray(readingAt, p.readingStart)) &&
-      (word || reply || replyBuffer || typed) &&
+      (word || reply || replyBuffer || cursor || typed) &&
       !header.slice(0, -3).includes("\n") &&
       decoder.decode(full.subarray(p.end, p.end + 4)) === "\n}\n\n" &&
       decoder.decode(visible.subarray(p.readingEnd, p.readingEnd + 4)) === "\n}\n\n", conflict);
     const sentinel = replyBuffer ? replySentinel(decoder.decode(visible.subarray(p.readingStart, p.readingEnd)),
-      decoder.decode(full.subarray(p.start, p.end))) : null;
+      decoder.decode(full.subarray(p.start, p.end)), p.start, metered) : null;
     requireField(!replyBuffer || (sentinel !== null && def.calls.length >= 3), conflict);
     if (reply) {
       const body = decoder.decode(visible.subarray(p.readingStart, p.readingEnd));
@@ -536,6 +808,9 @@ function functionsIn(formal, full, visible, prefix, project) {
       p.readingEnd - p.readingStart === wordLoadBody.length && p.end - p.start === wordLoadFile.length &&
       decoder.decode(visible.subarray(p.readingStart, p.readingEnd)) === wordLoadBody &&
       decoder.decode(full.subarray(p.start, p.end)) === wordLoadFile;
+    const wordPair = header === "fn f" + i + "(x0: bytes, x1: uint256, x2: uint256) -> (uint256, uint256) {\n  " &&
+      p.readingEnd - p.readingStart === pairReading.length && p.end - p.start === pairFormal.length &&
+      code === pairReading && decoder.decode(full.subarray(p.start, p.end)) === pairFormal;
     let flagCondition;
     if (select && hasFlags) {
       const first = decoder.decode(visible.subarray(p.readingStart, p.readingEnd)).split("\n", 1)[0];
@@ -544,7 +819,20 @@ function functionsIn(formal, full, visible, prefix, project) {
       if (k !== undefined && params[k] === "x" + k + ": bool")
         flagCondition = {index:Number(k), value:guard[1] !== undefined};
     }
-    index.push({...def, start: at, readingStart: readingAt, header: header.trimEnd(), wordLoad, flagCondition,
+    const choice = select && !buffered && !hasFlags && header.endsWith(") -> (uint256, uint256, bool) {\n  ") &&
+      choiceGuard(decoder.decode(visible.subarray(p.readingStart, p.readingEnd)), params.length);
+    const failure = header === "fn f" + i + "(x0: bytes, x1: bool) -> bytes {\n  " &&
+      flagCondition?.index === 1 && flagCondition.value;
+    let pivot;
+    if (failure) {
+      const text = decoder.decode(full.subarray(p.start, p.end));
+      const marker = "\n  } else {\n";
+      const split = text.indexOf(marker);
+      if (text.startsWith("if x1 {\n") && split > 0 && split === text.lastIndexOf(marker))
+        pivot = p.start + encoder.encode(text.slice(0, split)).length;
+    }
+    const messages = failure ? guardMessages(decoder.decode(visible.subarray(p.readingStart, p.readingEnd))) : undefined;
+    index.push({...def, choice, failure, pivot, messages, start: at, readingStart: readingAt, header: header.trimEnd(), cursor, wordLoad, wordPair, flagCondition,
       word, reply, replyBuffer, sentinel, wordCopy:copy, copySuffix, copyImage, indexed, imageOnly, checked, buffered,
       wordAddress:buffered && params.length === 3 && header.endsWith(") -> uint256 {\n  ") &&
         start === "unpa" && p.readingEnd - p.readingStart < 128
@@ -563,8 +851,13 @@ function functionsIn(formal, full, visible, prefix, project) {
       const literal = def.word && /^f\d+\((0|[1-9]\d{0,4}|0x[1-9a-f][0-9a-f]{4,63})\)$/.exec(call);
       const head = "f" + def.id + "(";
       const parts = def.wordCopy && call.slice(head.length, -1).split(", ");
-      const valid = def.wordCopy ? call.endsWith(")") && parts.length === 4 &&
+      const condition = def.failure && call.startsWith(head + "buffer, (") && call.endsWith(")") &&
+        call.slice(head.length + "buffer, ".length, -1);
+      let pricedChoice = false;
+      const valid = condition ? supportedGuard(condition) :
+        def.wordCopy ? call.endsWith(")") && parts.length === 4 &&
         parts[0] === "buffer" && parts.slice(1).every(copyOperand) :
+        def.wordPair ? wordPairArguments(call) :
         def.wordLoad ? wordLoadArgument(call) :
         def.word ? literal && (literal[1].startsWith("0x") || Number(literal[1]) < 65536) :
         def.reply ? call === head + "evm.returndatasize(), evm.returndata())" :
@@ -585,28 +878,35 @@ function functionsIn(formal, full, visible, prefix, project) {
           decoder.decode(visible.subarray(use.readingEnd, after)).replace(/\n +/g, " ") ===
             '; unless ' + result[2] + ' { revert hex"" }', conflict);
       }
-      if ((!def.buffered || def.wordLoad) && !def.reply) {
+      if ((condition || !def.buffered || def.wordLoad || def.wordPair) && !def.reply) {
         const original = decoder.decode(full.subarray(use.start, use.end));
         // The projection already parses each price. Linear helpers, checked
         // decoders and reply captures may pay a prefix on their first argument.
+        if (def.wordPair || def.cursor) requireField(original !== call, conflict);
         if (original !== call) {
           const args = call.slice(head.length);
           const price = original.slice(head.length, -args.length);
-          requireField(!def.word && !def.unpriced && original.endsWith(args) &&
+          if (def.wordPair) {
+            const first = call.split(", ")[1];
+            requireField(price.includes("memory(3, " + first + ", 32, 0)"), conflict);
+          }
+          pricedChoice = !!def.choice;
+          requireField(!condition && !def.word && (!def.unpriced || pricedChoice) && original.endsWith(args) &&
             price.startsWith("@gas(") && price.endsWith(") ") && !price.includes("@", 1), conflict);
         }
       }
-      calls.push({id: def.id, use});
+      calls.push({id:def.id, use, condition, pricedChoice});
       previous = use.end;
     }
   }
   calls.sort((a,b) => a.use.start - b.use.start);
+  guardedCalls(calls, index, visible, conflict);
   let i = 0, pos = readingAt, unit = 0;
   const main = decoder.decode(visible.subarray(readingAt));
   // Each full invocation has already been checked against its declaration.
   // Visit every unquoted function token and require exactly one anchor.
   const arg = String.raw`(?:x\d+|0x[0-9a-f]+|\d+|\((?:0x[0-9a-f]+|\d+) \+ x\d+\)|\(x\d+ \+ (?:0x[0-9a-f]+|\d+)\))`;
-  const inputs = String.raw`(?:(?:buffer|${arg})(?:, ${arg})*|evm\.returndatasize\(\), (?:buffer, )?evm\.returndata\(\))`;
+  const inputs = String.raw`(?:buffer, ${guardExpression}|(?:buffer|${arg})(?:, ${arg})*|evm\.returndatasize\(\), (?:buffer, )?evm\.returndata\(\))`;
   const token = new RegExp(String.raw`"[^"\n]*"|\bf(\d+)\((?:${inputs}\))?`, "g");
   for (const hit of main.matchAll(token)) {
     if (!hit[1]) continue;
@@ -622,6 +922,29 @@ function functionsIn(formal, full, visible, prefix, project) {
   return index;
 }
 
+// Physical order for a guarded call is prefix, first failure, selected
+// body, second failure. The two failures share a call in the text but
+// occupy different arms. Keep a separate cursor for each arm. These
+// boundaries are used only for ordering. Locations stay on actual tokens.
+function paymentWindows(defs) {
+  if (!defs.some(d => d.ordered)) return defs;
+  const windows = [];
+  for (const d of defs) {
+    if (!d.ordered) {
+      windows.push(d);
+      continue;
+    }
+    const sites = d.calls.map(use => d.ordered.get(use));
+    if (d.choice) {
+      windows.push({body:d.body, calls:sites.map(s => ({end:s.exit.start}))});
+    } else {
+      windows.push({body:{start:d.pivot, end:d.body.end}, calls:sites.map(s => s.gate)});
+      windows.push({body:{start:d.body.start, end:d.pivot}, calls:d.calls});
+    }
+  }
+  return windows;
+}
+
 // Validate a subsequence of the expanded payment order without
 // constructing all expansions. A repeated price in a declaration must
 // advance to a distinct, later call when its position wraps.
@@ -629,6 +952,7 @@ function priceOrder(defs) {
   let boundary = 0, active, inside = 0;
   const next = new Map();
   const end = defs.at(-1)?.body.end ?? 0;
+  const windows = paymentWindows(defs);
   return loc => {
     if (loc.start >= end) {
       if (loc.start < boundary) return false;
@@ -636,14 +960,14 @@ function priceOrder(defs) {
       active = undefined;
       return true;
     }
-    const def = defs.find(d => d.body.start <= loc.start && loc.end <= d.body.end);
+    const def = windows.find(d => d.body.start <= loc.start && loc.end <= d.body.end);
     if (!def) return false;
     if (active !== def || loc.start < inside) {
-      let i = next.get(def.id) ?? 0;
+      let i = next.get(def) ?? 0;
       while (i < def.calls.length && def.calls[i].end <= boundary) i++;
       if (i === def.calls.length) return false;
       boundary = def.calls[i].end;
-      next.set(def.id, i + 1);
+      next.set(def, i + 1);
       active = def;
     }
     inside = loc.end;
@@ -1801,10 +2125,32 @@ function callAt(model, full, name, source, unit) {
   if (args.length !== params.length) return;
   const roles = def.wordCopy ? ["", "源偏移", "目标偏移", "字节数"] : [];
   let offset;
-  if (def.flagCondition) {
+  const ordered = def.ordered?.get(use);
+  if (ordered?.checked) {
+    if (def.failure) roles[1] = "前置条件";
+    const failure = i => (ordered.messages ?
+      "使用 " + ordered.messages[i] + " 构造回退数据" :
+      "走 " + ordered.action + (i ? " 的第一个分支" : " 的 else 分支")) +
+      (ordered.pcs ? "（REVERT · PC " + ordered.pcs[i] + "）" : "");
+    offset = "先检查 " + ordered.test + "，失败时" + failure(0) + "。通过后再检查 " +
+      ordered.second + "，失败时" + failure(1) + "。";
+  } else if (def.flagCondition) {
     const {index, value} = def.flagCondition;
     roles[index] = "分支条件";
     offset = "当 " + args[index] + " 为 " + value + " 时执行第一个分支，为 " + !value + " 时执行 else 分支。";
+  } else if (def.cursor) {
+    roles[0] = "起始偏移";
+    const {sum, increments} = def.cursor;
+    offset = "从 " + args[0] + " 开始，依次加上 " + increments.join("、") + " 字节。" +
+      "结果等于 " + args[0] + " + " + sum + "（按 256 位回绕）。每一段的内存费用仍按原顺序计算。";
+  } else if (def.wordPair) {
+    roles[0] = "缓冲区";
+    roles[1] = "第一次读取";
+    roles[2] = "第二次读取";
+    const span = s => s + " 到 " + (Number(s) + 31);
+    const describe = s => s.startsWith("x") ? "从 " + s + " 读取" : "读字节 " + span(s);
+    offset = "在 " + args[0] + " 中先" + describe(args[1]) + "，再" + describe(args[2]) +
+      "。每次按大端读取 32 字节，末尾不足时右侧补零。两次读取分别计费。";
   } else if (def.wordLoad) {
     roles[0] = "缓冲区";
     roles[1] = "字节偏移";

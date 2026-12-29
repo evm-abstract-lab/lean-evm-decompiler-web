@@ -10,7 +10,7 @@ warningAsError = true
 [[require]]
 name = "lean_evm_decompiler"
 git = "https://github.com/evm-abstract-lab/lean-evm-decompiler"
-rev = "aebeb278bbfef5ec061ff7707032f9285d787f0e"
+rev = "992b2f346eb008af8f730d50c19245571fb6ae1d"
 
 [[lean_lib]]
 name = "Viewer"

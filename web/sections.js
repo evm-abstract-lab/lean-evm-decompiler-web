@@ -65,6 +65,9 @@ function messageOf(body) {
 
 function labelOf(body, message, def) {
   if (message) return "错误消息 · " + message;
+  if (def.cursor) return "连续计算偏移 · x0 + " + def.cursor.sum;
+  if (def.wordPair) return "按 x1、x2 依次读两个 32 字节的字";
+  if (def.ordered && def.failure) return "按最先失败的条件选择回退数据";
   if (def.wordAddress) return "按索引读 32 字节 · 基址 x" + def.wordAddress.base + "，索引 x" + def.wordAddress.index;
   if (def.replyBuffer) return "保存返回数据 · 空时保留缓冲区，偏移为 " + def.sentinel +
     " · 非空时写入长度和原始字节";
