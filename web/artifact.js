@@ -142,6 +142,65 @@ function indexOccurrences(links, count) {
   return map;
 }
 
+// A by-value LOG keeps the original writer as a conservative link to
+// its first argument. Display a concrete range only when both projections,
+// the store opcode and the whole price of that very step agree.
+function logWindows(model, body) {
+  const {a, full, reading, occurrences} = model;
+  if (!a.formal.reading.includes("evm.log")) return;
+  const rows = a.formal.certificate.rows;
+  const writers = new Map(), windows = new Map();
+  for (const loc of body) {
+    if (loc.role !== "value" || loc.precision !== "conservative" ||
+        loc.origins.length !== 1 || loc.origins[0].kind !== "word-writer") continue;
+    // Two candidates at one position make the association ambiguous.
+    writers.set(loc.start, writers.has(loc.start) ? null : loc);
+  }
+  for (const event of body) {
+    if (event.role !== "statement" || event.precision !== "direct") continue;
+    const row = rows[event.step], topics = row.opcode - 0xa0;
+    if (topics < 0 || topics > 4 || event.origins.length !== 1 ||
+        event.origins[0].pc !== row.pc || event.origins[0].kind !== "operation") continue;
+    const prefix = "evm.log" + topics + "(";
+    const writer = writers.get(event.start + prefix.length);
+    if (!writer || writer.step >= event.step || writer.readingStart !== event.readingStart + prefix.length ||
+        writer.end >= event.end || writer.readingEnd >= event.readingEnd) continue;
+    const store = rows[writer.step];
+    const width = store.opcode === 0x52 ? 32 : store.opcode === 0x53 ? 1 : 0;
+    if (!width || writer.origins[0].pc !== store.pc) continue;
+    const pack = "pack_bytes<uint" + width * 8 + ">(";
+    const suffix = topics ? ", " : ")";
+    const matches = (view, start, end) => {
+      if (view.slice(event[start], writer[start]) !== prefix ||
+          view.slice(writer[end], writer[end] + suffix.length) !== suffix) return false;
+      const value = view.slice(writer[start], writer[end]);
+      if (!value.startsWith(pack) || !value.endsWith(")")) return false;
+      let depth = 1;
+      for (const token of value.slice(pack.length, -1).matchAll(/"[^"\n]*"|[()]/g)) {
+        if (token[0] === "(") depth++;
+        if (token[0] === ")" && --depth === 0) return false;
+      }
+      return depth === 1;
+    };
+    if (!matches(full, "start", "end") || !matches(reading, "readingStart", "readingEnd")) continue;
+    const fee = occurrences.get(writer.step + ".resource");
+    if (!fee || fee.role !== "resource" || fee.precision !== "direct" || fee.step !== writer.step ||
+        fee.origins.length !== 1 || fee.origins[0].pc !== store.pc || fee.origins[0].kind !== "gas-checkpoint" ||
+        fee.end > event.start || fee.readingStart !== event.readingStart || fee.readingEnd !== event.readingEnd) continue;
+    const price = memoryCharge.exec(full.slice(fee.start, fee.end));
+    if (!price || !/^(0|[1-9]\d*)$/.test(price[1]) || price[2] !== String(width) || price[3] !== "0") continue;
+    const lo = BigInt(price[1]);
+    const info = {event, writer, fee, topics, lo, hi:lo + BigInt(width), pc:row.pc, storePC:store.pc};
+    windows.set(event.id, info);
+    windows.set(fee.id, info);
+    for (const use of reading.sharedSites.get(writer.id) ?? [writer]) {
+      if (use.precision === "conservative" && use.start === writer.start && use.end === writer.end)
+        windows.set(use.id, info);
+    }
+  }
+  return windows;
+}
+
 function inspectArtifact(a, expected) {
   requireField(a?.versions?.schema === "evm-decompiler-artifact" &&
     a.versions.producer === "lean-evm-decompiler" &&
@@ -284,6 +343,7 @@ function inspectArtifact(a, expected) {
   }
   model.full = projection(full, a.mapping, "start", "end");
   model.reading = projection(visible, body, "readingStart", "readingEnd");
+  model.logWindows = logWindows(model, body);
   model.layouts = inferredLayouts(model, project);
   model.regions = regionsIn(model, project);
   if (model.regions.length) model.intro = dispatchIntro(model, mainStart, project);
@@ -721,6 +781,53 @@ function guardedCalls(calls, defs, visible, conflict) {
 
 // Function bodies are shared, while every use has its own leading
 // payments. Validate the actual call and body in both byte projections.
+// A padded range reads its final cursor from the selected byte image.
+// Match every use of the length, mask, destination and returned range.
+const paddedRangeBody = `let x3 = (x1 + x2);
+  let x4 = (31 & x1);
+  let (_, x11, x12) = if (x4 == 0) {
+    (x4, x3, x0)
+  } else {
+    let x5 = (x3 - x4);
+    let x6 = unpack_bytes<uint256>(slice_zero_padded(x0, x5, 32));
+    let x9 = overlay(x0, x5, pack_bytes<uint256>((evm.not((evm.exp(256, (32 - x4)) - 1)) & x6)));
+    (x4, (32 + x5), x9)
+  };
+  let x13 = unpack_bytes<uint256>(slice_zero_padded(x12, 64, 32));
+  let x14 = (x11 - x13);
+  (x13, x14, x12)`;
+
+// A straight-line helper can start with one call to an earlier helper.
+// Its first two locals receive the word and the updated buffer. Validate
+// the declaration and both byte ranges before using an internal call.
+function innerCalls(defs, full, visible, conflict) {
+  const expected = new Map();
+  for (const outer of defs) {
+    const b = outer.body;
+    const body = decoder.decode(visible.subarray(b.readingStart, b.readingEnd));
+    for (const hit of body.matchAll(/"[^"\n]*"|\bf(\d+)\(/g)) {
+      if (!hit[1]) continue;
+      const inner = defs[Number(hit[1])];
+      requireField(inner && inner.id < outer.id && !inner.composed && !outer.composed &&
+        inner.buffered && outer.buffered && !inner.header.includes(": bool") && !outer.header.includes(": bool") &&
+        inner.header.endsWith(" -> (uint256, bytes) {") && outer.header.endsWith("bytes) {") &&
+        outer.inputs <= 7 && inner.inputs <= outer.inputs && outer.calls.length >= 4, conflict);
+      const n = outer.inputs;
+      const bind = "let (x" + n + ", x" + (n + 1) + ") = ";
+      const args = Array.from({length:inner.inputs}, (_, i) => "x" + i);
+      const call = "f" + inner.id + "(" + args.join(", ") + ")";
+      const line = bind + call + ";\n  ";
+      requireField(hit.index === bind.length && body.startsWith(line) &&
+        decoder.decode(full.subarray(b.start, b.start + line.length)) === line, conflict);
+      const start = b.start + bind.length;
+      const readingStart = b.readingStart + bind.length;
+      outer.composed = {callee:inner.id, count:inner.inputs, word:"x" + n, image:"x" + (n + 1)};
+      expected.set(start, {inner, outer, readingStart, width:call.length});
+    }
+  }
+  return expected;
+}
+
 function functionsIn(formal, full, visible, prefix, metered) {
   const {project} = metered;
   const conflict = "函数声明、调用位置与正文不一致。";
@@ -808,6 +915,8 @@ function functionsIn(formal, full, visible, prefix, metered) {
       p.readingEnd - p.readingStart === wordLoadBody.length && p.end - p.start === wordLoadFile.length &&
       decoder.decode(visible.subarray(p.readingStart, p.readingEnd)) === wordLoadBody &&
       decoder.decode(full.subarray(p.start, p.end)) === wordLoadFile;
+    const paddedRange = header === "fn f" + i +
+      "(x0: bytes, x1: uint256, x2: uint256) -> (uint256, uint256, bytes) {\n  " && code === paddedRangeBody;
     const wordPair = header === "fn f" + i + "(x0: bytes, x1: uint256, x2: uint256) -> (uint256, uint256) {\n  " &&
       p.readingEnd - p.readingStart === pairReading.length && p.end - p.start === pairFormal.length &&
       code === pairReading && decoder.decode(full.subarray(p.start, p.end)) === pairFormal;
@@ -832,7 +941,7 @@ function functionsIn(formal, full, visible, prefix, metered) {
         pivot = p.start + encoder.encode(text.slice(0, split)).length;
     }
     const messages = failure ? guardMessages(decoder.decode(visible.subarray(p.readingStart, p.readingEnd))) : undefined;
-    index.push({...def, choice, failure, pivot, messages, start: at, readingStart: readingAt, header: header.trimEnd(), cursor, wordLoad, wordPair, flagCondition,
+    index.push({...def, choice, failure, pivot, messages, start: at, readingStart: readingAt, header: header.trimEnd(), cursor, wordLoad, wordPair, paddedRange, flagCondition,
       word, reply, replyBuffer, sentinel, wordCopy:copy, copySuffix, copyImage, indexed, imageOnly, checked, buffered,
       wordAddress:buffered && params.length === 3 && header.endsWith(") -> uint256 {\n  ") &&
         start === "unpa" && p.readingEnd - p.readingStart < 128
@@ -843,10 +952,21 @@ function functionsIn(formal, full, visible, prefix, metered) {
     readingAt = p.readingEnd + 4;
   }
   const calls = [];
+  const inner = innerCalls(index, full, visible, conflict);
   for (const def of index) {
-    let previous = at;
+    let previous = 0;
     for (const use of def.calls) {
-      requireField(pair(use) && use.start >= previous && use.readingStart >= readingAt, conflict);
+      requireField(pair(use) && use.start >= previous, conflict);
+      if (use.start < at) {
+        const site = inner.get(use.start);
+        requireField(site?.inner === def && use.readingStart === site.readingStart &&
+          use.end === use.start + site.width && use.readingEnd === use.readingStart + site.width, conflict);
+        inner.delete(use.start);
+        (def.parents ??= new Map()).set(use, site.outer);
+        previous = use.end;
+        continue;
+      }
+      requireField(use.readingStart >= readingAt, conflict);
       const call = decoder.decode(visible.subarray(use.readingStart, use.readingEnd));
       const literal = def.word && /^f\d+\((0|[1-9]\d{0,4}|0x[1-9a-f][0-9a-f]{4,63})\)$/.exec(call);
       const head = "f" + def.id + "(";
@@ -899,6 +1019,7 @@ function functionsIn(formal, full, visible, prefix, metered) {
       previous = use.end;
     }
   }
+  requireField(!inner.size && index.every(d => !d.parents || d.calls.length > d.parents.size), conflict);
   calls.sort((a,b) => a.use.start - b.use.start);
   guardedCalls(calls, index, visible, conflict);
   let i = 0, pos = readingAt, unit = 0;
@@ -927,9 +1048,20 @@ function functionsIn(formal, full, visible, prefix, metered) {
 // occupy different arms. Keep a separate cursor for each arm. These
 // boundaries are used only for ordering. Locations stay on actual tokens.
 function paymentWindows(defs) {
-  if (!defs.some(d => d.ordered)) return defs;
+  if (!defs.some(d => d.ordered || d.parents)) return defs;
   const windows = [];
   for (const d of defs) {
+    if (d.parents) {
+      // One written call in a declaration executes once per caller.
+      // The last parenthesis orders the callee's charges immediately
+      // ahead of the caller's body. It is never a source location.
+      const calls = d.calls.flatMap(u => {
+        const owner = d.parents.get(u);
+        return owner ? owner.calls.map(site => ({end:site.end - 1})) : [u];
+      }).sort((a,b) => a.end - b.end);
+      windows.push({body:d.body, calls});
+      continue;
+    }
     if (!d.ordered) {
       windows.push(d);
       continue;
@@ -2134,6 +2266,22 @@ function callAt(model, full, name, source, unit) {
       (ordered.pcs ? "（REVERT · PC " + ordered.pcs[i] + "）" : "");
     offset = "先检查 " + ordered.test + "，失败时" + failure(0) + "。通过后再检查 " +
       ordered.second + "，失败时" + failure(1) + "。";
+  } else if (def.paddedRange) {
+    roles[0] = "输入缓冲区";
+    roles[1] = "字节长度";
+    roles[2] = "起始偏移";
+    offset = "用 " + args[2] + " 加 " + args[1] + " 算出末端。若长度不是 32 的倍数，保留末字中的有效字节，" +
+      "将余下字节清零。再从更新后的缓冲区偏移 64 读取游标，返回游标、补齐后的末端减去游标、缓冲区。";
+  } else if (def.composed) {
+    const {callee, count, word, image} = def.composed;
+    roles[0] = "输入缓冲区";
+    offset = "先调用 f" + callee + "(" + args.slice(0, count).join(", ") + ")。将返回的数值绑定到 " +
+      word + "，将更新后的缓冲区绑定到 " + image + "，再执行后面的语句。";
+  } else if (def.parents?.has(use)) {
+    const parent = def.parents.get(use);
+    roles[0] = "输入缓冲区";
+    offset = "这是 f" + parent.id + " 的第一条语句。每次调用 f" + parent.id +
+      " 都会先执行这里的读取和写入，按本次调用的参数计费。";
   } else if (def.flagCondition) {
     const {index, value} = def.flagCondition;
     roles[index] = "分支条件";
@@ -2367,6 +2515,16 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
         const label = roles[loc.role] + " · " + id + " · 正式文件 " + range(loc.start, loc.end);
         reverseLinks.append(button(label, "link-chip back-link", () => forward(loc)));
       }
+    }
+    const shown = new Set();
+    if (model.logWindows) for (const id of ids) {
+      const info = model.logWindows.get(id);
+      if (!info || shown.has(info.fee.id)) continue;
+      shown.add(info.fee.id);
+      const fee = active.loc?.id !== info.fee.id;
+      const label = "LOG" + info.topics + " · 原内存 " + range(info.lo, info.hi) + " · " +
+        (fee ? "查看 PC " + info.storePC + " 的写入费用" : "查看 PC " + info.pc + " 的日志");
+      reverseLinks.append(button(label, "link-chip log-link", () => forward(fee ? info.fee : info.event)));
     }
     const choices = new Set();
     let selectedFee;

@@ -3782,6 +3782,99 @@ test("two local memory addresses remain distinct across a shared call",
   assert.ok(await page.locator("#artifact-result").isHidden());
 });
 
+test("an internal call returns to its containing declaration across gas views",
+    {timeout:watchdog(60000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser);
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  await page.goto(origin + "/decompiler?example=router02");
+  const code = page.locator("#formal-code"), scope = page.locator("#section-select");
+  await code.waitFor();
+  const pending = page.waitForEvent("download");
+  await page.locator("#download-json").click();
+  const artifact = JSON.parse(await readFile(await (await pending).path(), "utf8"));
+  const f = artifact.formal, defs = f.certificate.functions;
+  const parent = use => defs.find(d => d.body.start <= use.start && use.end <= d.body.end);
+  const inner = defs.find(d => d.calls.some(parent));
+  assert.ok(inner);
+  const i = inner.calls.findIndex(parent), use = inner.calls[i], outer = parent(use);
+  const first = "f" + inner.id, second = "f" + outer.id;
+  assert.ok(inner.id < outer.id && outer.calls.length >= 4);
+  const call = first + "(x0, x1, x2)";
+  assert.equal(Buffer.from(f.reading).subarray(use.readingStart, use.readingEnd).toString(), call);
+  assert.equal(Buffer.from(f.text).subarray(use.start, use.end).toString(), call);
+  const range = {
+    start:Buffer.from(f.text).lastIndexOf("fn " + second + "(", outer.body.start),
+    readingStart:Buffer.from(f.reading).lastIndexOf("fn " + second + "(", outer.body.readingStart)
+  };
+  assert.ok(range.start > 0 && range.readingStart > 0);
+  if (!await scope.isVisible()) await page.locator("#toggle-sections").click();
+  await scope.selectOption(first);
+  const jump = page.locator("#section-jump");
+  const target = jump.locator('optgroup[label="回到调用点"] option').nth(i);
+  assert.ok((await target.textContent()).includes(second + " · 先调用 " + first));
+  await jump.selectOption(await target.getAttribute("value"));
+  assert.equal(await scope.inputValue(), second);
+  assert.ok((await code.textContent()).startsWith("fn " + second + "("));
+  await checkCallAcrossGas(page, f, use, range);
+  const before = excerpt(f.reading, range.readingStart, use.readingStart);
+  await inspectToken(page, code, first, before.length);
+  const rule = await page.locator("#term-rule").textContent();
+  assert.ok(rule.includes(second + " 的第一条语句") && rule.includes("按本次调用的参数计费"));
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => getSelection().removeAllRanges());
+  await page.locator("#section-back").click();
+  assert.equal(await scope.inputValue(), first);
+  assert.deepEqual(errors, []);
+});
+
+test("an event value links to the original memory range and its charge",
+    {timeout:watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport:{width:390, height:820}});
+  const api = origin + "/api/artifact";
+  const code = page.locator("#formal-code"), button = page.locator("#occurrence-links .log-link");
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  for (const width of [1, 32]) {
+    const input = "346061" + (width === 1 ? "53" : "52") + "6002600160" +
+      width.toString(16).padStart(2, "0") + "6061a200";
+    const response = page.waitForResponse(api);
+    await page.goto(origin + "/decompiler?source=0x" + input);
+    const {artifact} = await (await response).json();
+    const f = artifact.formal, rows = f.certificate.rows;
+    const statement = artifact.mapping.find(m => m.role === "statement" && rows[m.step].opcode === 0xa2);
+    const writer = artifact.mapping.find(m => m.role === "value" && m.origins[0]?.kind === "word-writer");
+    const fee = artifact.mapping.find(m => m.step === writer.step && m.role === "resource");
+    const where = id => code.locator('[data-occurrence="' + id + '"]');
+    await code.waitFor();
+    assert.equal(await code.textContent(), f.reading);
+    assert.equal(await where(writer.id).textContent(), "pack_bytes<uint" + 8*width + ">(evm.callvalue())");
+    assert.equal(writer.precision, "conservative");
+    assert.equal(rows[writer.step].opcode, width === 1 ? 0x53 : 0x52);
+    assert.equal(rows[fee.step].pc, 3);
+    assert.equal(rows[statement.step].pc, 12);
+    await where(statement.id).press("Enter");
+    const range = "[97, " + (97 + width) + ")";
+    assert.equal(await button.textContent(), "LOG2 · 原内存 " + range + " · 查看 PC 3 的写入费用");
+    await button.click();
+    assert.equal(await page.locator("#toggle-gas").getAttribute("aria-pressed"), "true");
+    assert.equal(await code.locator(".linked").textContent(), "memory(3, 97, " + width + ", 0)");
+    assert.equal(await button.textContent(), "LOG2 · 原内存 " + range + " · 查看 PC 12 的日志");
+    await button.click();
+    assert.equal(await code.locator(".linked").getAttribute("data-occurrence"), statement.id);
+    await page.locator("#close-source").click();
+    await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), f.reading);
+  }
+  assert.deepEqual(errors, []);
+});
+
 test("a shared pair of memory reads keeps both addresses and both charges",
     {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");

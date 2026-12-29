@@ -19,7 +19,7 @@ function syntax(code, text) {
   if (!CSS.highlights) return;
   const spans = [], kinds = [], buckets = tones.map(() => new Highlight());
   const expression = text.length < 85000 ?
-    /((?:ascii|hex)?"[^"\n]*"|\b0x[0-9a-f]+\b)|(\b(?:fn|let|mut|if|unless|else|loop|continue|break|return|stop|revert|invalid)\b|\|\||&&)|\b(f\d+)(?=\()|\b(evm\.(?:sstore|tstore|emit[0-4]|delegatecall_into|staticcall_into|callcode_into|create2?|selfdestruct))(?=\()/g :
+    /((?:ascii|hex)?"[^"\n]*"|\b0x[0-9a-f]+\b)|(\b(?:fn|let|mut|if|unless|else|loop|continue|break|return|stop|revert|invalid)\b|\|\||&&)|\b(f\d+)(?=\()|\b(evm\.(?:sstore|tstore|(?:emit|log)[0-4]|delegatecall_into|staticcall_into|callcode_into|create2?|selfdestruct))(?=\()/g :
     /("[^"\n]*")|(\bfn\b)|\b(f\d+)(?=\()/g;
   for (const match of text.matchAll(expression)) {
     if (text.length >= 85000 && match[1]) continue;
@@ -65,6 +65,8 @@ function messageOf(body) {
 
 function labelOf(body, message, def) {
   if (message) return "错误消息 · " + message;
+  if (def.paddedRange) return "按长度补齐最后一个字 · 返回偏移、长度和缓冲区";
+  if (def.composed) return "先调用 f" + def.composed.callee + " · 接着使用数值和缓冲区";
   if (def.cursor) return "连续计算偏移 · x0 + " + def.cursor.sum;
   if (def.wordPair) return "按 x1、x2 依次读两个 32 字节的字";
   if (def.ordered && def.failure) return "按最先失败的条件选择回退数据";
@@ -120,7 +122,7 @@ const operations = {
 // These are landmarks in the current text, not dynamic operation counts.
 // Ignore quotes and whole identifiers which merely contain a keyword.
 function landmarks(text, offset, helpers, visit) {
-  const token = /"[^"\n]*"|\b(?:evm\.(call_into|staticcall_into|delegatecall_into|callcode_into|sstore|tstore|emit[0-4]|create2?(?:_from)?|selfdestruct|bad_jump|bad_branch|stack_underflow)\(|(return|stop|loop|revert|invalid)\b|(f\d+)\()/g;
+  const token = /"[^"\n]*"|\b(?:evm\.(call_into|staticcall_into|delegatecall_into|callcode_into|sstore|tstore|(?:emit|log)[0-4]|create2?(?:_from)?|selfdestruct|bad_jump|bad_branch|stack_underflow)\(|(return|stop|loop|revert|invalid)\b|(f\d+)\()/g;
   let line = 1, last = 0, byte = offset, items = 0;
   const ascii = !/[^\x00-\x7f]/.test(text);
   for (const hit of text.matchAll(token)) {
@@ -131,7 +133,7 @@ function landmarks(text, offset, helpers, visit) {
     byte += ascii ? part.length : encoder.encode(part).length;
     for (let i = part.indexOf("\n"); i >= 0; i = part.indexOf("\n", i + 1)) line++;
     last = hit.index;
-    const label = operations[name] || (name.startsWith("emit") ? "日志" : name);
+    const label = operations[name] || (/^(?:emit|log)[0-4]$/.test(name) ? "日志" : name);
     let summary = hit[3] ? " · " + helpers.get(name).label :
       name === "revert" ? text.slice(last, last + 130).match(/^revert abi\.error_\w+\(buffer, ascii"([^"]{1,90})"/)?.[1] :
       hit[1] ? " · evm." + name : "";
@@ -163,7 +165,7 @@ function category(kind) {
       kind === "bad_branch" || kind === "stack_underflow") return "fail";
   if (kind === "loop") return "loop";
   if (kind === "sstore" || kind === "tstore") return "write";
-  if (kind.startsWith("emit")) return "logs";
+  if (/^(?:emit|log)[0-4]$/.test(kind)) return "logs";
   return "calls";
 }
 
@@ -502,6 +504,7 @@ export function mountSections(model, code, actions, signal, restore) {
   };
 
   const parts = new Map(), helpers = new Map(), entries = new Map(), transfers = [];
+  const callers = new Map();
   const entire = {id:"all", label:"完整程序", start:0, end:full.root.hi, readingStart:0, readingEnd:reading.root.hi};
   function add(parent, part) {
     part.count = reading.lines(part.readingStart, part.readingEnd).count;
@@ -541,6 +544,9 @@ export function mountSections(model, code, actions, signal, restore) {
         readingEnd:body.readingEnd + 2, label:id + " · " + title, def};
       add(head, part);
       helpers.set(id, {part, label:title, message});
+      if (def.parents) {
+        for (const [use, owner] of def.parents) callers.set(use, "f" + owner.id);
+      }
     }
   }
   if (regions.length) {
@@ -559,6 +565,8 @@ export function mountSections(model, code, actions, signal, restore) {
   // Body intervals are disjoint and ordered, even when the same PC
   // occurs more than once with different incoming argument layouts.
   function containing(item) {
+    const caller = callers.get(item);
+    if (caller) return parts.get(caller);
     let lo = 0, hi = regions.length;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
@@ -702,12 +710,14 @@ export function mountSections(model, code, actions, signal, restore) {
         });
       });
       restored = outline(source, rows, n === 1024, anchor?.row && location(anchor.row)[0]);
-      if (anchor?.call) {
-        const [from,to] = location(anchor.call);
-        restored = {from,to};
-      }
       label.textContent = successors.size ? "后续分支 " + successors.size + " · 操作 " + countText(n) :
         "操作定位 · " + (n === 1024 ? "前 1,024" : countText(n));
+    }
+    // An earlier helper also has a call location inside its consumer.
+    // Restore either kind of caller when the gas view changes.
+    if (anchor?.call) {
+      const [from,to] = location(anchor.call);
+      restored = {from,to};
     }
     jump.disabled = list.length === 0;
   }
