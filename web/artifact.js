@@ -314,6 +314,8 @@ function inspectArtifact(a, expected) {
         loc.origins.length === 1 && loc.origins[0].pc === r.pc && loc.origins[0].kind === "gas-checkpoint",
         "资源检查点与证书行不一致。");
       if (charge.image) charge.step = loc.step;
+      if (charge.storedShift) requireField(storedShift(model, cert.rows, loc.step, charge.storedShift),
+        "移位写入、费用与来源位置不一致。");
       if (charge.sample !== undefined) {
         replySamples++;
         const value = model.occurrences.get(loc.step + ".value");
@@ -334,7 +336,7 @@ function inspectArtifact(a, expected) {
       previous = loc;
     }
     checkImagePrices(model, cert.rows, visible, metered.imageFees);
-    checkImageWrites(metered.updates, body, cert.rows);
+    checkImageWrites(metered.updates, body, cert, model.occurrences);
     const replyCalls = model.functions.reduce((n, d) => d.replyBuffer ? n + d.calls.length : n, 0);
     requireField(replySamples === 3 * replyCalls, "资源检查点与证书行不一致。");
   } else {
@@ -881,10 +883,30 @@ function imageMeter(metered, start, readingStart, readingEnd, conflict) {
 // Fee operands always print constants in decimal.
 const imageDecimal = s => s.startsWith("0x") ? BigInt(s).toString() : s;
 
+// The shift must be a paid operation in this very write, preceded by
+// the literal PUSH that supplies its amount. Other setup instructions
+// can occur between SAR and MSTORE. The paired value has its own span.
+function storedShift(model, rows, last, {count, amount, start, readingStart, width}) {
+  const first = last + 1 - count;
+  if (first < 0) return false;
+  for (let step = first + 1; step <= last; step++) {
+    const row = rows[step], prev = rows[step - 1];
+    if (row.opcode !== 0x1d || row.width !== 1 || row.gas !== 3 || prev.pc + prev.width !== row.pc) continue;
+    const loc = model.occurrences.get(step + ".value");
+    if (loc?.role !== "value" || loc.step !== step || loc.start !== start || loc.end !== start + width ||
+        loc.readingStart !== readingStart || loc.readingEnd !== readingStart + width) continue;
+    return loc.precision === "direct" && loc.origins.length === 1 &&
+      loc.origins[0].pc === row.pc && loc.origins[0].kind === "operation" &&
+      (prev.opcode === 0x5f ? prev.gas === 2 && amount === "0" :
+        prev.gas === 3 && pushes(model.sites[model.pcIndex.get(prev.pc)], amount));
+  }
+  return false;
+}
+
 // An overlay can consume the last byte result in place of an immediate
 // install. Its final price belongs to the write itself. MCOPY still
 // reads buffer, so it must retain the separate installation.
-function imageWrite(full, visible, metered, start, first, output, conflict) {
+function imageWrite(full, visible, metered, start, first, output, conflict, binding) {
   const last = visible.indexOf(10, first) - 1;
   requireField(last > first && visible[last] === 59, conflict);
   const text = decoder.decode(visible.subarray(first, last));
@@ -892,16 +914,26 @@ function imageWrite(full, visible, metered, start, first, output, conflict) {
   requireField(write && write[1] === output && copyOperand(write[2]), conflict);
   const copy = /^slice_zero_padded\(evm\.calldata\(\), (\w+), (\w+)\)$/.exec(write[3]);
   const store = /^pack_bytes<uint(8|256)>\((.+)\)$/.exec(write[3]);
+  const shift = store?.[1] === "256" && /^evm\.sar\((0x[\da-f]+|\d+), (x\d+)\)$/.exec(store[2]);
   // StoreBytes.encode may compact constants as a complement or shift.
   const value = store && /^(?:evm\.not\((\w+)\)|\((\w+) << (0|[1-9]\d{0,2})\))$/.exec(store[2]);
   requireField(copy ? copyOperand(copy[1]) && copyOperand(copy[2]) :
-    store && (copyOperand(store[2]) || (value && copyOperand(value[1] ?? value[2]) &&
+    store && (shift || copyOperand(store[2]) || (value && copyOperand(value[1] ?? value[2]) &&
       (value[3] === undefined || Number(value[3]) < 256))), conflict);
   requireField(imageWords(write[2] + ", " + write[3], output), conflict);
   const opcode = copy ? 0x37 : store[1] === "8" ? 0x53 : 0x52;
   const size = copy ? imageDecimal(copy[2]) : opcode === 0x53 ? "1" : "32";
   const fee = "memory(3, " + imageDecimal(write[2]) + ", " + size + ", " + (copy ? 3 : 0) + ")";
   const {prices, end} = imageMeter(metered, start, first, last, conflict);
+  if (shift) {
+    requireField(prices.length >= 3 && copyOperand(shift[1]) &&
+      /^ *let \((x\d+), x\d+\) = $/.exec(binding)?.[1] === shift[2], conflict);
+    const at = text.indexOf(shift[0]);
+    // The last token belongs to MSTORE. All preceding prices have
+    // consecutive resource links, checked separately by checkImageWrites.
+    prices.at(-2).storedShift = {count:prices.length - 1, amount:shift[1],
+      start:end + at, readingStart:first + at, width:shift[0].length};
+  }
   requireField(prices.at(-1).fee === fee &&
     decoder.decode(full.subarray(end, end + text.length + 2)) === text + ";\n", conflict);
   const updates = (metered.updates ??= new Map());
@@ -909,7 +941,7 @@ function imageWrite(full, visible, metered, start, first, output, conflict) {
   updates.set(first, {prices, opcode, start:end, end:end + text.length, readingEnd:last});
 }
 
-function checkImageWrites(updates, body, rows) {
+function checkImageWrites(updates, body, {rows, regions}, occurrences) {
   if (!updates) return;
   const conflict = "缓冲区写入、费用与来源位置不一致。";
   let left = updates.size;
@@ -920,10 +952,17 @@ function checkImageWrites(updates, body, rows) {
     const {prices, opcode, start, end, readingEnd} = write;
     const row = rows[loc.step];
     const first = loc.step + 1 - prices.length;
+    // The memory charge can have its own gas-checkpoint occurrence
+    // alongside the statement. Both must refer to this exact step.
+    const explicit = occurrences.get(loc.step + ".resource");
+    if (explicit) requireField((opcode === 0x52 || opcode === 0x53) &&
+      Array.isArray(regions) && regions.length && loc.precision === "direct" &&
+      explicit.role === "resource" && explicit.precision === "direct" &&
+      explicit.step === loc.step && explicit.end === prices.at(-1).end, conflict);
     requireField(!write.seen && loc.start === start && loc.end === end && loc.readingEnd === readingEnd &&
       row.opcode === opcode && structuredCharge(row, prices.at(-1).fee) && loc.origins.length === 1 &&
       loc.origins[0].pc === row.pc && loc.origins[0].kind === "operation" &&
-      prices.every((p,i) => p.step === (i + 1 === prices.length ? undefined : first + i)), conflict);
+      prices.every((p,i) => p.step === (!explicit && i + 1 === prices.length ? undefined : first + i)), conflict);
     write.seen = true;
     left--;
   }
@@ -955,7 +994,7 @@ function imageCalls(calls, defs, full, visible, metered, conflict) {
     const suffix = output && !next && !write ? gap + "buffer = " + output + ";\n" : ";\n";
     requireField(follows(full, use.end, suffix) && follows(visible, use.readingEnd, suffix), conflict);
     if (write) imageWrite(full, visible, metered, use.end + gap.length,
-      use.readingEnd + gap.length, output, conflict);
+      use.readingEnd + gap.length, output, conflict, line);
     if (!image && (!def.buffered || (!next && !write))) continue;
 
     // Check the first argument of both calls. Only the incoming local

@@ -3932,6 +3932,45 @@ test("two declarations can be the only callers of a shared memory helper",
   assert.deepEqual(errors, []);
 });
 
+test("an image update shifts the word returned alongside the bytes",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser);
+  const api = origin + "/api/artifact", code = page.locator("#formal-code");
+  let src = "335f52";
+  for (let i = 0; i < 7; i++) {
+    src += "60" + (45 + i).toString(16) + "5f35";
+    src += "806020526003018060405260040180606052600501806080526006018060a0526007018060c052";
+    src += "60" + (67 + i).toString(16) + "1d81525060a05fa0";
+  }
+  const response = page.waitForResponse(api);
+  await page.goto(origin + "/decompiler?source=0x" + src + "00");
+  const {artifact} = await (await response).json();
+  const f = artifact.formal, shift = "evm.sar(67, x6)";
+  assert.ok(f.reading.includes("let (x6, x4) = f0(buffer, x1);\nbuffer = overlay(x4, 45, pack_bytes<uint256>(" + shift + "));"));
+  const loc = artifact.mapping.find(m => m.role === "value" && f.text.slice(m.start, m.end) === shift);
+  assert.equal(f.certificate.rows[loc.step].opcode, 0x1d);
+  await code.waitFor();
+  for (const full of [false, true]) {
+    if (full) await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), full ? f.text : f.reading);
+    assert.equal(await code.locator('[data-occurrence="' + loc.id + '"]').textContent(), shift);
+  }
+  // Keep the spelling in sync across both projections. Neither a new
+  // amount nor a different in-scope word is justified by the source.
+  for (const [after, conflict] of [["evm.sar(68, x6)", "移位写入、费用与来源位置不一致"],
+      ["evm.sar(67, x1)", "函数声明、调用位置与正文不一致"]]) {
+    const bad = structuredClone(artifact);
+    for (const key of ["text", "reading"]) bad.formal[key] = f[key].replace(shift, after);
+    await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact:bad}}), {times:1});
+    await page.reload();
+    await page.locator("#artifact-progress").filter({hasText:conflict}).waitFor();
+    assert.ok(await page.locator("#artifact-result").isHidden());
+  }
+});
+
 test("a paid helper takes the preceding byte result and installs its own image",
     {timeout: watchdog(45000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
@@ -4271,6 +4310,60 @@ test("a shared transfer opens its checked destination and links back to the inco
   await page.locator("#artifact-progress").filter({hasText:"共享分支的标签"}).waitFor();
   assert.ok(await page.locator("#artifact-result").isHidden());
   assert.deepEqual(errors, []);
+});
+
+test("a shared return can put the store and its last memory price at one step",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser);
+  const code = page.locator("#formal-code");
+  const api = origin + "/api/artifact";
+  for (const [opcode, size] of [["52", 32], ["53", 1]]) {
+    // Dispatch through a saved PC. Filler labels put the image above
+    // the small switch limit. Each helper passes on a word and bytes.
+    let src = "600b6040525b5b604051565b366018575b345f5260205ff35b";
+    for (let i = 0; i < 12; i++) {
+      const offset = "60" + (128 + i).toString(16);
+      src += "5f35806020526003018060405260040180606052" + offset + opcode + offset + "5150";
+    }
+    const response = page.waitForResponse(api);
+    await page.goto(origin + "/decompiler?source=0x" + src + "60ff5ff3" + "5b00".repeat(28));
+    const {artifact} = await (await response).json();
+    const {text, reading, certificate} = artifact.formal;
+    const writes = artifact.mapping.filter(m => m.role === "statement" &&
+      reading.startsWith("buffer = overlay(x", m.readingStart));
+    assert.equal(writes.length, 12);
+    const price = w => artifact.mapping.find(m => m.id === w.step + ".resource");
+    for (const [i, w] of writes.entries()) {
+      const p = price(w);
+      assert.equal(certificate.rows[w.step].opcode, Number.parseInt(opcode, 16));
+      assert.equal(p.origins[0].pc, w.origins[0].pc);
+      assert.deepEqual([p.readingStart, p.readingEnd], [w.readingStart, w.readingEnd]);
+      assert.equal(text.slice(p.start, p.end), "memory(3, " + (128 + i) + ", " + size + ", 0)");
+    }
+    await code.waitFor();
+    await page.locator("#section-select").selectOption("route-3");
+    const w = writes[0], p = price(w);
+    const occurrence = id => code.locator('[data-occurrence="' + id + '"]');
+    assert.equal(await occurrence(w.id).textContent(), reading.slice(w.readingStart, w.readingEnd));
+    await page.locator("#toggle-gas").click();
+    assert.equal(await occurrence(p.id).textContent(), text.slice(p.start, p.end));
+    await occurrence(p.id).click();
+    assert.equal(await page.locator("tr.linked").getAttribute("data-pc"), String(w.origins[0].pc));
+
+    const reject = async (mutate, message) => {
+      const bad = structuredClone(artifact);
+      mutate(bad.mapping.find(m => m.id === p.id));
+      await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact:bad}}), {times:1});
+      await page.reload();
+      await page.locator("#artifact-progress").filter({hasText:message}).waitFor();
+      assert.ok(await page.locator("#artifact-result").isHidden());
+    };
+    await reject(m => { m.precision = "conservative"; }, "缓冲区写入、费用与来源位置不一致");
+    await reject(m => { m.readingEnd--; }, "资源检查点与证书行不一致");
+  }
 });
 
 test("sparse memory return tags retain their original destinations and entry statements",
