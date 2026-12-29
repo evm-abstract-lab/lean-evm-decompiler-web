@@ -4622,6 +4622,23 @@ test("dynamic element fields and conditional head reads navigate their own spans
     assert.equal(await link.count(), 0);
     assert.ok(await rows.first().getByRole("button").count());
   }
+  // Moving TIMESTAMP to the left reverses the spelling of the test.
+  // A stale operand order must not supply a type or hide the store link.
+  const timed = await load(prefix + "42811015601f575f5ffd5b5f5500");
+  const [clock, put] = timed.layouts[0].params[0].uses;
+  assert.equal(clock.operation, "<=");
+  assert.equal(put.role, "stored");
+  assert.match(await rows.first().textContent(), /uint256.*无符号运算.*存储写入值/);
+  await rows.first().locator(".abi-uses button").first().click();
+  assert.equal(await selected(), "(evm.timestamp() <= x2)");
+  await page.locator("#toggle-gas").click();
+  assert.equal(await selected(), "(evm.timestamp() <= @gas(3, 3, 3, 3, 10) x2)");
+  clock.operation = ">=";
+  await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact:timed}}), {times:1});
+  await load(timed.source);
+  assert.match(await rows.first().textContent(), /unknown.*存储写入值/);
+  assert.equal(await rows.first().locator(".abi-uses button").count(), 1);
+
   const amount = await load(prefix + "80602435106020575f5ffd5b6020025f5260205ff3");
   assert.match(await rows.first().textContent(), /uint256.*按原值的运算推断，位宽未校验/);
   const mislabeled = structuredClone(amount);
@@ -5654,13 +5671,14 @@ test("Router02 loads both complete projections and links its source with no RPC"
   const usageLinks = page.locator("#abi-params .abi-uses button");
   const witnesses = measured.params.flatMap(p => p.uses ?? []);
   assert.equal(await usageLinks.count(), witnesses.length);
-  const use = witnesses[0];
-  await usageLinks.first().click();
   const highlighted = () => code.evaluate(() => CSS.highlights.get("abi-target").values().next().value.toString());
-  assert.equal(await highlighted(), Buffer.from(artifact.formal.reading).subarray(use.readingStart, use.readingEnd).toString());
-  await page.locator("#toggle-gas").click();
-  assert.equal(await highlighted(), Buffer.from(artifact.formal.text).subarray(use.start, use.end).toString());
-  await page.locator("#toggle-gas").click();
+  for (const [i, use] of witnesses.entries()) {
+    await usageLinks.nth(i).click();
+    assert.equal(await highlighted(), Buffer.from(artifact.formal.reading).subarray(use.readingStart, use.readingEnd).toString());
+    await page.locator("#toggle-gas").click();
+    assert.equal(await highlighted(), Buffer.from(artifact.formal.text).subarray(use.start, use.end).toString());
+    await page.locator("#toggle-gas").click();
+  }
   for (const item of artifact.layouts) {
     await menu.selectOption(item.selector);
     const b = item.branch;
