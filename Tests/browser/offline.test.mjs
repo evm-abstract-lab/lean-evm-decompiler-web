@@ -257,5 +257,27 @@ test("offline helper visits return to the exact paired call and restore a branch
   await page.click("#reading");
   await occurrence("reading", outer, call, true);
   await box();
+  // A saved link may go straight to a unique branch. Downloads keep
+  // the complete original document even in a clipped view.
+  const selector = "0x38ed1739";
+  const index = layouts.findIndex(x => x.selector === selector);
+  assert.ok(index >= 0 && layouts[index].branch);
+  const url = pathToFileURL(output);
+  url.hash = selector;
+  await page.goto("about:blank");
+  await page.goto(url.href);
+  assert.equal(await page.inputValue("#selector"), String(index));
+  assert.equal(await scope.getAttribute("aria-pressed"), "true");
+  const originalLine = location("reading", layouts[index].branch)[0];
+  assert.equal(await code.locator(".line").first().getAttribute("data-num"), String(originalLine));
+  await page.click("#text");
+  assert.equal(await scope.getAttribute("aria-pressed"), "true");
+  const first = location("text", layouts[index].branch)[0];
+  assert.equal(await code.locator(".line").first().getAttribute("data-num"), String(first));
+  await page.evaluate(() => { location.hash = "0x38ed1739extra"; });
+  await page.waitForFunction(() => document.querySelector("#selector").value === "-1");
+  assert.ok(await scope.isHidden());
+  assert.equal(await code.locator(".line").first().getAttribute("data-num"), "1");
+  await box();
   assert.deepEqual(errors, []);
 });

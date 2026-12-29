@@ -648,11 +648,25 @@ $('code').onkeydown=e=>{
  if(token.dataset.call!==undefined)return visitCall(token);
  local(token);($('note').querySelector('button')||$('code')).focus({preventScroll:true})
 };
-$('selector').onchange=()=>{
+function chooseEntry(index,excerpt){
  trail.length=0;
- entry=Number($('selector').value);clipped=false;follow=null;configure();
- jump(entry<0?'start':'condition')
-};
+ entry=index;follow=null;lastPC=null;pcIndex=0;
+ $('selector').value=String(entry);
+ const arm=selected();
+ clipped=!!(excerpt&&arm&&arm.first!==undefined&&!arm.shared);
+ configure();
+ jump(entry<0?'start':clipped?'first':'condition')
+}
+$('selector').onchange=()=>chooseEntry(Number($('selector').value),false);
+function openFragment(){
+ // Treat the fragment solely as a selector in this document. Repeated
+ // selectors do not uniquely identify an occurrence or its body.
+ const id=location.hash.slice(1).toLowerCase();
+ const index=/^0x[0-9a-f]{8}$/.test(id)?data.selectors.indexOf(id):-1;
+ const unique=index>=0&&index===data.selectors.lastIndexOf(id);
+ chooseEntry(unique?index:-1,unique);
+ if(id&&!unique)status('没有唯一对应的选择器比较，已显示完整程序。')
+}
 $('words').onchange=()=>{if($('words').value!=='')jump('word',Number($('words').value))};
 $('first').onclick=()=>jump('first');$('last').onclick=()=>jump('last');
 $('condition').onclick=()=>{clipped=false;configure();jump('condition')};
@@ -690,6 +704,7 @@ $('selector').replaceChildren(new Option('完整程序','-1'),...data.selectors.
  const sigs=data.names[key]||[];
  return new Option(key+(sigs.length===1?' · '+sigs[0].split('(')[0]+'（候选）':'')+' · 正文第 '+(data.reading.arms[i].condition+1)+' 行',String(i))
 }));
-configure();jump('start');
+window.addEventListener('hashchange',openFragment);
+openFragment();
 </script>
 </html>

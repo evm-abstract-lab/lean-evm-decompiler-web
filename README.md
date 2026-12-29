@@ -272,6 +272,12 @@ printf '%s\n' "$work/weth9.html"
 .lake/build/bin/decompile verify-text runtime.evm --source "$(cat Tests/Fixtures/weth9.hex)"
 ```
 
+打开离线页时也可在文件名末尾加上选择器。例如
+`Router02.html#0x38ed1739` 会打开该入口的分支节选。只有唯一匹配且具有独立正文范围的
+入口才会自动折叠。共用正文时先定位比较，选择器有歧义或格式不完整时保留全文。
+节选中的 `fN` 可以跳到对应定义，嵌套调用可以逐层查看。按 Esc 或使用返回按钮，
+可以回到原来那一次调用。切换计费视图后，返回位置和原来的节选仍然有效。
+
 可选的 `--catalog /path/to/PublicFunctionSignature.facts` 使用本地签名表和 Python 的 PyCryptodome。脚本核对签名 Keccak 摘要的前四个字节。碰撞和字典缺项仍有可能。候选名称、参数提示、速览、变量定位和中文旁注均为阅读辅助，语义定理只覆盖成功生成的完整正式程序。
 
 [导出脚本](offline/export_page.py) 使用同目录的 [HTML 模板](offline/single.html) 和阅读器的两个本地语言模块。将上例中的路径改为本仓库的位置。附加的[离线浏览器回归](Tests/browser/offline.test.mjs) 从本仓库根目录运行 `node --test Tests/browser/offline.test.mjs`。默认使用上面构建的核心依赖。也可用 `DECOMPILER_CORE` 指向同版本且已构建的独立核心源码目录。
