@@ -3446,6 +3446,59 @@ test("scalar helpers keep the first argument's fees and reject a renamed paramet
   assert.deepEqual(errors, []);
 });
 
+test("shared conditions follow the actual boolean result in both projections",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport:{width:390, height:830}});
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  // Each STATICCALL returns a flag. The shared function selects a
+  // memory word or zero. In the second image the first arm is inverted.
+  for (const inverted of [false, true]) {
+    const target = n => "61" + n.toString(16).padStart(4, "0");
+    let input = "";
+    for (let i = 0; i < 18; i++) {
+      input += "602060805f5f60045afa" + (inverted ? "15" : "");
+      const first = inverted ? "608051" : "5f";
+      const second = inverted ? "5f" : "608051";
+      const yes = input.length / 2 + 8 + first.length / 2;
+      input += target(yes) + "57" + first + target(yes + 1 + second.length / 2) + "565b" + second + "5b";
+      input += "60" + i.toString(16).padStart(2, "0") + "55";
+    }
+    const response = page.waitForResponse(origin + "/api/artifact");
+    await page.goto(origin + "/decompiler?source=0x" + input + "00");
+    const {artifact} = await (await response).json();
+    const f = artifact.formal, code = page.locator("#formal-code");
+    await code.waitFor();
+    const [def] = f.certificate.functions;
+    assert.equal(def.calls.length, 18);
+    assert.ok(f.reading.startsWith("fn f0(x0: bytes, x1: bool) -> uint256 {"));
+    assert.ok(!f.text.includes("bool.word("));
+    const use = def.calls[1];
+    const call = Buffer.from(f.reading).subarray(use.readingStart, use.readingEnd).toString();
+    const [,flag] = /^f0\(buffer, (x\d+)\)$/.exec(call);
+    for (const full of [false,true]) {
+      if (full) await page.locator("#toggle-gas").click();
+      const shown = full ? f.text : f.reading;
+      assert.equal(await code.textContent(), shown);
+      const start = Buffer.from(shown).subarray(0, full ? use.start : use.readingStart).toString().length;
+      await inspectToken(page, code, "f0", start);
+      assert.equal(await page.locator("#term-example").textContent(),
+        "x0: bytes ← buffer\nx1: bool ← " + flag + " · 分支条件");
+      assert.ok((await page.locator("#term-rule").textContent()).includes(
+        "当 " + flag + " 为 " + !inverted + " 时执行第一个分支"));
+      await page.getByRole("button", {name:"跟踪引用 " + flag, exact:true}).click();
+      const declaration = await page.locator("#term-example").textContent();
+      assert.ok(declaration.startsWith("let (" + flag + ", _) = ") && declaration.includes("evm.staticcall_into("));
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => getSelection().removeAllRanges());
+    }
+  }
+  assert.deepEqual(errors, []);
+});
+
 test("word reads keep each constant or local offset in its own paid call",
     {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");

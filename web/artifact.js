@@ -473,7 +473,7 @@ function functionsIn(formal, full, visible, prefix, project) {
     const header = decoder.decode(full.subarray(at, p.start));
     // The lowering may use a live word as the first priced argument.
     // Check the parameter numbers and arity in both invocation forms.
-    const ordinary = /^fn f(\d+)\((x0: (bytes|uint256)(?:, x\d+: uint256){0,11})\) -> [a-z0-9*(), ]+ \{\n  $/.exec(header);
+    const ordinary = /^fn f(\d+)\((x0: (bytes|uint256|bool)(?:, x\d+: (?:uint256|bool)){0,11})\) -> [a-z0-9*(), ]+ \{\n  $/.exec(header);
     const params = ordinary?.[2].split(", ") ?? [];
     const buffered = ordinary?.[3] === "bytes";
     const start = decoder.decode(visible.subarray(p.readingStart, p.readingStart + 4));
@@ -503,9 +503,16 @@ function functionsIn(formal, full, visible, prefix, project) {
     const replyBuffer = header === "fn f" + i +
       "(x0: uint256, x1: bytes, x2: bytes) -> (uint256, uint256, bytes) {\n  ";
     const word = !select && !linear && header === "fn f" + i + "(x0: uint256) -> bytes {\n  ";
+    // The optimizer can pass the actual call flag into a shared branch
+    // or computation. Only the leading parameter may be a byte image.
+    const hasFlags = params.some(s => s.endsWith(": bool"));
+    const scalars = params.length - Number(buffered);
     const typed = ordinary && ordinary[1] === String(i) &&
-      params.every((s,n) => s === "x" + n + (buffered && !n ? ": bytes" : ": uint256")) &&
-      (buffered || (select && params.length <= 6) || (linear && params.length <= 11));
+      params.every((s,n) => buffered && n === 0 ? s === "x0: bytes" :
+        s === "x" + n + ": uint256" || s === "x" + n + ": bool") &&
+      (hasFlags ? !copy && !indexed && scalars > 0 && scalars <= (select ? 6 : 11) &&
+        (select || linear || buffered) :
+        buffered || (select && params.length <= 6) || (linear && params.length <= 11));
     requireField(header === decoder.decode(visible.subarray(readingAt, p.readingStart)) &&
       (word || reply || replyBuffer || typed) &&
       !header.slice(0, -3).includes("\n") &&
@@ -529,7 +536,15 @@ function functionsIn(formal, full, visible, prefix, project) {
       p.readingEnd - p.readingStart === wordLoadBody.length && p.end - p.start === wordLoadFile.length &&
       decoder.decode(visible.subarray(p.readingStart, p.readingEnd)) === wordLoadBody &&
       decoder.decode(full.subarray(p.start, p.end)) === wordLoadFile;
-    index.push({...def, start: at, readingStart: readingAt, header: header.trimEnd(), wordLoad,
+    let flagCondition;
+    if (select && hasFlags) {
+      const first = decoder.decode(visible.subarray(p.readingStart, p.readingEnd)).split("\n", 1)[0];
+      const guard = /^if (?:x(\d+)|!\(x(\d+)\)) \{$/.exec(first);
+      const k = guard?.[1] ?? guard?.[2];
+      if (k !== undefined && params[k] === "x" + k + ": bool")
+        flagCondition = {index:Number(k), value:guard[1] !== undefined};
+    }
+    index.push({...def, start: at, readingStart: readingAt, header: header.trimEnd(), wordLoad, flagCondition,
       word, reply, replyBuffer, sentinel, wordCopy:copy, copySuffix, copyImage, indexed, imageOnly, checked, buffered,
       wordAddress:buffered && params.length === 3 && header.endsWith(") -> uint256 {\n  ") &&
         start === "unpa" && p.readingEnd - p.readingStart < 128
@@ -1786,7 +1801,11 @@ function callAt(model, full, name, source, unit) {
   if (args.length !== params.length) return;
   const roles = def.wordCopy ? ["", "源偏移", "目标偏移", "字节数"] : [];
   let offset;
-  if (def.wordLoad) {
+  if (def.flagCondition) {
+    const {index, value} = def.flagCondition;
+    roles[index] = "分支条件";
+    offset = "当 " + args[index] + " 为 " + value + " 时执行第一个分支，为 " + !value + " 时执行 else 分支。";
+  } else if (def.wordLoad) {
     roles[0] = "缓冲区";
     roles[1] = "字节偏移";
     const origin = args[1].startsWith("x") ? "从字节偏移 " + args[1] + " 开始" :
