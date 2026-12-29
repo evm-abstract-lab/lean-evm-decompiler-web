@@ -440,6 +440,17 @@ function indexedWord(body) {
   if (base !== index) return {base, index};
 }
 
+// A constant in this position is only emitted for WordRead.declaration.
+// Check the complete signature and both bodies. A two-argument function
+// with the same signature can perform an entirely different computation.
+const wordLoadBody = "unpack_bytes<uint256>(slice_zero_padded(x0, x1, 32))";
+const wordLoadFile = "@inline x2 = " + wordLoadBody + ";\n  @use(x2)";
+
+function wordLoadArgument(call) {
+  const offset = /^f\d+\(buffer, (x(?:0|[1-9]\d*)|0|[1-9]\d{0,4})\)$/.exec(call)?.[1];
+  return offset && (offset.startsWith("x") || (offset !== "64" && Number(offset) < 65536));
+}
+
 // Function bodies are shared, while every use has its own leading
 // payments. Validate the actual call and body in both byte projections.
 function functionsIn(formal, full, visible, prefix, project) {
@@ -514,7 +525,11 @@ function functionsIn(formal, full, visible, prefix, project) {
       requireField(/^\(hex"(?:[0-9a-f]{2})*" \+\+ pack_bytes<uint256>\(x0\)\)$/.test(body) &&
         body === decoder.decode(full.subarray(p.start, p.end)), conflict);
     }
-    index.push({...def, start: at, readingStart: readingAt, header: header.trimEnd(),
+    const wordLoad = header === "fn f" + i + "(x0: bytes, x1: uint256) -> uint256 {\n  " &&
+      p.readingEnd - p.readingStart === wordLoadBody.length && p.end - p.start === wordLoadFile.length &&
+      decoder.decode(visible.subarray(p.readingStart, p.readingEnd)) === wordLoadBody &&
+      decoder.decode(full.subarray(p.start, p.end)) === wordLoadFile;
+    index.push({...def, start: at, readingStart: readingAt, header: header.trimEnd(), wordLoad,
       word, reply, replyBuffer, sentinel, wordCopy:copy, copySuffix, copyImage, indexed, imageOnly, checked, buffered,
       wordAddress:buffered && params.length === 3 && header.endsWith(") -> uint256 {\n  ") &&
         start === "unpa" && p.readingEnd - p.readingStart < 128
@@ -535,6 +550,7 @@ function functionsIn(formal, full, visible, prefix, project) {
       const parts = def.wordCopy && call.slice(head.length, -1).split(", ");
       const valid = def.wordCopy ? call.endsWith(")") && parts.length === 4 &&
         parts[0] === "buffer" && parts.slice(1).every(copyOperand) :
+        def.wordLoad ? wordLoadArgument(call) :
         def.word ? literal && (literal[1].startsWith("0x") || Number(literal[1]) < 65536) :
         def.reply ? call === head + "evm.returndatasize(), evm.returndata())" :
         def.replyBuffer ? call === head + "evm.returndatasize(), buffer, evm.returndata())" :
@@ -554,7 +570,7 @@ function functionsIn(formal, full, visible, prefix, project) {
           decoder.decode(visible.subarray(use.readingEnd, after)).replace(/\n +/g, " ") ===
             '; unless ' + result[2] + ' { revert hex"" }', conflict);
       }
-      if (!def.buffered && !def.reply) {
+      if ((!def.buffered || def.wordLoad) && !def.reply) {
         const original = decoder.decode(full.subarray(use.start, use.end));
         // The projection already parses each price. Linear helpers, checked
         // decoders and reply captures may pay a prefix on their first argument.
@@ -1770,7 +1786,13 @@ function callAt(model, full, name, source, unit) {
   if (args.length !== params.length) return;
   const roles = def.wordCopy ? ["", "源偏移", "目标偏移", "字节数"] : [];
   let offset;
-  if (def.wordAddress) {
+  if (def.wordLoad) {
+    roles[0] = "缓冲区";
+    roles[1] = "字节偏移";
+    const origin = args[1].startsWith("x") ? "从字节偏移 " + args[1] + " 开始" :
+      "从字节偏移 " + args[1] + " 到 " + (Number(args[1]) + 31);
+    offset = "在 " + args[0] + " 中" + origin + "，按大端读取 32 字节。末尾不足时右侧补零。";
+  } else if (def.wordAddress) {
     const {base, index} = def.wordAddress;
     roles[0] = "缓冲区";
     roles[base] = "基址";

@@ -3446,6 +3446,77 @@ test("scalar helpers keep the first argument's fees and reject a renamed paramet
   assert.deepEqual(errors, []);
 });
 
+test("word reads keep each constant or local offset in its own paid call",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport:{width:390, height:830}});
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  // Keep the scalar helpers and append a mixed family of word reads
+  // from the copied input. Consecutive offsets differ in the same block.
+  const prefix = (await readFile(core + "Tests/Fixtures/shared-scalars.hex", "utf8")).trim();
+  assert.ok(prefix.endsWith("00"));
+  let input = prefix.slice(0, -2) + "365f5f375f35";
+  const push = offset => "61" + offset.toString(16).padStart(4, "0");
+  for (let n = 96; n < 736; n += 64) input += push(n) + "51" + push(n + 32) + "5180558055";
+  for (let n = 736; n < 2784; n += 32) input += push(n + 4) + "358051" + push(n) + "51805555";
+  input += "5000";
+  const api = origin + "/api/artifact";
+  const response = page.waitForResponse(api);
+  await page.goto(origin + "/decompiler?source=0x" + input);
+  const {artifact} = await (await response).json();
+  const code = page.locator("#formal-code"), f = artifact.formal;
+  await code.waitFor();
+  const read = Buffer.from(f.reading), text = Buffer.from(f.text);
+  const def = f.certificate.functions.find(({body:b}) =>
+    read.subarray(b.readingStart,b.readingEnd).toString() === "unpack_bytes<uint256>(slice_zero_padded(x0, x1, 32))");
+  assert.ok(def);
+  const name = "f" + def.id;
+  const offsets = def.calls.map(c => {
+    const call = read.subarray(c.readingStart,c.readingEnd).toString();
+    const offset = call.split(", ")[1].slice(0, -1);
+    assert.equal(call, name + "(buffer, " + offset + ")");
+    assert.equal(text.subarray(c.start,c.end).toString(),
+      name + "(@gas(3, memory(3, " + offset + ", 32, 0)) buffer, " + offset + ")");
+    return offset;
+  });
+  assert.deepEqual(offsets.filter(v => !v.startsWith("x")), Array.from({length:84}, (_,i) => String(96 + 32*i)));
+  assert.equal(offsets.length, 148);
+  for (const full of [false, true]) {
+    if (full) await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), full ? f.text : f.reading);
+    for (const index of [0, 1, offsets.findIndex(v => v.startsWith("x"))]) {
+      const offset = offsets[index], c = def.calls[index];
+      const at = full ? text.subarray(0,c.start) : read.subarray(0,c.readingStart);
+      await inspectToken(page, code, name, at.toString().length);
+      assert.equal(await page.locator("#term-example").textContent(),
+        "x0: bytes ← buffer · 缓冲区\nx1: uint256 ← " + offset + " · 字节偏移");
+      const rule = await page.locator("#term-rule").textContent();
+      assert.ok(rule.includes("字节偏移 " + offset) && rule.includes("32 字节") && rule.includes("右侧补零"));
+      if (!offset.startsWith("x")) assert.ok(rule.includes("到 " + (Number(offset) + 31) + "，"));
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => getSelection().removeAllRanges());
+    }
+  }
+  // An unrelated function with the same header cannot take numeric
+  // operands. Keep all the UTF-8 ranges and both projections aligned.
+  for (const [from,to] of [["slice_zero_padded(x0, x1, 32)", "slice_zero_padded(x0, x1, 31)"],
+                          ["buffer, 96)", "buffer, 09)"]]) {
+    const changed = structuredClone(artifact);
+    for (const k of ["text","reading"]) {
+      changed.formal[k] = f[k].replace(from,to);
+      assert.notEqual(changed.formal[k], f[k]);
+    }
+    await page.route(api, route => route.fulfill({json:{analysisMs:1,artifact:changed}}), {times:1});
+    await page.reload();
+    await page.locator("#artifact-progress").filter({hasText:"函数声明、调用位置与正文不一致"}).waitFor();
+    assert.ok(await page.locator("#artifact-result").isHidden());
+  }
+  assert.deepEqual(errors, []);
+});
+
 test("shared prefixed words keep their literal arguments and all call sites",
     {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
