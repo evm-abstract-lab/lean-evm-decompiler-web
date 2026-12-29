@@ -1569,6 +1569,55 @@ async function checkCallAcrossGas(page, formal, call, arm, full = false) {
   }
 }
 
+test("entry links distinguish a retained selector from a reload after an overlapping store",
+    {timeout: watchdog(60000)}, async t => {
+  // Each program writes calldata at 28, compares the selector, then
+  // overwrites byte 31 before the second comparison. Only the first
+  // program carries the original word into that comparison. The unused
+  // labels exceed the sparse destination limit and exercise the menu.
+  const tail = "5b5f5ffd5b5f5260205ff3" + "5b00".repeat(33);
+  const begin = "0x600436101561000c575f5ffd5b5f35601c525f51";
+  const saved = begin + "80631234567814156100305750600435610055610160526101605156" +
+    "5b5f601f5280638765432114156100515750602435610055610160526101605156" + tail;
+  const reloaded = begin + "6312345678141561002e57600435610053610160526101605156" +
+    "5b5f601f525f516387654321141561004f57602435610053610160526101605156" + tail;
+  let reads = 0;
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => { reads++; return "0x"; });
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport: {width: 390, height: 844}});
+  const code = page.locator("#formal-code"), errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  for (const source of [saved, reloaded]) {
+    await page.goto(origin + "/decompiler?source=" + source + "&entry=0x87654321");
+    await code.waitFor();
+    const next = page.waitForEvent("download");
+    await page.locator("#download-json").click();
+    const packet = JSON.parse(await readFile(await (await next).path(), "utf8"));
+    assert.equal(packet.source, source);
+    const keys = packet.layouts.map(entry => entry.selector);
+    if (source === saved) {
+      assert.deepEqual(keys, ["0x12345678", "0x87654321"]);
+      assert.ok(await page.locator("#entry-notice").isHidden());
+      assert.equal(await page.locator("#abi-selector").inputValue(), keys[1]);
+      const {branch, params} = packet.layouts[1];
+      assert.equal(params[0].offset, 36);
+      assert.equal(await code.textContent(),
+        excerpt(packet.formal.reading, branch.readingStart, branch.readingEnd));
+      assert.match(await code.textContent(), /evm\.calldataload\(36\)/);
+      await page.locator("#toggle-gas").click();
+      assert.equal(await code.textContent(), excerpt(packet.formal.text, branch.start, branch.end));
+    } else {
+      assert.deepEqual(keys, ["0x12345678"]);
+      assert.ok(await page.locator("#entry-notice").isVisible());
+      assert.equal(await code.textContent(), packet.formal.reading);
+    }
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
+  assert.equal(reads, 0);
+  assert.deepEqual(errors, []);
+});
+
 test("entry links select the checked Router02 and WETH9 excerpts before the first render",
     {timeout: watchdog(60000)}, async t => {
   let reads = 0;
