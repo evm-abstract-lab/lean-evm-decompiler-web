@@ -297,6 +297,7 @@ function inspectArtifact(a, expected) {
     mainStart = lastBody ? lastBody.end + 4 : prefix.length;
     guardExits(model.functions, cert.rows, body, model.occurrences);
     const inOrder = priceOrder(model.functions);
+    const early = joinedGuards(model, body, full, visible, metered, mainStart);
     let replySamples = 0;
     // Follow each call in order, then the individual charges in its
     // declaration. Inlining can reverse the visible positions.
@@ -309,7 +310,7 @@ function inspectArtifact(a, expected) {
         nat(loc.readingStart) && loc.readingStart === charge.readingStart &&
         (charge.readingEnd === undefined || loc.readingEnd === charge.readingEnd) &&
         nat(loc.readingEnd) && loc.readingStart < loc.readingEnd && loc.readingEnd <= visible.length &&
-        (!previous || previous.step < loc.step) && inOrder(loc) &&
+        (!previous || previous.step < loc.step) && (early.get(loc) ?? inOrder)(loc) &&
         loc.origins.length === 1 && loc.origins[0].pc === r.pc && loc.origins[0].kind === "gas-checkpoint",
         "资源检查点与证书行不一致。");
       if (charge.sample !== undefined) {
@@ -1145,6 +1146,298 @@ function closedPrice(row, token, words) {
   return end > words && total === BigInt(row.gas) ? end : null;
 }
 
+// Both jumps keep a direct statement on their own operand. The two
+// failure paths can then share one printed exit and its entire price.
+// Validate that exact window before giving the earlier path a cursor.
+function joinedGuards(model, body, full, visible, metered, mainStart) {
+  const {a, occurrences, sites, pcIndex, hir} = model;
+  const rows = a.formal.certificate.rows;
+  const {charges, cuts, project} = metered;
+  const check = ok => requireField(ok, "短路检查的判断、退出位置或资源检查点与证书行不一致。");
+  const raw = (lo, hi) => decoder.decode(full.subarray(lo, hi));
+  const read = (lo, hi) => decoder.decode(visible.subarray(lo, hi));
+  const text = loc => read(loc.readingStart, loc.readingEnd);
+  const site = row => sites[pcIndex.get(row.pc)];
+  const exits = new Map(), expected = new Map(), early = new Map();
+  const guards = {full:new Map(), reading:new Map(), links:new Map()};
+  const checked = new Set(), reserved = new Set();
+
+  // A long list can have adjacent @gas groups. Walk the tokens already
+  // recognized by the projection, including any nested price arguments.
+  function before(end) {
+    let lo = 0, hi = cuts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (cuts[mid].end <= end) lo = mid + 1; else hi = mid;
+    }
+    let i = lo, start = end;
+    while (i && cuts[i - 1].end === start && cuts[i - 1].fee !== null) start = cuts[--i].start;
+    const fees = [];
+    for (; i < lo; i++) {
+      const cut = cuts[i];
+      let at = cut.start + 5;
+      while (at < cut.end - 2) {
+        const token = charges.get(at);
+        check(token && token.end > at && token.end <= cut.end - 2);
+        fees.push({start:at, ...token});
+        at = token.end + 2;
+      }
+      check(at === cut.end);
+    }
+    return {start, fees};
+  }
+
+  // Cross-check in both directions. Even an unmetered INVALID needs
+  // both exit occurrences if the right predicate owns its own jump.
+  for (const loc of body) {
+    if (loc.start < mainStart || loc.role !== "statement") continue;
+    const op = rows[loc.step].opcode;
+    if (op === 0xfe || op === 0xfd && raw(loc.start, loc.end) === 'revert hex""')
+      indexValue(exits, loc.start, loc);
+    if (op !== 0x57 || full[loc.end] !== 41 || raw(loc.end, loc.end + 4) !== ") { ") continue;
+    const start = before(loc.start).start;
+    if (start === loc.start || ![" && ", " || "].includes(raw(start - 4, start))) continue;
+    const end = full.indexOf(10, loc.end);
+    for (const tail of ['revert hex"" };', "invalid };"]) {
+      const at = end - tail.length;
+      if (at >= loc.end + 4 && raw(at, end) === tail && before(at).start === loc.end + 4) {
+        check(!expected.has(at));
+        expected.set(at, loc);
+      }
+    }
+  }
+  for (const at of expected.keys()) check(exits.get(at)?.length === 2);
+
+  // Exchanging both source PCs and origins can preserve every cost.
+  // Check each interior edge as well as the two conditional transfers.
+  function path(first, last) {
+    check(nat(first) && last < rows.length);
+    for (let i = first; i < last; i++) {
+      const row = rows[i], next = rows[i + 1];
+      if (row.opcode !== 0x56 && row.pc + row.width === next.pc) continue;
+      check((row.opcode === 0x56 || row.opcode === 0x57) && i > first &&
+        next.opcode === 0x5b && pushes(site(rows[i - 1]), next.pc));
+    }
+  }
+
+  function direct(step, role, extra = 0) {
+    const loc = occurrences.get(step + "." + role);
+    check(loc && loc.role === role && loc.step === step && loc.precision === "direct" &&
+      loc.origins.length === extra + 1 && !checked.has(loc));
+    for (const [i, o] of loc.origins.entries()) {
+      // Comparison origins follow the JUMPI in their source order,
+      // ending just before the PUSH of the destination.
+      const row = rows[i ? step - extra - 2 + i : step];
+      check(row && row.gas === hir[row.pc].baseGas && o.pc === row.pc && o.hirIndex === row.pc &&
+        o.start === row.pc && o.end === row.pc + 1 &&
+        o.kind === (role === "resource" ? "gas-checkpoint" : "operation"));
+    }
+    checked.add(loc);
+    return loc;
+  }
+
+  // A fee can name an earlier input. Follow just its stack position
+  // through copies and permutations. Stack arities let us skip unrelated
+  // operations. Stop at another branch or an opaque producer. Arithmetic
+  // and unobserved dynamic arguments still require independent replay.
+  let firstJump, secondJump, firstExit;
+  function checkWord(step, slot, arg) {
+    for (let n = 0; step > 0 && n < 64; n++) {
+      // Reaching the right predicate means the first exit was skipped.
+      const i = step === firstExit + 1 ? firstJump : step - 1;
+      const row = rows[i], op = row.opcode;
+      if (i !== firstJump && i !== secondJump &&
+          (op === 0x56 || op === 0x57 || row.pc + row.width !== rows[step].pc)) return;
+      step = i;
+      if (op >= 0x80 && op <= 0x8f) {
+        slot = slot ? slot - 1 : op - 0x80;
+      } else if (op >= 0x90 && op <= 0x9f) {
+        if (!slot || slot === op - 0x8f) slot = op - 0x8f - slot;
+      } else {
+        const {required, produced} = hir[row.pc];
+        check(nat(required) && nat(produced) && required <= 1024 && produced <= 1024);
+        if (slot >= produced) {
+          slot += required - produced;
+          continue;
+        }
+        const loc = occurrences.get(i + ".value");
+        if (op >= 0x5f && op <= 0x7f && (!loc || !arg.startsWith("x"))) {
+          check(!arg.startsWith("x") && arg.length <= 78 &&
+            (op === 0x5f ? arg === "0" : pushes(site(row), arg)));
+        } else if (produced === 1 && loc?.step === i && loc.role === "value" && loc.precision === "direct" &&
+            loc.origins[0]?.pc === row.pc && loc.origins[0].kind === "operation") {
+          const start = visible.lastIndexOf(10, loc.readingStart - 1) + 1;
+          const name = /^ *let (x\d+) = $/.exec(read(start, loc.readingStart))?.[1];
+          if (name) check(arg === name);
+        }
+        return;
+      }
+    }
+  }
+
+  function paid(step, fees, target) {
+    return fees.map((token, i) => {
+      const loc = direct(step + i, "resource");
+      check(loc.start === token.start && loc.end === token.end &&
+        loc.readingStart === target.readingStart && loc.readingEnd === target.readingEnd);
+      const op = rows[loc.step].opcode;
+      if (op === 0x5e || op === 0x3e) {
+        const args = copyCharge.exec(token.fee);
+        check(args);
+        args.slice(2).forEach((arg, n) => checkWord(loc.step, n, arg));
+      } else if (op === 0x37 || op === 0x39 || op === 0x51 || op === 0x52 || op === 0x53) {
+        const args = memoryCharge.exec(token.fee);
+        check(args);
+        checkWord(loc.step, 0, args[1]);
+        if (op === 0x37 || op === 0x39) checkWord(loc.step, 2, args[2]);
+      } else if (op === 0x20 || op === 0x0a) {
+        const args = (op === 0x20 ? hashCharge : exponentCharge).exec(token.fee);
+        check(args);
+        if (op === 0x20) checkWord(loc.step, 0, args[1]);
+        checkWord(loc.step, 1, args.at(-1));
+      }
+      return loc;
+    });
+  }
+
+  // Keep the two projected operands opaque. Check the surrounding
+  // syntax and the jump's own terminal price, not an arithmetic model.
+  function predicate(loc, fees, target, pass, exit) {
+    const step = loc.step, count = loc.origins.length - 1, jump = rows[step];
+    check(jump.opcode === 0x57 && jump.gas === 10 && site(jump).name === "JUMPI" &&
+      count >= 0 && fees.length >= count + 2 && fees.at(-1).fee === "10");
+    direct(step, "statement", count);
+    const first = step + 1 - fees.length, dest = rows[step - 1], fail = rows[step + 1];
+    const next = rows[exit.step + 1]?.pc ?? hir.length;
+    path(first, step);
+    check(pushes(site(dest), pass ? next : fail.pc) &&
+      (pass ? fail.pc : next) === jump.pc + 1 && sites[pcIndex.get(pass ? next : fail.pc)]?.bytes === "0x5b");
+    // Do not lose an immediate comparison origin. A separately mapped
+    // Boolean value feeding the jump already owns its operation.
+    const prior = step - count - 2;
+    if (prior >= first && rows[prior].opcode >= 0x10 && rows[prior].opcode <= 0x15) {
+      const value = occurrences.get(prior + ".value");
+      check(value?.step === prior && value.role === "value");
+    }
+    const operand = text(loc).replace(/"[^"\n]*"/g, '""');
+    let depth = 0;
+    check(operand && !/[{};\n]/.test(operand));
+    for (const ch of operand) {
+      if (ch === "(") depth++;
+      if (ch === ")") check(--depth >= 0);
+      if (!depth) check(!/\s/.test(ch));
+    }
+    check(!depth);
+    reserved.add(fees.at(-1).start);
+    paid(first, fees.slice(0, -1), target);
+    return first;
+  }
+
+  for (const [at, pair] of exits) {
+    if (pair.length === 1) continue;
+    const [one, two] = pair;
+    check(pair.length === 2 && one.step < two.step && one.end === two.end &&
+      one.readingStart === two.readingStart && one.readingEnd === two.readingEnd);
+    const failure = before(at);
+    // With a deferred memory image, the final, zero-length range
+    // belongs to REVERT itself. It has no separate resource link.
+    const window = /^memory\(0, (0|[1-9]\d*|x\d+), 0, 0\)$/.exec(failure.fees.at(-1)?.fee);
+    if (window) reserved.add(failure.fees.pop().start);
+    const prior = exit => occurrences.get((exit.step - failure.fees.length - 1) + ".statement");
+    const left = prior(one), right = prior(two);
+    check(left && right && expected.get(at) === right);
+    firstJump = left.step;
+    secondJump = right.step;
+    firstExit = one.step;
+    const op = raw(left.end, left.end + 4), pass = op === " && ";
+    const keyword = pass ? "unless" : "if", head = keyword + " (";
+    const start = left.start - head.length, here = left.readingStart - head.length;
+    const rhs = before(right.start);
+    check((pass || op === " || ") && start >= mainStart && project(start) === here &&
+      raw(start, left.start) === head && read(here, left.readingStart) === head &&
+      left.end + op.length === rhs.start && read(left.readingEnd, right.readingStart) === op &&
+      raw(right.end, failure.start) === ") { " && read(right.readingEnd, one.readingStart) === ") { " &&
+      raw(one.end, one.end + 3) === " };" && read(one.readingEnd, one.readingEnd + 3) === " };" &&
+      text(one) === raw(at, one.end) && (failure.fees.length || text(one) === "invalid"));
+
+    let lhs = before(start), target = {readingStart:here, readingEnd:one.readingEnd + 2};
+    if (!lhs.fees.length) {
+      // A forwarded field keeps its prefix. ReadTest moves the first
+      // jump's price list onto the literal to the right of ==.
+      const literal = / (0|[1-9]\d*|0x[1-9a-f][\da-f]*|evm\.not\(0\))\)$/.exec(raw(left.start, left.end))?.[1];
+      check(literal && text(left).endsWith(" == " + literal + ")"));
+      const end = left.end - 1 - literal.length;
+      lhs = before(end);
+      target = {readingStart:project(end), readingEnd:left.readingEnd - 1};
+      const field = direct(left.step - lhs.fees.length, "value");
+      const prefix = before(field.start);
+      check(prefix.start === left.start + 1 && raw(field.end, lhs.start) === " == " &&
+        raw(field.start, field.end) === text(field) && /^evm\.[a-z0-9]+\(\)$/.test(text(field)) &&
+        site(rows[field.step]).name === text(field).slice(4, -2).toUpperCase());
+      path(field.step - prefix.fees.length, field.step + 1);
+      paid(field.step - prefix.fees.length, prefix.fees, field);
+    }
+    predicate(left, lhs.fees, target, pass, one);
+    check(predicate(right, rhs.fees, right, pass, two) === one.step + 1);
+
+    const cursor = priceOrder([]), failureSteps = [];
+    for (const [i, exit] of pair.entries()) {
+      const row = rows[exit.step];
+      check(row.gas === 0 && (row.opcode === 0xfe ?
+        !window && site(row).name === "INVALID" && text(one) === "invalid" :
+        row.opcode === 0xfd && site(row).name === "REVERT" && text(one) === 'revert hex""'));
+      path(exit.step - failure.fees.length, exit.step);
+      if (window) checkWord(exit.step, 0, window[1]);
+      if (row.opcode === 0xfd) checkWord(exit.step, 1, "0");
+      direct(exit.step, "statement");
+      const steps = paid(exit.step - failure.fees.length, failure.fees, exit);
+      // An immutable image can retain a final zero-length memory
+      // charge. Its deferred writes have conservative anchors on the
+      // empty bytes. A store somewhere before the exit is insufficient.
+      let witnessed = false;
+      for (const {step} of steps) {
+        const value = occurrences.get(step + ".value");
+        if (!value?.origins.some(o => o.kind === "byte-writer")) continue;
+        const source = rows[step], [o] = value.origins;
+        check(window && (source.opcode === 0x52 || source.opcode === 0x39) &&
+          value.step === step && value.role === "value" && value.precision === "conservative" &&
+          value.origins.length === 1 && o.pc === source.pc && o.hirIndex === source.pc &&
+          o.start === source.pc && o.end === source.pc + 1 &&
+          value.start === exit.start + 7 && value.end === exit.end &&
+          value.readingStart === exit.readingStart + 7 && value.readingEnd === exit.readingEnd);
+        witnessed = true;
+      }
+      check(witnessed === !!window);
+      failureSteps.push(...steps);
+      if (!i) for (const loc of steps) early.set(loc, cursor);
+    }
+    const info = {keyword, pass, left:text(left), right:text(right), exits:pair,
+      condition:read(left.readingStart - 1, right.readingEnd + 1), priced:raw(left.start - 1, right.end + 1),
+      pcs:pair.map(loc => rows[loc.step].pc), terminal:text(one), paid:failure.fees.length};
+    for (const key of [start, left.end + 1, at]) guards.full.set(key, info);
+    for (const key of [here, left.readingEnd + 1, one.readingStart]) guards.reading.set(key, info);
+    for (const loc of [left, right, ...pair, ...failureSteps]) guards.links.set(loc.id, info);
+  }
+  if (guards.links.size) {
+    const steps = new Set();
+    for (const loc of checked) {
+      steps.add(loc.step);
+      if (loc.role !== "statement") reserved.add(loc.start);
+    }
+    let previous = -1;
+    for (const loc of a.mapping) {
+      // Other value links (including delayed byte writers) still undergo
+      // the ordinary projection checks. They never authorize a payment.
+      if (loc.role === "value" && !checked.has(loc) && !reserved.has(loc.start)) continue;
+      if (!steps.has(loc.step) && !reserved.has(loc.start)) continue;
+      check(checked.has(loc) && previous < loc.step);
+      previous = loc.step;
+    }
+    model.guards = guards;
+  }
+  return early;
+}
+
 // Closed paths and the guard initializer both map each checkpoint
 // to its own token in the canonical attribute.
 function checkPricePrefix(formal, resources, visibleLength, count) {
@@ -1458,7 +1751,7 @@ function checkMeteredProjection(formal, body, prefix, requireMeter, visible) {
     }
     requireField(!hasChoice || arm >= 2, conflict);
   }
-  return {project: position => expand(strip(position)), charges};
+  return {project: position => expand(strip(position)), charges, cuts};
 }
 
 // Validate both projections before displaying either one. A nested interval
@@ -2536,6 +2829,11 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
         (fee ? "查看 PC " + info.storePC + " 的写入费用" : "查看 PC " + info.pc + " 的日志");
       reverseLinks.append(button(label, "link-chip log-link", () => forward(fee ? info.fee : info.event)));
     }
+    if (model.guards) {
+      const pairs = new Set([...ids].map(id => model.guards.links.get(id)).filter(Boolean));
+      for (const pair of pairs) for (const {label, visit} of guardTargets(pair))
+        reverseLinks.append(button(label, "link-chip guard-link", visit));
+    }
     const choices = new Set();
     let selectedFee;
     for (const id of ids) {
@@ -2630,9 +2928,32 @@ function mountArtifact(model, wire, elapsed, expected, termHelp, signal, positio
     diagnostic.append("选择器与目标（" + selectors.length + " 条）· 函数体尚未验证", list);
   }
 
+  function guardTargets(pair) {
+    return pair.exits.map((loc, i) => ({
+      label:(i ? "右侧" : "左侧") + "失败 · PC " + pair.pcs[i],
+      visit:() => forward(loc, true)
+    }));
+  }
+
+  function guardAt(full, source, unit) {
+    const at = encoder.encode(source.slice(0, unit)).length;
+    const pair = model.guards[full ? "full" : "reading"].get(at);
+    if (!pair) return;
+    const pass = pair.pass ? "真" : "假", fail = pair.pass ? "假" : "真";
+    return {
+      summary:"左侧为" + fail + "时直接进入失败分支，跳过右侧的判断和费用。",
+      rule:"只有左侧为" + pass + "才检查右侧并支付右侧的 @gas。两个条件共享 " + pair.terminal +
+        "，每次最多走一条失败路径。" + (pair.paid ? "按所选路径的顺序计费。" : "") +
+        "若 gas 不足，可能先触发 OutOfGas。",
+      example:"左侧 " + pair.left + "\n右侧 " + pair.right,
+      targets:guardTargets(pair)
+    };
+  }
+
   function renderFormal(full = false) {
     termHelp.setVersion(certified ? a.versions.language : null, (name, source, unit) =>
-      callAt(model, full, name, source, unit));
+      callAt(model, full, name, source, unit),
+      model.guards && ((source, unit) => guardAt(full, source, unit)));
     expanded = full;
     formalPane.replaceChildren();
     nodeElements.clear();
