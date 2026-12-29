@@ -1019,7 +1019,17 @@ function functionsIn(formal, full, visible, prefix, metered) {
       previous = use.end;
     }
   }
-  requireField(!inner.size && index.every(d => !d.parents || d.calls.length > d.parents.size), conflict);
+  requireField(!inner.size, conflict);
+  // Several definitions can each consume the same prefix until no
+  // stand-alone use remains. Each then owns a distinct call in its body
+  // and must itself have a complete set of calls from the main program.
+  for (const d of index) {
+    if (!d.parents || d.calls.length > d.parents.size) continue;
+    const owners = new Set(d.parents.values());
+    requireField(owners.size === d.calls.length && owners.size >= 2 &&
+      [...owners].every(owner => !owner.parents && owner.composed?.callee === d.id &&
+        owner.calls.length >= 4 && owner.calls.every(use => use.start >= at)), conflict);
+  }
   calls.sort((a,b) => a.use.start - b.use.start);
   guardedCalls(calls, index, visible, conflict);
   let i = 0, pos = readingAt, unit = 0;

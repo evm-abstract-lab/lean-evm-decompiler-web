@@ -3871,6 +3871,57 @@ test("an internal call returns to its containing declaration across gas views",
   assert.deepEqual(errors, []);
 });
 
+test("two declarations can be the only callers of a shared memory helper",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser);
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  // The consumers double or square two successive offsets. Their
+  // common prefix is now called only inside the two declarations.
+  const prefix = "5851800151800251800151808052";
+  const round = op => prefix + "80" + op + "5180" + op + "518080525852";
+  const src = "0x365f52" + (round("01") + round("02")).repeat(5) + "595ff3";
+  const api = origin + "/api/artifact";
+  const response = page.waitForResponse(api);
+  await page.goto(origin + "/decompiler?source=" + src);
+  const {artifact} = await (await response).json();
+  const code = page.locator("#formal-code"), scope = page.locator("#section-select");
+  const formal = artifact.formal, defs = formal.certificate.functions;
+  assert.equal(artifact.source, src);
+  assert.deepEqual(defs.map(d => d.calls.length), [2, 5, 5]);
+  await code.waitFor();
+  if (!await scope.isVisible()) await page.locator("#toggle-sections").click();
+  await scope.selectOption("f0");
+  const jump = page.locator("#section-jump");
+  for (const [i, use] of defs[0].calls.entries()) {
+    const owner = defs[i + 1], name = "f" + owner.id;
+    assert.ok(owner.body.start <= use.start && use.end <= owner.body.end);
+    const range = {
+      start:formal.text.lastIndexOf("fn " + name + "(", owner.body.start),
+      readingStart:formal.reading.lastIndexOf("fn " + name + "(", owner.body.readingStart)
+    };
+    const target = jump.locator('optgroup[label="回到调用点"] option').nth(i);
+    assert.ok((await target.textContent()).includes(name + " · 先调用 f0"));
+    await jump.selectOption(await target.getAttribute("value"));
+    assert.equal(await scope.inputValue(), name);
+    await checkCallAcrossGas(page, formal, use, range);
+    await page.locator("#section-back").click();
+    assert.equal(await scope.inputValue(), "f0");
+  }
+  // A second copy of the same coordinates cannot cover the other owner.
+  const bad = structuredClone(artifact);
+  const calls = bad.formal.certificate.functions[0].calls;
+  calls[1] = {...calls[0]};
+  await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact:bad}}), {times:1});
+  await page.reload();
+  await page.locator("#artifact-progress").filter({hasText:"函数声明、调用位置与正文不一致"}).waitFor();
+  assert.ok(await page.locator("#artifact-result").isHidden());
+  assert.deepEqual(errors, []);
+});
+
 test("an event value links to the original memory range and its charge",
     {timeout:watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
