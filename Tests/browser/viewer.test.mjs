@@ -5037,16 +5037,23 @@ test("Router02 loads both complete projections and links its source with no RPC"
   await page.locator("#toggle-gas").click();
   assert.equal(await code.textContent(), excerpt);
   const ordering = defs.find(def =>
-    artifact.formal.reading.startsWith("if (x0 < 0xc02a", def.body.readingStart));
+    artifact.formal.reading.startsWith("if (x0 != " + weth + ") {", def.body.readingStart));
   assert.ok(ordering && ordering.calls.length === 12);
-  const decision = actions.locator("option").filter({hasText:"条件选择 · (x0 < 0xc02a"}).first();
+  const decision = actions.locator("option").filter({hasText:
+    "行 · f" + ordering.id + " · 条件选择 · (x0 != " + weth + ")"}).first();
   await actions.selectOption(await decision.getAttribute("value"));
   assert.equal(await scopes.inputValue(), "f" + ordering.id);
   assert.match(await code.textContent(), /^fn f\d+\(x0: uint256\) -> \(uint256, uint256, bool\)/);
-  assert.ok((await code.textContent()).includes("(" + weth + ", x0, true)"));
+  const ordered = await code.textContent();
+  assert.ok(ordered.includes("let (x1..x3) = if (x0 < " + weth + ") {"));
+  assert.ok(ordered.includes("(0, 0, false)"));
+  assert.ok(ordered.includes("(" + weth + ", x0, true)"));
   assert.ok((await code.textContent()).includes("(x0, " + weth + ", false)"));
   await page.locator("#toggle-gas").click();
-  assert.ok((await code.textContent()).includes("@gas(1, 3, 3) (" + weth + ", x0, true)"));
+  const meteredOrder = await code.textContent();
+  assert.ok(meteredOrder.includes("@gas(1, 3, 3, 3, 3, 3, 3, 3, 3, 10) if (x0 < " + weth + ") {"));
+  assert.ok(meteredOrder.includes("@gas(1, 3, 3, 2, 3, 2, 3, 3, 3, 3, 10) (x1..x3)"));
+  assert.ok(meteredOrder.includes("@gas(1, 3, 3) (" + weth + ", x0, true)"));
   assert.ok((await code.textContent()).includes("@gas(3, 3, 3, 8) (x0, " + weth + ", false)"));
   await page.locator("#toggle-gas").click();
   await page.locator("#section-back").click();
