@@ -1,6 +1,6 @@
 // Source lines refer to this exact lean-evm-lang revision. Examples are small
 // independent inputs, never an evaluation of the displayed contract.
-export const languageVersion = "a2d5b7b6a9ae8a824dc66bc31f1dab4834099c1c";
+export const languageVersion = "d18e476a926c457847005134fb92c61876448164";
 
 const terms = new Map();
 const templates = new Map();
