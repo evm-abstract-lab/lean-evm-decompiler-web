@@ -2175,7 +2175,7 @@ test("a shared indexed loop shows both physical loads, caller arguments and the 
   await code.waitFor();
   const f = artifact.formal;
   const def = f.certificate.functions.find(d =>
-    f.reading.slice(d.body.readingStart, d.body.readingEnd).includes("loop -> bytes"));
+    f.reading.slice(d.body.readingStart, d.body.readingEnd).startsWith("mut (x4, x3) = (x0, 0);\n  while (x3 < x1) {"));
   assert.equal(def.calls.length, 2);
   const name = "f" + def.id;
   assert.match(await scope.locator("#section-" + name).textContent(), /循环更新缓冲区.*返回缓冲区.*2 处调用/);
@@ -2208,6 +2208,7 @@ test("a shared indexed loop shows both physical loads, caller arguments and the 
   const at = view.indexOf(name + "(buffer,");
   assert.ok(at > 0);
   await inspectToken(page, code, name, at);
+  assert.match(await page.locator("#term-rule").textContent(), /每轮先检查 while 条件.*先更新索引 x3，再写回缓冲区 x4/);
   assert.equal(await page.locator("#term-example").textContent(),
     "x0: bytes ← buffer\nx1: uint256 ← x5\nx2: uint256 ← x18");
   await page.getByRole("button", {name:"跟踪引用 x5", exact:true}).click();
@@ -2222,6 +2223,9 @@ test("a shared indexed loop shows both physical loads, caller arguments and the 
   const target = jump.locator("option").filter({hasText:"循环更新缓冲区"}).first();
   await jump.selectOption(await target.getAttribute("value"));
   assert.equal(await scope.inputValue(), name);
+  const shared = await code.textContent();
+  assert.ok(shared.includes("x3 = (x3 + 32);\n    x4 = x8\n  };\n  x4"));
+  assert.doesNotMatch(shared, /(?:continue|break|loop ->)/);
   const load = code.locator(".role-value").filter({hasText:"slice_zero_padded(x4, (128 + x3),"}).last();
   await load.press("Enter");
   const links = page.locator("#origin-links").getByRole("button");
@@ -2229,7 +2233,11 @@ test("a shared indexed loop shows both physical loads, caller arguments and the 
   for (const pc of [253, 806]) assert.equal(await links.filter({hasText:"PC " + pc + " "}).count(), 1);
   await page.locator("#close-source").click();
   await page.locator("#toggle-gas").click();
-  assert.match(await code.textContent(), /memory\(3, x7, 32, 0\).*slice_zero_padded\(x4,/);
+  const paid = await code.textContent();
+  assert.match(paid, /while @gas\(1, 3, 3, 3, 3, 3, 10\) \(x3 < x1\) \{/);
+  assert.match(paid, /memory\(3, x5, 32, 0\).*slice_zero_padded\(x4,/);
+  assert.match(paid, /memory\(3, x7, 32, 0\).*overlay\(x4,/);
+  assert.match(paid, /x3 = @gas\(3, 3, 3, 3, 2, 3, 8\) \(x3 \+ 32\);/);
   await page.locator("#section-back").click();
   assert.equal(await page.evaluate(() => CSS.highlights.get("section-target").values().next().value.toString()),
     f.text.slice(def.calls[0].start, def.calls[0].end));
@@ -2268,16 +2276,36 @@ test("a shared indexed loop shows both physical loads, caller arguments and the 
   await page.reload();
   await page.locator("#artifact-progress").filter({hasText:"函数声明、调用位置与正文不一致"}).waitFor();
   assert.ok(await page.locator("#artifact-result").isHidden());
-  // Keep the byte positions and the two projections in agreement while
-  // feeding the wrong loop variable back to the image register.
-  for (const key of ["text", "reading"]) {
-    assert.ok(f[key].includes("x4 = x6;"));
-    f[key] = f[key].replace("x4 = x6;", "x4 = x5;");
+  // Keep the byte positions and both projections aligned. A word or
+  // an address cannot be written back as the current image.
+  const reject = async (alter, conflict = "函数声明、调用位置与正文不一致") => {
+    const bad = structuredClone(artifact);
+    alter(bad);
+    await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact:bad}}), {times:1});
+    await page.reload();
+    await page.locator("#artifact-progress").filter({hasText:conflict}).waitFor();
+    assert.ok(await page.locator("#artifact-result").isHidden());
+  };
+  for (const bad of ["x5", "x6", "x0"]) {
+    await reject(({formal}) => {
+      for (const key of ["text", "reading"]) {
+        assert.ok(formal[key].includes("x4 = x8\n"));
+        formal[key] = formal[key].replace("x4 = x8\n", "x4 = " + bad + "\n");
+      }
+    });
   }
-  await page.route(api, route => route.fulfill({json:{analysisMs:1,artifact}}), {times:1});
-  await page.reload();
-  await page.locator("#artifact-progress").filter({hasText:"函数声明、调用位置与正文不一致"}).waitFor();
-  assert.ok(await page.locator("#artifact-result").isHidden());
+  await reject(({formal}) => {
+    formal.text = formal.text.replace("memory(3, x5, 32, 0)", "memory(3, x7, 32, 0)");
+  });
+  await reject(({formal}) => {
+    formal.text = formal.text.replace("x3 = @gas(3, 3, 3, 3, 2, 3, 8)", "x3 = @gas(3, 3, 3, 3, 2, 3, 9)");
+  });
+  await reject(({mapping}) => {
+    const step = mapping.find(m => m.role === "statement" && m.start >= def.body.start &&
+      m.end <= def.body.end && f.certificate.rows[m.step].opcode === 0x57);
+    step.readingEnd--;
+    step.end--;
+  }, "循环位置与证书行不一致");
   assert.deepEqual(errors, []);
 });
 
@@ -4073,6 +4101,75 @@ test("a paid helper takes the preceding byte result and installs its own image",
   }
 });
 
+test("a shared copy returns the reloaded offset, length and updated bytes",
+    {timeout: watchdog(45000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport: {width: 390, height: 844}});
+  const api = origin + "/api/artifact", code = page.locator("#formal-code");
+  const push = pc => "61" + pc.toString(16).padStart(4, "0");
+  let src = "335f52";
+  // Two dynamic windows and one folded end pointer share the same
+  // addition in the declaration, even though the calls have different inputs.
+  for (let i = 0; i < 3; i++) {
+    src += i === 1 ? "60336083" : "345f35";
+    src += "81816004358050";
+    const start = src.length / 2;
+    const tail = "5780518252602090019060200190916020900391" + push(start) + "56";
+    src += "5b60208310" + push(start + 8 + tail.length / 2) + tail;
+    src += "5b805182528151600301815280518218835250505090016040518082038082a090a050";
+  }
+  const response = page.waitForResponse(api);
+  await page.goto(origin + "/decompiler?source=0x" + src + "00");
+  const {artifact} = await (await response).json();
+  const f = artifact.formal, [copy] = f.certificate.functions;
+  const call = copy.calls[1], term = "((x3 + x2) - x21)";
+  assert.equal(copy.calls.length, 3);
+  assert.equal(f.reading.slice(call.readingStart, call.readingEnd), "f0(buffer, x15, 131, 51)");
+  assert.ok(f.text.includes("let x22 = @gas(3, 3, 3) " + term + ";"));
+  await code.waitFor();
+  for (const full of [false, true]) {
+    if (full) await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), full ? f.text : f.reading);
+    await inspectToken(page, code, "f0", full ? call.start : call.readingStart);
+    assert.match(await page.locator("#term-rule").textContent(), /偏移 64 重新读取起点.*51 \+ 131 − 起点.*256 位回绕/);
+    assert.match(await page.locator("#term-example").textContent(), /x2: uint256 ← 131 · 目标偏移\nx3: uint256 ← 51 · 字节数/);
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => getSelection().removeAllRanges());
+  }
+  const reject = async (alter, conflict = "复制结果、游标或费用与证书不一致") => {
+    const bad = structuredClone(artifact);
+    alter(bad);
+    await page.route(api, route => route.fulfill({json: {analysisMs: 1, artifact: bad}}), {times: 1});
+    await page.reload();
+    await page.locator("#artifact-progress").filter({hasText: conflict}).waitFor();
+    assert.ok(await page.locator("#artifact-result").isHidden());
+  };
+  // Change both texts together. Projection agreement alone does not
+  // establish the arithmetic or the three binding positions.
+  for (const [before, after] of [[term, "((x3 + x1) - x21)"], ["(x21, x22, x20)", "(x22, x21, x20)"]]) {
+    await reject(({formal}) => {
+      for (const view of ["text", "reading"]) {
+        assert.ok(formal[view].includes(before));
+        formal[view] = formal[view].replace(before, after);
+      }
+    });
+  }
+  await reject(({formal}) => {
+    formal.text = formal.text.replace("@gas(3, 3, 3) " + term, "@gas(3, 3, 4) " + term);
+  });
+  await reject(({formal}) => {
+    formal.text = formal.text.replace("memory(3, 64, 32, 0)", "memory(3, 65, 32, 0)");
+  });
+  await reject(({mapping}) => {
+    const pos = mapping.filter(m => m.role === "value" && f.text.slice(m.start, m.end) === term)[1];
+    pos.end--;
+    pos.readingEnd--;
+  });
+  await reject(({formal}) => formal.certificate.functions[0].calls[1].readingStart++, "函数声明、调用位置与正文不一致");
+});
+
 test("an event value links to the original memory range and its charge",
     {timeout:watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
@@ -5492,6 +5589,88 @@ test("adjacent guards require the complete ordered prices and both physical fail
   assert.deepEqual(errors, []);
 });
 
+test("forwarded guard operands and prices follow a return to a second pair",
+    {timeout:watchdog(45000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const api = origin + "/api/artifact";
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport:{width:390, height:844}});
+  const code = page.locator("#formal-code");
+  const samples = [
+    ["365f5473ffffffffffffffffffffffffffffffffffffffff163314610022575f5ffd5b80151561002d575f5ffd5b5f5500", "cast<address>(x1)", "cast<address>(x0)"],
+    ["365f54331461000c575f5ffd5b801515610017575f5ffd5b5f5500", "x1) &&", "x0) &&"],
+    ["365f54600101331461000f575f5ffd5b80151561001a575f5ffd5b5f5500", "(1 + x1)", "(1 - x1)"],
+    ["36341561000a575f5ffd5b6020811015610017575f5ffd5b60043580600311610026575f5ffd5b60018111610032575f5ffd5b5f5500", "((3 > x2) && (x2 > 1))"],
+    // The second test returns via SWAP1, JUMP. Both failures land on
+    // the same REVERT, but still have separate links and separate fees.
+    ["365b341515610039575b602081101515610039575b61001c61002a565b6001811115610039575b5f55005b60043580600311156100395790565b5f5ffd", "((3 <= x2) || (x2 <= 1))"]
+  ];
+  for (const [src, pattern, changed] of samples) {
+    const reply = page.waitForResponse(api);
+    await page.goto(origin + "/decompiler?source=0x" + src);
+    const {artifact} = await (await reply).json();
+    const {text, reading, certificate:{rows}} = artifact.formal;
+    const first = reading.indexOf(pattern);
+    assert.ok(first >= 0);
+    await code.waitFor();
+    assert.equal(await code.textContent(), reading);
+    const op = reading.includes("||") ? "||" : "&&";
+    const exits = artifact.mapping.filter(m => m.role === "statement" && rows[m.step].opcode === 0xfd).slice(-2);
+    assert.equal(exits.length, 2);
+    const labels = exits.map((m, i) => (i ? "右侧" : "左侧") + "失败 · PC " + rows[m.step].pc);
+    for (const full of [false, true]) {
+      if (full) await page.locator("#toggle-gas").click();
+      assert.equal(await code.textContent(), full ? text : reading);
+      await inspectToken(page, code, op, (full ? text : reading).lastIndexOf(op));
+      assert.deepEqual(await page.locator("#term-inputs button").allTextContents(), labels);
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => getSelection().removeAllRanges());
+    }
+    const reject = async edit => {
+      const bad = structuredClone(artifact);
+      edit(bad);
+      await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact:bad}}), {times:1});
+      await page.reload();
+      await page.locator("#artifact-progress").filter({hasText:/短路检查|资源检查点|位置不一致/}).waitFor();
+      assert.ok(await page.locator("#artifact-result").isHidden());
+    };
+    if (changed) {
+      // Keep both projections consistent. Alter only a local or an
+      // operator, leaving the byte lengths and the prices untouched.
+      await reject(({formal}) => {
+        formal.reading = reading.replace(pattern, changed);
+        formal.text = text.replace(pattern, changed);
+        assert.notEqual(formal.text, text);
+      });
+      if (pattern.startsWith("cast")) await reject(({mapping}) => {
+        const value = mapping.find(m => m.role === "value" && m.readingStart === first);
+        value.precision = "conservative";
+      });
+    } else {
+      if (op === "||") await reject(({formal, mapping}) => {
+        // Substitute the callee's PUSH for the saved return address,
+        // including its origin. Both instructions cost three gas.
+        const rows = formal.certificate.rows;
+        const call = rows.findIndex(row => row.opcode === 0x56);
+        const use = i => mapping.find(loc => loc.step === i && loc.role === "resource");
+        assert.equal(rows[call - 2].opcode, 0x61);
+        assert.equal(rows[call - 1].opcode, 0x61);
+        rows[call - 2] = rows[call - 1];
+        use(call - 2).origins = use(call - 1).origins;
+      });
+      const prefix = artifact.mapping.filter(m => m.role === "resource" &&
+        m.readingStart === first && m.readingEnd === first + pattern.length);
+      assert.equal(prefix.length, op === "||" ? 5 : 4);
+      await reject(({mapping}) => { mapping[artifact.mapping.indexOf(prefix[0])].readingStart++; });
+      await reject(({formal}) => {
+        const i = prefix.at(-1).start;
+        formal.text = text.slice(0, i) + "2" + text.slice(i + 1);
+      });
+    }
+  }
+});
+
 test("Router02 loads both complete projections and links its source with no RPC",
     {timeout: watchdog(60000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
@@ -5667,7 +5846,7 @@ test("Router02 loads both complete projections and links its source with no RPC"
     bodyOf(def).includes("break (x4, x5, x6, x11)"));
   assert.ok(copy && copy.calls.length === 22);
   const copyName = "f" + copy.id;
-  const copyLabel = copyName + " · 向前复制整字 · 每次 32 字节，后续操作沿用循环写入的结果";
+  const copyLabel = copyName + " · 向前复制整字 · 每次 32 字节，返回起点、长度和更新后的缓冲区";
   assert.ok((await scopes.locator("#section-" + copyName).textContent()).includes(copyLabel));
   const copyAction = actions.locator("option").filter({hasText:copyLabel}).first();
   await actions.selectOption(await copyAction.getAttribute("value"));
@@ -5676,10 +5855,12 @@ test("Router02 loads both complete projections and links its source with no RPC"
   assert.ok(copied.includes("break (x4, x5, x6, x11)"));
   assert.ok(copied.includes("evm.exp(256, (32 - x14))"));
   assert.ok(copied.includes("slice_zero_padded(x15, x12, 32)"));
+  assert.ok(copied.includes("let x23 = ((x3 + x2) - x22);\n  (x22, x23, x21)"));
   await page.locator("#toggle-gas").click();
   const charged = await code.textContent();
   assert.match(charged, /memory\(3, x4, 32, 0\).*slice_zero_padded\(x11, x4, 32\)/);
   assert.match(charged, /memory\(3, x5, 32, 0\).*overlay\(x11, x5,/);
+  assert.ok(charged.includes("let x23 = @gas(3, 3, 3) ((x3 + x2) - x22);"));
   await page.locator("#section-back").click();
   const atCopy = copy.calls.find(use => arm.start <= use.start && use.end <= arm.end);
   assert.ok(atCopy);
