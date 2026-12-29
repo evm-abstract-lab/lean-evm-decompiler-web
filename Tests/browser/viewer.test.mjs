@@ -2449,12 +2449,22 @@ test("local references reveal scoped declarations without changing either projec
   page.on("pageerror", err => errors.push(err.message));
   const code = page.locator("#formal-code"), card = page.locator("#term-card");
   const jump = page.locator("#term-jump"), excerpt = page.locator("#term-example");
-  const pending = page.waitForResponse(origin + "/api/artifact");
-  // A distinct entry sample lets the two arms define independent x1's.
-  // Re-reading the dispatcher's own field would now reuse the outer x0.
+  // CALLDATASIZE now sits inside its comparison. There is no x0 to jump to.
+  const direct = page.waitForResponse(origin + "/api/artifact");
   await page.goto(origin + "/decompiler?source=0x36600a573380015f55005b3480015f5500");
   await code.waitFor();
+  const first = (await (await direct).json()).artifact.formal;
+  assert.equal(await code.textContent(), first.reading);
+  assert.match(first.text, /if \(evm\.calldatasize\(\) != @gas\(3, 10\) 0\)/);
+  assert.doesNotMatch(first.text, /\bx0\b/);
+
+  // CALLDATALOAD still has a charged @inline binding. Each arm also
+  // defines its own x1, with the same two uses as in the direct form.
+  const pending = page.waitForResponse(origin + "/api/artifact");
+  await page.goto(origin + "/decompiler?source=0x5f35600b573380015f55005b3480015f5500");
+  await code.waitFor();
   const {formal} = (await (await pending).json()).artifact;
+  assert.equal(formal.reading, first.reading.replace("evm.calldatasize()", "evm.calldataload(0)"));
 
   // The range can lie inside a binding, a mapped value, or the unmapped
   // punctuation surrounding it. Use the same point as an actual reader.
