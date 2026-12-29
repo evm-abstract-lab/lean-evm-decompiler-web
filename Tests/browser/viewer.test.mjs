@@ -1484,6 +1484,21 @@ test("switching the gas context reloads the same runtime and exports the selecte
   assert.doesNotMatch(await page.locator("#formal-status").textContent(), /内存区间/);
 });
 
+// The input handler removes the sample link synchronously. The driver's
+// cached URL can still refer to the previous entry until it receives the
+// same-document navigation. Check both the event and the committed URL.
+async function editLinkedExample(page, origin) {
+  const field = page.locator("#raw-source");
+  const expected = origin + "/decompiler?context=unrestricted";
+  await field.evaluate(el => {
+    el.addEventListener("input", () => { el.urlAtInput = location.href; }, {once:true});
+  });
+  await field.fill("0x00");
+  assert.equal(await field.evaluate(el => el.urlAtInput), expected);
+  await page.waitForURL(expected, {waitUntil:"commit", timeout:watchdog(2500)});
+  assert.equal(page.url(), expected);
+}
+
 test("pinned language examples need no RPC and a gas change keeps the reading position",
     {timeout: watchdog(30000)}, async t => {
   let reads = 0;
@@ -1511,8 +1526,7 @@ test("pinned language examples need no RPC and a gas change keeps the reading po
   assert.equal(await pane.evaluate(el => el.scrollTop), top);
   assert.equal(page.url(), origin + sample + "&context=unrestricted");
   assert.equal(await provenance.textContent(), "内置示例 · WETH9");
-  await page.locator("#raw-source").fill("0x00");
-  assert.ok(!new URL(page.url()).searchParams.has("example"));
+  await editLinkedExample(page, origin);
   await page.locator("#raw-lookup").evaluate(el => el.requestSubmit());
   await pane.waitFor();
   assert.equal(await provenance.textContent(), "直接输入的运行时代码");
@@ -1782,8 +1796,7 @@ test("entry links select the checked Router02 and WETH9 excerpts before the firs
       assert.equal(page.url(), url + "&context=unrestricted");
       await scope.selectOption("arm-0");
       assert.equal(new URL(page.url()).searchParams.get("entry"), arms[0].selector);
-      await page.locator("#raw-source").fill("0x00");
-      assert.equal(page.url(), origin + "/decompiler?context=unrestricted");
+      await editLinkedExample(page, origin);
     }
   }
   assert.deepEqual(api, [origin + "/api/artifact", origin + "/api/artifact", origin + "/api/artifact?context=unrestricted"]);
