@@ -1569,6 +1569,46 @@ async function checkCallAcrossGas(page, formal, call, arm, full = false) {
   }
 }
 
+test("an entry passes a parameter after a preserved register and links only the value actually stored",
+    {timeout: watchdog(45000)}, async t => {
+  // These programs differ by just a SWAP1 in the handler. The tag
+  // and the new head cross the edge, while x1 keeps calldatasize.
+  const start = "0x36610005565b5f35601c525f51631234567814156100275760043561003b610160526101605156" +
+    "5b6100346101605261016051565b5f5f525f5ffd5b";
+  const tail = "5f5500" + "5b00".repeat(33);
+  let reads = 0;
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => { reads++; return "0x"; });
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport: {width: 320, height: 710}});
+  const code = page.locator("#formal-code");
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  for (const swap of ["", "90"]) {
+    const source = start + swap + tail;
+    await page.goto(origin + "/decompiler?source=" + source + "&entry=0x12345678");
+    await code.waitFor();
+    assert.equal(await page.locator("#section-select").inputValue(), "arm-0");
+    assert.match(await code.textContent(), /evm\.calldataload\(4\)/);
+    await page.locator("#toggle-abi").click();
+    const uses = page.locator("#abi-params .abi-uses button");
+    assert.equal(await uses.count(), swap ? 0 : 1);
+    if (!swap) {
+      await uses.click();
+      const highlight = () => code.evaluate(() =>
+        CSS.highlights.get("abi-target").values().next().value.toString());
+      assert.equal(await highlight(), "evm.sstore(0, x2)");
+      await page.locator("#toggle-gas").click();
+      assert.equal(await highlight(), "evm.sstore(0, x2)");
+    } else {
+      await page.locator("#section-select").selectOption("all");
+      assert.match(await code.textContent(), /evm\.sstore\(0, x1\)/);
+    }
+  }
+  assert.equal(reads, 0);
+  assert.deepEqual(errors, []);
+});
+
 test("entry links distinguish a retained selector from a reload after an overlapping store",
     {timeout: watchdog(60000)}, async t => {
   // Each program writes calldata at 28, compares the selector, then
