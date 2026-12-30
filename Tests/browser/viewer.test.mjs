@@ -3114,8 +3114,7 @@ test("shared length checks can charge the literal value of a caller's immutable 
   }
 });
 
-test("a folded length offset follows the correct result of a shared tuple",
-    {timeout: watchdog(30000)}, async t => {
+function sharedTupleProgram(withImage) {
   // Seven entries share three word results. Check the offset in the
   // second slot after each of six potentially overlapping writes.
   const address = n => n.toString(16).padStart(4, "0");
@@ -3129,13 +3128,22 @@ test("a folded length offset follows the correct result of a shared tuple",
   bytes += "fe";
   for (const pos of targets) {
     bytes = bytes.slice(0, pos) + address(bytes.length / 2) + bytes.slice(pos + 4);
-    bytes += "5b5060043580600355602002604051816020018101806002555f55";
+    bytes += "5b5060043580600355";
+    // Keep the length, cursor and end, or return the updated byte image.
+    bytes += withImage ? "80602002604051816020018101604052828152" :
+      "602002604051816020018101806002555f55";
     for (let j = 0; j < 6; j++) {
       bytes += "34365280515f10";
       bytes += "61" + address(bytes.length / 2 + 5) + "57fe5b";
     }
     bytes += "5f5560015560c05ff300";
   }
+  return bytes;
+}
+
+test("a folded length offset follows the correct result of a shared tuple",
+    {timeout: watchdog(30000)}, async t => {
+  const bytes = sharedTupleProgram(false);
   const {page, code, formal, reject} = await sharedOffsetPage(t, bytes);
   const [producer, reader] = formal.certificate.functions;
   assert.equal(producer.calls.length, 7);
@@ -3157,6 +3165,22 @@ test("a folded length offset follows the correct result of a shared tuple",
   ]) {
     assert.ok(formal.text.includes(from) && formal.reading.includes(from));
     await reject({...formal, text: formal.text.replace(from, to), reading: formal.reading.replace(from, to)});
+  }
+});
+
+test("a folded offset and its returned byte image need distinct, visible results",
+    {timeout: watchdog(30000)}, async t => {
+  const {formal, reject} = await sharedOffsetPage(t, sharedTupleProgram(true));
+  assert.ok(formal.reading.includes("let x3 = 128;"));
+  assert.ok(formal.reading.includes("let (x4, x5, x7) = f0(buffer, x2);\n  buffer = x7;"));
+  assert.equal(formal.certificate.functions[1].calls.length, 42);
+  const result = "(x2, x3, x6)";
+  assert.ok(formal.text.includes(result) && formal.reading.includes(result));
+  // x2 and x3 already return words. x4 is inlined in the declaration.
+  for (const wrong of ["x2", "x3", "x4"]) {
+    const altered = "(x2, x3, " + wrong + ")";
+    await reject({...formal, text: formal.text.replace(result, altered),
+      reading: formal.reading.replace(result, altered)});
   }
 });
 

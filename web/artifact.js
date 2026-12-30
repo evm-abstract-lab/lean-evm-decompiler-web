@@ -1449,6 +1449,13 @@ function imageOffset(visible, at, arg, fee, binding, def, functions) {
     if (outputs?.length !== count) return false;
     visible = body;
     at = start + line.indexOf("(");
+    if (imageTuple.test(def.header)) {
+      // A compact range also names the byte result. It cannot repeat
+      // a word slot or name an inlined value absent from this scope.
+      const image = outputs.at(-1);
+      if (outputs.indexOf(image) !== count-1 ||
+          !(def.buffered && image === "x0") && !imageLocal(body, at, image)) return false;
+    }
     arg = outputs[slot];
   }
   const local = imageLocal(visible, at, arg);
