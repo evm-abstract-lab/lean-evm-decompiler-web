@@ -1,6 +1,6 @@
 // Source lines refer to this exact lean-evm-lang revision. Examples are small
 // independent inputs, never an evaluation of the displayed contract.
-export const languageVersion = "d18e476a926c457847005134fb92c61876448164";
+export const languageVersion = "050fb3ef0174407a33b3856eabb0d8e1a8663f04";
 
 const terms = new Map();
 const templates = new Map();
@@ -132,13 +132,13 @@ value("abi.error_words_window", 439, "abi.error_words_window(before, p, message,
 
 // Surface forms share the evaluator and source positions of their expansions.
 const frame = entries("ErrorSyntax");
-codec("@inline", 440, "@inline xN = value", "在定义处求值，在唯一使用处显示表达式。",
+codec("@inline", 438, "@inline xN = value", "在定义处求值，在唯一使用处显示表达式。",
   "先执行右式及其计费，绑定只读局部值。下一表达式中的 @use 引用这个值。正文只展开一次，副作用和费用的先后顺序不变。",
   "@inline x0 = evm.callvalue();\n(1 + @use(x0)) → (1 + evm.callvalue())");
-codec("@use", 909, "@use(xN)", "引用前一条可内联的局部绑定。",
+codec("@use", 907, "@use(xN)", "引用前一条可内联的局部绑定。",
   "执行时直接使用先前保存的值。阅读时嵌入定义的右式，原来的操作只执行一次。",
   "@inline x0 = evm.caller();\n@use(x0) → evm.caller()");
-codec("set", 995, "set xA..xB = xC..xD", "把连续的一组局部值传给下一轮循环。",
+codec("set", 989, "set xA..xB = xC..xD", "把连续的一组局部值传给下一轮循环。",
   "两个范围长度相等且互不重叠，包含末端。按编号从小到大依次赋值，所有局部的可写性和类型仍由检查器验证。",
   "set x0..x2 = x3..x5 → x0 = x3, x1 = x4, x2 = x5");
 frame("abi.cursor", 30, "abi.cursor(buffer) → uint256", "读取当前快照中 Solidity 约定的空闲空间指针。",
@@ -173,7 +173,7 @@ for (const [name, rule, example] of [
 ]) frame(name, 42, name, rule, "这是 @frame 的一步。地址加减按模 2²⁵⁶ 计算，之前的各次 @gas 仍按顺序检查。", example);
 
 // Names, scopes and control flow.
-codec("evm-lang", 1036, "evm-lang osaka message evm64", "正式文本的固定首行，声明用哪套规则执行。",
+codec("evm-lang", 1030, "evm-lang osaka message evm64", "正式文本的固定首行，声明用哪套规则执行。",
   "解析器先检查消息类型和入口 gas 策略，随后读取可选代码、函数声明和主表达式。阅读视图省略首行。",
   "evm-lang osaka message evm64\nstop → 普通入口成功结束");
 machine("osaka", 27, "evm-lang osaka message evm64", "选择 Osaka 版本的 EVM 规则。",
@@ -182,7 +182,7 @@ machine("osaka", 27, "evm-lang osaka message evm64", "选择 Osaka 版本的 EVM
 machine("message", 69, "evm-lang osaka message evm64", "这份程序描述一次消息执行，期间可以调用其他合约。",
   "用给定环境、账户、子状态和 gas 初始化调用帧。入口命中预编译时优先执行预编译，否则进入主表达式。",
   '普通入口执行 return hex"42" → 成功返回一个字节 42');
-codec("@code", 1040, '@code(hex"…")', "给当前帧提供代码字节，供程序作为数据读取。",
+codec("@code", 1034, '@code(hex"…")', "给当前帧提供代码字节，供程序作为数据读取。",
   "解析出的字节成为执行环境中的 code，省略时为空。当前帧从主表达式执行，evm.code() 和 evm.codesize() 可读取该字段。",
   '@code(hex"600100")\n普通入口的 evm.codesize() → 3');
 entries("Hex")("hex", 24, 'hex"…" → bytes', "用十六进制写一串字节，两个字符表示一个字节。前导零会保留。",
@@ -191,20 +191,20 @@ entries("Hex")("hex", 24, 'hex"…" → bytes', "用十六进制写一串字节�
 layout("uint256", 11, "uint256", "EVM 的一个字，宽 256 位，正好是 32 字节。",
   "无符号范围为 0 到 2^256 − 1。普通加、减、乘都只保留低 256 位。",
   "(0 - 1) → 2^256 − 1");
-codec("int256", 743, "int256(n)", "把一个十进制有符号整数写成 256 位补码。",
+codec("int256", 741, "int256(n)", "把一个十进制有符号整数写成 256 位补码。",
   "要求 −2^255 ≤ n < 2^255。位模式为 n mod 2^256，有符号比较要用 evm.slt 等操作。",
   "evm.slt(int256(-1), 0) → 1");
 layout("bytes", 14, "bytes", "长度可变的不可变字节串。",
   "值是有序的 8 位无符号数列表，下标从 0 开始。作为字节布局里的动态字段时必须放在末尾。",
   'len(hex"0001") → length(2)');
 layout("bool", 13, "bool", "条件用的布尔值，只有 true 和 false 两种。",
-  "if 和 unless 接受 bool。数字与布尔值分属不同类型，判断一个数非零要写 (x0 != 0)。",
+  "if 的条件必须是 bool。数字与布尔值分属不同类型，判断一个数非零要写 (x0 != 0)。",
   "(3 != 0) → true");
-codec("true", 824, "true → bool", "布尔值真。",
-  "作为条件时，if 选择第一支，unless 跳过块。",
+codec("true", 822, "true → bool", "布尔值真。",
+  "作为 if 的条件时，执行第一个分支。",
   "if true { 1 } else { 0 } → 1");
-codec("false", 825, "false → bool", "布尔值假。",
-  "作为条件时，if 选择 else 分支，unless 执行块。",
+codec("false", 823, "false → bool", "布尔值假。",
+  "作为 if 的条件时，执行 else 分支。没有 else 时得到 ()。",
   "if false { 1 } else { 0 } → 0");
 layout("unit", 23, "unit", "操作正常完成，却没有需要携带的数据。",
   "唯一的值是 ()。赋值等操作产生一个 unit，随后可以执行下一句。",
@@ -230,15 +230,12 @@ machine("=", 151, "name = value", "先计算右侧，再把结果绑定到左侧
 machine("_", 149, "let (x0, _) = pair", "占用一个结果位置，但不为它起名字。",
   "右边仍会完整执行。按位置配对后，带 _ 的分量不进入局部环境。",
   'let (x0, _) = (true, hex"aa");\nx0 → true');
-machine("if", 159, "if cond { a } else { b }", "先看条件，只执行选中的分支。整个 if 也能算出一个值。",
+machine("if", 159, "if cond { a } else { b }", "只判断一次条件，执行选中的分支。整个 if 也能算出一个值。",
   "cond 必须为 bool。true 时求值 a，false 时求值 b，省略 else 时 b 为 ()。两个正常返回的分支必须同型。",
-  "if (3 < 4) { 1 } else { 0 } → 1");
+  'if (3 < 4) { 1 } else { 0 } → 1\n当 x0 为 false 时，if !(x0) { revert hex"" } 会回退。');
 machine("else", 159, "if cond { a } else { b }", "条件为假时走这里。",
   "cond = false 时只求值 b，以它的结果作为整个条件表达式的结果。未选中的分支不会执行或计费。",
   "if (3 == 4) { 1 } else { 0 } → 0");
-codec("unless", 931, "unless cond { body }", "条件不成立才执行花括号里的内容。常用于检查失败时回退。",
-  "等价于 if cond { () } else { body }。cond 只求值一次，为 true 时跳过 body，为 false 时执行 body。",
-  'x0 = 0 时，unless (x0 != 0) { revert hex"" }\n→ 执行 revert，回退数据为空');
 machine("loop", 204, "loop -> T { body }", "重复执行循环体。break 带出的值就是整个循环的结果。",
   "循环体正常结束或遇到 continue 就开始下一轮。break 必须给出声明的结果类型 T，T 也可以是元组。",
   "loop -> uint256 { break 7 } → 7");
@@ -584,10 +581,10 @@ for (const [name, line, count, result] of [
 value("exact.with_bytes", 489, "exact.with_bytes(xs, start, data) → bytes",
   "用精确偏移覆盖已有字节，结果仍与原串等长。", "start 是 length。" + terms.get("with_bytes").rule,
   'exact.with_bytes(hex"abcd", length(0), hex"11") → hex"11cd"');
-codec("view_literal", 914, "view_literal(start, count) → BufferView", "直接用常量指定共享缓冲区的一段范围。",
+codec("view_literal", 912, "view_literal(start, count) → BufferView", "直接用常量指定共享缓冲区的一段范围。",
   "保存两个十进制 256 位数。使用时才按 [start, start + count) 访问当前 buffer。",
   "view_literal(1, 2) → 范围 [1, 3)");
-codec("reply_literal", 921, "reply_literal(ok, data) → CallResult", "用给定的成功标志和字节串构造一个结果值。",
+codec("reply_literal", 919, "reply_literal(ok, data) → CallResult", "用给定的成功标志和字节串构造一个结果值。",
   "只产生 (bool, bytes) 的快照，不发起调用或更新当前帧的返回数据。",
   'reply.success(reply_literal(false, hex"aa")) → false');
 value("reply.success", 428, "reply.success(r) → bool", "取出已保存调用的成功标志。",
@@ -706,9 +703,9 @@ function layoutTerm(name, list) {
 }
 
 const codecPattern = entries("Codec", templates);
-codecPattern("localRange", 666, "xA..xB", "连续的局部变量，包含起点和终点。",
+codecPattern("localRange", 664, "xA..xB", "连续的局部变量，包含起点和终点。",
   "从起始编号到末尾依次展开。每个变量保持独立的位置和类型，最多 128 项。", "x3..x6 → x3, x4, x5, x6");
-codecPattern("repeatedType", 708, "uint256*N", "连续 N 个结果的类型都是 uint256。",
+codecPattern("repeatedType", 706, "uint256*N", "连续 N 个结果的类型都是 uint256。",
   "函数或循环的结果类型中，星号右侧是重复次数。每项都是一个 256 位无符号整数。",
   "uint256*3 → uint256, uint256, uint256");
 

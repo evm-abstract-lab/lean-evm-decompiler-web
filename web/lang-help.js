@@ -433,7 +433,7 @@ export function createTermHelp(code) {
     if (fn && !hit.call) hit = {...hit, call:callArguments(code, range, excerpt, resolveCall)};
     if (!hit.store && entry.signature.startsWith("abi.packed_store<"))
       hit = {...hit, store:storeArguments(code, range)};
-    if (resolveGuard && /^(?:unless|if|&&|\|\||revert|invalid)$/.test(range.toString())) {
+    if (resolveGuard && /^(?:if|&&|\|\||revert|invalid)$/.test(range.toString())) {
       const position = termPosition(code, range, excerpt);
       if (position) hit = {...hit, guard:resolveGuard(position.source, position.at)};
     }
@@ -516,8 +516,9 @@ export function createTermHelp(code) {
         if (local) return browse({range: range.cloneRange(), entry: local.entry, local});
       }
       if (node === range.endContainer && node.nodeType === Node.TEXT_NODE && code.contains(node) &&
-          (variable || selected.startsWith("abi.packed_store<") || /^(?:\|\||&&|f\d+)$/.test(selected) ||
-            resolveGuard && /^(?:unless|if|revert|invalid)$/.test(selected))) {
+          (variable || selected.startsWith("abi.packed_store<") ||
+            /^(?:if|else|!|!=|==|<=|>=|<|>|\|\||&&|f\d+)$/.test(selected) ||
+            resolveGuard && /^(?:revert|invalid)$/.test(selected))) {
         for (const match of node.data.matchAll(lexeme)) {
           if (match.index > range.startOffset) break;
           if (match.index === range.startOffset && match[0] === range.toString())
