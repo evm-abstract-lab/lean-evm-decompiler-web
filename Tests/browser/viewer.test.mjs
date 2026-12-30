@@ -3052,6 +3052,61 @@ test("single-use expressions keep their original checkpoints and exact nested re
     "高级语言正文与正式文本不一致");
 });
 
+test("shared length checks can charge the literal value of a caller's immutable offset",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const api = origin + "/api/artifact";
+  // Reading the initial cursor binds x1 to 128. An intervening write at
+  // CALLDATASIZE keeps the contents unknown. Repeat to enable sharing.
+  let bytes = "60806040523461000b57fe5b604051";
+  for (let i = 0; i < 23; i++) {
+    bytes += "34365280515f10";
+    const dest = (bytes.length / 2 + 5).toString(16).padStart(4, "0");
+    bytes += "61" + dest + "57fe5b";
+  }
+  const source = "0x" + bytes + "5000";
+  const {artifact} = await (await fetch(api, {method: "POST", body: source})).json();
+  const {formal} = artifact;
+  const [def] = formal.certificate.functions;
+  assert.equal(def.calls.length, 23);
+  assert.ok(formal.reading.includes("let x1 = 128;"));
+  for (const use of def.calls) {
+    assert.equal(formal.reading.slice(use.readingStart, use.readingEnd), "f0(buffer, x1)");
+    assert.ok(formal.text.slice(use.start, use.end).includes("memory(3, 128, 32, 0)"));
+  }
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser);
+  const code = page.locator("#formal-code");
+  const open = async projection => {
+    await page.route(api, route => route.fulfill({json: {
+      analysisMs: 1, artifact: {...artifact, formal: projection}
+    }}), {times: 1});
+    await page.goto(origin + "/decompiler?source=" + source);
+  };
+  await open(formal);
+  await code.waitFor();
+  for (const mode of ["reading", "text"]) {
+    if (mode === "text") await page.locator("#toggle-gas").click();
+    const first = def.calls[0];
+    await inspectToken(page, code, "f0", mode === "reading" ? first.readingStart : first.start);
+    assert.match(await page.locator("#term-rule").textContent(), /字节偏移 x1 .*长度是否非零/);
+    await page.keyboard.press("Escape");
+  }
+  // Preserve every offset. A different price or a mutable declaration
+  // cannot justify replacing this particular x1 by the literal 128.
+  for (const projection of [
+    {...formal, text: formal.text.replace("memory(3, 128, 32, 0)", "memory(3, 129, 32, 0)")},
+    {...formal, text: formal.text.replace("let x1 =", "mut x1 ="),
+      reading: formal.reading.replace("let x1 =", "mut x1 =")},
+  ]) {
+    await open(projection);
+    await page.locator("#artifact-progress").filter({hasText: "函数声明、调用位置与正文不一致"})
+      .waitFor({timeout: watchdog(2500)});
+    assert.ok(await page.locator("#artifact-result").isHidden());
+  }
+});
+
 test("retired conditional syntax cannot be displayed with internally consistent offsets",
     {timeout: watchdog(30000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");

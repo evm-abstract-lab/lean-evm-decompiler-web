@@ -1015,8 +1015,12 @@ function checkBoundCall(def, use, head, call, full, visible, {charges}, conflict
       requireField(sep === ", ", conflict);
     }
   }
-  requireField(text.slice(at) === call.slice(head.length) &&
-    tails[0] === "memory(3, " + args[1] + ", 32, 0)" && tails.at(-1) === "10", conflict);
+  // The caller can keep an immutable local after the price has folded
+  // its offset to a literal. Resolve the name in this call's scope.
+  const load = memoryCharge.exec(tails[0]);
+  requireField(text.slice(at) === call.slice(head.length) && load &&
+    load[2] === "32" && load[3] === "0" &&
+    imageOffset(visible, use.readingStart, args[1], load[1]) && tails.at(-1) === "10", conflict);
   if (!last) return;
   const line = visible.lastIndexOf(10, use.readingStart - 1) + 1;
   const outputs = /^ *let \((x\d+), (x\d+)\) = $/.exec(decoder.decode(visible.subarray(line, use.readingStart)));
