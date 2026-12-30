@@ -19,7 +19,7 @@ function syntax(code, text) {
   if (!CSS.highlights) return;
   const spans = [], kinds = [], buckets = tones.map(() => new Highlight());
   const expression = text.length < 85000 ?
-    /((?:ascii|hex)?"[^"\n]*"|\b0x[0-9a-f]+\b)|(\b(?:fn|let|mut|if|unless|else|loop|continue|break|return|stop|revert|invalid)\b|\|\||&&)|\b(f\d+)(?=\()|\b(evm\.(?:sstore|tstore|(?:emit|log)[0-4]|delegatecall_into|staticcall_into|callcode_into|create2?|selfdestruct))(?=\()/g :
+    /((?:ascii|hex)?"[^"\n]*"|\b0x[0-9a-f]+\b)|(\b(?:fn|let|mut|if|else|loop|continue|break|return|stop|revert|invalid)\b|\|\||&&)|\b(f\d+)(?=\()|\b(evm\.(?:sstore|tstore|(?:emit|log)[0-4]|delegatecall_into|staticcall_into|callcode_into|create2?|selfdestruct))(?=\()/g :
     /("[^"\n]*")|(\bfn\b)|\b(f\d+)(?=\()/g;
   for (const match of text.matchAll(expression)) {
     if (text.length >= 85000 && match[1]) continue;
@@ -68,6 +68,9 @@ function labelOf(body, message, def) {
   if (def.paddedRange) return "按长度补齐最后一个字 · 返回偏移、长度和缓冲区";
   if (def.composed) return "先调用 f" + def.composed.callee + " · 接着使用数值和缓冲区";
   if (def.cursor) return "连续计算偏移 · x0 + " + def.cursor.sum;
+  if (def.boundRead === "index") return "索引检查 · x2 是否小于从偏移 x1 读取的长度";
+  if (def.boundRead === "nonempty") return "非空检查 · 从偏移 x1 读取长度";
+  if (def.boundRead === "last") return "返回非空标志和最后一个索引";
   if (def.wordPair) return "按 x1、x2 依次读两个 32 字节的字";
   if (def.ordered && def.failure) return "按最先失败的条件选择回退数据";
   if (def.wordAddress) return "按索引读 32 字节 · 基址 x" + def.wordAddress.base + "，索引 x" + def.wordAddress.index;
@@ -176,7 +179,7 @@ function category(kind) {
 const meter = /@gas\((?:[\w ,]|\([\w ,]+\))+\) /g;
 const meters = new RegExp("^(?:" + meter.source + ")+");
 function oneOperand(text) {
-  if (!text || /[";{}\n]|\b(?:let|mut|if|unless|else|revert|return|stop|invalid)\b|\/\/|\/\*/.test(text)) return false;
+  if (!text || /[";{}\n]|\b(?:let|mut|if|else|revert|return|stop|invalid)\b|\/\/|\/\*/.test(text)) return false;
   let depth = 0;
   for (let i = 0; i < text.length; i++) {
     if (text[i] === "(") depth++;
@@ -207,9 +210,9 @@ function guardAt(source, index) {
     tail += " }";
   }
   const short = /^\((.+) (&&|\|\|) (.*)$/.exec(head);
-  const block = /^(if|unless) (.+) \{ (.*)$/.exec(head);
-  if ((!short && !block) || (short || block)[3].replace(meters, "")) return;
-  const op = short ? short[2] : block[1], condition = short ? short[1] : block[2];
+  const block = /^if (.+) \{ (.*)$/.exec(head);
+  if ((!short && !block) || (short ? short[3] : block[2]).replace(meters, "")) return;
+  const op = short ? short[2] : "if", condition = short ? short[1] : block[1];
   const close = short ? ")" : " }";
   tail = tail.replace(/;$/, "");
   if (!tail.startsWith("revert ") || !tail.endsWith(close) ||
@@ -272,7 +275,7 @@ function storageHint(source, row) {
     // Enter a branch with its incoming locals. Closing the expression
     // hides any previous definition of the result, even if the arms agree.
     const core = stmt.replaceAll(meter, "");
-    const branch = /^(?:let (x\d+) = )?(?:if|unless) [^{};"]+ \{$/.exec(core);
+    const branch = /^(?:let (x\d+) = )?if [^{};"]+ \{$/.exec(core);
     // A short circuit may bind locals in its right operand. Only its
     // own closing delimiter restores the names visible before the test.
     const short = /^let (x\d+) = \(([^{};"]+) (?:&&|\|\|) \{$/.exec(core);
@@ -286,7 +289,7 @@ function storageHint(source, row) {
       const {before, result} = scopes.pop();
       locals = before;
       if (result) locals.delete(result);
-    } else if (/^(?:if|unless) [^{};"]+ \{ (?:revert hex""|invalid) \};$/.test(core)) {
+    } else if (/^if [^{};"]+ \{ (?:revert hex""|invalid) \};$/.test(core)) {
       continue;
     } else if (!/^evm\.[st]store\([^{};"]+\);$/.test(core)) {
       // An unsupported binder or expression supplies no local facts.
@@ -708,7 +711,7 @@ export function mountSections(model, code, actions, signal, restore) {
       const n = landmarks(source,start,helpers,(line,name,from,to,helper,kind,index) => {
         if (!helper) {
           const pair = model.guards?.[metered ? "full" : "reading"].get(from);
-          const guard = pair && {op:pair.keyword, when:!pair.pass,
+          const guard = pair && {op:pair.keyword, when:pair.when,
             condition:metered ? pair.priced : pair.condition,
             detail:"。左侧为" + (pair.pass ? "真" : "假") + "才检查右侧并计费。左侧失败对应 PC " +
               pair.pcs[0] + "，右侧失败对应 PC " + pair.pcs[1]};

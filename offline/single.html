@@ -226,7 +226,7 @@ $('data').remove();
 const fmt=x=>x.toLocaleString('en-US'),size=120;
 function element(tag,cl='',text=''){const e=document.createElement(tag);if(cl)e.className=cl;e.textContent=text;return e}
 function tokenize(node,value,start,links,offset){
- const re=/(?:ascii|hex)"[^"]*"|@[a-z_]+|\b(?:let|mut|if|unless|else|loop|break|continue|return|revert|stop|invalid|set)\b|\b(?:evm|abi|slot|storage|buffer|resource|bool)\.[a-z0-9_]+|\b(?:pack_bytes|unpack_bytes|slice_zero_padded|cast|overlay)\b|\bx\d+\b|\b0x[\da-f]+\b|\b\d+\b/g;
+ const re=/(?:ascii|hex)"[^"]*"|@[a-z_]+|\b(?:let|mut|if|else|loop|break|continue|return|revert|stop|invalid|set)\b|\b(?:evm|abi|slot|storage|buffer|resource|bool)\.[a-z0-9_]+|\b(?:pack_bytes|unpack_bytes|slice_zero_padded|cast|overlay)\b|\bx\d+\b|\b0x[\da-f]+\b|\b\d+\b/g;
  let pos=0;
  if(value.length>8000){node.append(value);return}
  for(const match of value.matchAll(re)){
@@ -300,13 +300,13 @@ function explainLine(raw,selector){
   return '发出带 '+m[1]+' 个主题的日志';
  if((m=/^let \((x\d+), [_x\d]+\) = evm\.(staticcall|delegatecall|call|callcode)_into\(/.exec(line)))
   return m[2].toUpperCase()+' 调用，'+m[1]+' 表示是否成功';
- if((m=/^unless \((x\d+) >= evm\.timestamp\(\)\) \{$/.exec(line)))
+ if((m=/^if \((x\d+) < evm\.timestamp\(\)\) \{$/.exec(line)))
   return '区块时间超过 '+m[1]+' 时进入此分支';
- if(line==='unless (evm.callvalue() == 0) { revert hex"" }')
+ if(line==='if (evm.callvalue() != 0) { revert hex"" }')
   return '附带金额非零时回退';
  if(line==='if (evm.calldatasize() < 4) {')return '调用数据不足 4 字节时进入此分支';
- if((m=/^unless (x\d+) \{$/.exec(line)))return m[1]+' 为假时进入此分支';
- if(/^unless .* \{ revert hex"" \}$/.test(line))return '条件不成立时以空数据回退';
+ if((m=/^if !\((x\d+)\) \{$/.exec(line)))return m[1]+' 为假时进入此分支';
+ if(/^if .* \{ revert hex"" \}$/.test(line))return '条件成立时以空数据回退';
  if(/^revert abi\.error_(?:words|copy)\(/.test(line))return '构造 Error(string) 数据并回退';
  if(/^revert slice\(evm\.returndata\(\), /.test(line))return '取返回数据的指定部分，作为本次回退数据';
  if(/^loop -> /.test(line))return '箭头右侧是退出循环时产生的结果类型';
