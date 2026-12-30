@@ -28,6 +28,8 @@
         aria-describedby="raw-error" placeholder="0x60015f5260205ff3"></textarea>
       <div class="raw-actions">
         <div class="examples"><span>示例</span>
+          <a href="?example=router02">Router02</a>
+          <a href="?example=weth9">WETH9</a>
           <button type="button" data-runtime="0x60015f5260205ff3">返回 1</button>
           <button type="button" data-runtime="0x60026003015f5360015ff3">计算 3 + 2</button>
           <button type="button" data-runtime="0x60aa5f5360015ffd">撤销并返回 0xaa</button>
@@ -105,82 +107,135 @@
     </section>
     <section id="artifact" class="workspace" aria-labelledby="artifact-title" aria-busy="false" hidden>
       <div class="result-head">
-        <h2 id="artifact-title" tabindex="-1">高级语言与来源</h2>
-        <button type="button" class="outline" id="back-to-reading" hidden>← 返回分析视图</button>
-      </div>
-      <p id="artifact-progress" class="artifact-progress" role="status"></p>
-      <div id="artifact-result" hidden>
-        <div id="artifact-status">
+        <h2 id="artifact-title" class="sr-only" tabindex="-1">高级语言与来源</h2>
+        <button type="button" class="outline" id="back-to-reading" hidden>← 分析视图</button>
+        <button type="button" class="outline" id="edit-input" hidden>↑ 修改输入</button>
+        <p id="artifact-progress" class="artifact-progress" role="status"></p>
+        <div class="artifact-tools" id="artifact-status">
           <strong id="formal-status"></strong>
-          <span id="mapping-status"></span>
-          <span id="artifact-time"></span>
-        </div>
-        <div class="artifact-tools">
           <span id="artifact-profile"></span>
-          <button class="outline" id="download-text" type="button" disabled>导出完整文本</button>
-          <button class="outline" id="download-json" type="button">下载完整 JSON</button>
+          <label id="artifact-context-slot" title="仅约束新调用的入口预算。切换时会用相同的字节码重新生成产物。">
+            <select id="artifact-context" aria-label="入口 gas 限制">
+              <option value="evm64">gas &lt; 2⁶⁴</option>
+              <option value="unrestricted">gas 不限</option>
+            </select>
+          </label>
+          <button class="outline" id="download-text" type="button" aria-label="导出完整文本" disabled><span>导出 </span>.evm</button>
+          <button class="outline" id="download-json" type="button" aria-label="下载完整 JSON"><span>下载 </span>JSON</button>
         </div>
-        <div class="trace-grid">
-          <section id="formal-panel" class="trace-panel" aria-labelledby="formal-heading">
-            <div class="trace-heading">
-              <h3 id="formal-heading">高级语言</h3>
-              <div class="row-controls">
-                <button id="toggle-gas" type="button" class="copy" aria-controls="formal-code"
-                  aria-pressed="false">展开资源</button>
-                <button id="toggle-fullscreen" type="button" class="copy" aria-controls="formal-fullscreen">全屏阅读</button>
-              </div>
+      </div>
+      <div id="artifact-result" hidden>
+        <section id="formal-panel" class="trace-panel" aria-labelledby="formal-heading">
+          <div class="trace-heading">
+            <h3 id="formal-heading"><span aria-hidden="true">λ</span> 高级语言</h3>
+            <span class="term-hint" aria-hidden="true">悬停查词 · 点击查看来源</span>
+            <div class="row-controls">
+              <button id="toggle-abi" type="button" class="copy" aria-controls="abi-layouts"
+                aria-expanded="false" title="推断的 ABI 布局" hidden>ABI<span> 布局</span> <span id="abi-count"></span></button>
+              <button id="term-help" type="button" class="copy" aria-controls="term-card" aria-haspopup="dialog"
+                aria-label="语义示例" aria-describedby="term-tip" aria-keyshortcuts="F2" hidden>语义<span>示例</span> <kbd>F2</kbd></button>
+              <button id="toggle-gas" type="button" class="copy" aria-controls="formal-code"
+                aria-pressed="false">展开资源</button>
+              <button id="toggle-wrap" type="button" class="copy" aria-controls="formal-code" aria-label="自动换行"
+                aria-pressed="false" aria-keyshortcuts="Alt+Z" title="自动换行 (Alt+Z)">
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12M2 7h10a2.5 2.5 0 0 1 0 5H8m2-2-2 2 2 2M2 12h3"/></svg><span>自动</span>换行
+              </button>
+              <button id="toggle-source" type="button" class="copy" aria-controls="source-panel" aria-expanded="false"
+                aria-label="来源对照" aria-keyshortcuts="Alt+J" title="来源、HIR 与反汇编 (Alt+J)">
+                <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.75" y="2.25" width="12.5" height="11.5" rx="1.5"/><path d="M2 9.5h12"/></svg>来源
+              </button>
+              <button id="toggle-fullscreen" type="button" class="copy" aria-controls="formal-fullscreen" aria-label="全屏阅读" title="全屏阅读">
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <path class="expand" d="M2 6V2h4m4 0h4v4m0 4v4h-4m-4 0H2v-4"/>
+                  <path class="shrink" d="M2 6h4V2m4 0v4h4m0 4h-4v4m-4 0v-4H2"/>
+                </svg><span>全屏阅读</span>
+              </button>
             </div>
-            <p id="formal-error" class="trace-muted" hidden></p>
-            <pre id="formal-code" tabindex="0" aria-label="高级语言正文"></pre>
-          </section>
-          <section class="trace-panel" aria-labelledby="source-heading">
-            <div class="trace-heading">
+            <section id="abi-layouts" aria-labelledby="abi-heading" hidden>
+              <div class="abi-controls">
+                <h4 id="abi-heading">推断的 ABI 布局</h4>
+                <select id="abi-selector" aria-label="函数选择器" aria-controls="abi-params"></select>
+                <button id="abi-jump" type="button" class="copy" aria-controls="formal-code">定位条件 ↗</button>
+              </div>
+              <div id="abi-signatures" role="status"></div>
+              <p id="abi-note">代码推断未经认证。arg 按头部字编号，字节偏移含 4 字节选择器。</p>
+              <div id="abi-params" tabindex="0">
+                <table aria-label="推断的参数与证据" aria-describedby="abi-note">
+                  <thead><tr><th>参数 <span id="abi-words"></span></th><th>候选类型</th><th>数据流依据</th></tr></thead>
+                  <tbody id="abi-rows"></tbody>
+                </table>
+                <p id="abi-empty" hidden>未识别出参数，仍可能有输入。</p>
+              </div>
+            </section>
+          </div>
+          <p id="formal-error" class="trace-muted" hidden></p>
+          <span id="term-tip" class="sr-only">悬停或轻点词条查看语义和示例。聚焦代码后按 F2 查词，按左右方向键切换词条，按 Esc 关闭。</span>
+          <pre id="formal-code" tabindex="0" aria-label="高级语言正文" aria-describedby="term-tip" aria-keyshortcuts="F2"></pre>
+          <aside id="term-card" role="dialog" tabindex="-1" aria-labelledby="term-signature"
+            aria-describedby="term-summary term-rule term-example" hidden>
+            <button type="button" id="term-close" aria-label="关闭语义示例" title="关闭 (Esc)">×</button>
+            <div aria-live="polite" aria-atomic="true">
+              <code id="term-signature"></code>
+              <p id="term-summary"></p>
+              <p id="term-rule"></p>
+              <div class="term-sample">示例<pre id="term-example"></pre></div>
+            </div>
+            <footer>
+              <a id="term-source" target="_blank" rel="noopener noreferrer"></a>
+              <button type="button" id="term-prev" aria-label="上一个词条" title="上一个词条 (←)">←</button>
+              <button type="button" id="term-next" aria-label="下一个词条" title="下一个词条 (→)">→</button>
+            </footer>
+          </aside>
+          <section id="source-panel" aria-labelledby="source-heading" hidden>
+            <div class="source-heading">
               <h3 id="source-heading">来源对照</h3>
-              <div class="row-controls">
-                <button type="button" class="copy" id="prev-page" aria-label="上一页指令">‹</button>
+              <div class="source-pages">
+                <button type="button" id="prev-page" aria-label="上一页指令">‹</button>
                 <span id="page-number"></span>
-                <button type="button" class="copy" id="next-page" aria-label="下一页指令">›</button>
+                <button type="button" id="next-page" aria-label="下一页指令">›</button>
               </div>
-            </div>
-            <div class="physical-scroll" tabindex="0">
-              <table id="physical">
-                <thead><tr><th>PC</th><th>HIR 指令</th><th>反汇编</th><th>原始字节</th></tr></thead>
-                <tbody id="physical-rows"></tbody>
-              </table>
-            </div>
-          </section>
-        </div>
-        <dialog id="formal-fullscreen" aria-labelledby="formal-heading"></dialog>
-        <section class="trace-detail" aria-labelledby="selection-heading">
-          <div class="selection-head">
-            <h3 id="selection-heading">静态来源</h3>
-            <label>关系
-              <select id="origin-filter">
+              <select id="origin-filter" aria-label="来源关系">
                 <option value="all">全部来源</option>
                 <option value="operation">直接操作</option>
                 <option value="data">值与数据依赖</option>
                 <option value="resource">资源检查点</option>
               </select>
-            </label>
-          </div>
-          <p id="selection-info" role="status"></p>
-          <div id="origin-links"></div>
-          <div id="occurrence-links"></div>
-          <details id="evidence">
-            <summary>查看对应 HIR 与证书行</summary>
-            <pre id="evidence-data"></pre>
-          </details>
+              <button id="close-source" type="button" aria-label="关闭来源对照" title="关闭来源对照 (Esc)">×</button>
+            </div>
+            <div class="source-body">
+              <div class="physical-scroll" tabindex="0">
+                <table id="physical">
+                  <thead><tr><th>PC</th><th>HIR 指令</th><th>反汇编</th><th>原始字节</th></tr></thead>
+                  <tbody id="physical-rows"></tbody>
+                </table>
+              </div>
+              <section class="trace-detail" aria-label="静态来源" tabindex="0">
+                <p id="selection-info" role="status" title="字节范围为左闭右开"></p>
+                <div id="origin-links"></div>
+                <div id="occurrence-links"></div>
+                <details id="evidence">
+                  <summary>查看对应 HIR 与证书行</summary>
+                  <pre id="evidence-data"></pre>
+                </details>
+              </section>
+            </div>
+          </section>
         </section>
-        <details class="artifact-version">
-          <summary>字节码、版本与验证范围</summary>
-          <dl>
-            <dt>输入</dt><dd id="artifact-input"></dd>
-            <dt>代码哈希</dt><dd id="artifact-hash"></dd>
-            <dt>原始字节码</dt><dd id="artifact-bytes"></dd>
-            <dt>版本</dt><dd><pre id="artifact-versions"></pre></dd>
-          </dl>
-          <p>静态来源表示可能的依赖，无法据此推断某笔交易的实际路径。认证状态来自固定版本的反编译器。浏览器检查输入一致性和引用范围。离线复核请下载 JSON 并使用对应版本的命令行工具。</p>
-        </details>
+        <dialog id="formal-fullscreen" aria-labelledby="formal-heading"></dialog>
+        <footer class="artifact-footer">
+          <span id="mapping-status"></span>
+          <span id="artifact-time"></span>
+          <details class="artifact-version">
+            <summary><span>字节码、版本与</span>验证范围</summary>
+            <dl>
+              <dt>输入</dt><dd id="artifact-input"></dd>
+              <dt>代码哈希</dt><dd id="artifact-hash"></dd>
+              <dt>原始字节码</dt><dd id="artifact-bytes"></dd>
+              <dt>版本</dt><dd><pre id="artifact-versions"></pre></dd>
+            </dl>
+            <p>静态来源表示可能的依赖，无法据此推断某笔交易的实际路径。认证状态来自固定版本的反编译器。浏览器检查输入一致性和引用范围。离线复核请下载 JSON 并使用对应版本的命令行工具。</p>
+          </details>
+        </footer>
       </div>
     </section>
   </main>

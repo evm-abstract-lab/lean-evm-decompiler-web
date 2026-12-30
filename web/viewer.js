@@ -659,8 +659,9 @@ $("copy").addEventListener("click", async () => {
 
 function fromLocation() {
   const params = new URLSearchParams(location.search);
-  if (params.has("source")) {
-    explorer.openRaw(params.get("source"));
+  const sample = params.has("example") && $("raw-source").defaultValue;
+  if (params.has("source") || sample) {
+    explorer.openRaw(params.get("source") ?? sample, params.get("context") === "unrestricted" ? "unrestricted" : "evm64");
     return;
   }
   explorer.openAddress();

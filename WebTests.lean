@@ -1,4 +1,5 @@
 import Viewer
+import Viewer.Signatures
 
 namespace WebTests
 
@@ -78,8 +79,27 @@ def viewer : IO Unit := do
     checkWeb (result matches .error _) "malformed RPC bytes became a contract"
   let result ← (Viewer.snapshot (fun _ _ => pure "0x38") addr).toBaseIO
   checkWeb (result matches .error _) "accepted a different chain"
+/-- Exercise catalog line boundaries, a real four-byte collision, a
+    deliberately mislabeled signature and an absent optional file. -/
+def signatures : IO Unit := do
+  let data := ("0x02751cec\tremoveLiquidityETH(address,uint256,uint256,uint256,address,uint256)\n" ++
+    "0x42966c68\tburn(uint256)\n0x42966c68\tcollate_propagate_storage(bytes16)\n" ++
+    "0x42966c68\twrong(uint256)\n0xa9059cbb\ttransfer(address,uint256)").toUTF8
+  let lookup := Viewer.Signatures.candidates data
+  checkWeb ((lookup "0x02751cec").length == 1) "missing first selector"
+  checkWeb (lookup "0x42966c68" == ["burn(uint256)", "collate_propagate_storage(bytes16)"])
+    "did not preserve both valid colliding signatures"
+  checkWeb (lookup "0xa9059cbb" == ["transfer(address,uint256)"]) "missing final selector"
+  checkWeb (lookup "0x55555555" == [] && Viewer.Signatures.candidates .empty "0x42966c68" == [])
+    "unexpected match"
+  checkWeb ((Viewer.Signatures.keys? "0x42966c68,0xa9059cbb,0x42966c68") ==
+    some ["0x42966c68","0xa9059cbb"]) "request normalization"
+  for bad in ["", "0x", "0x1234", "0xaaaaaaaa,", "0x1111111z",
+      String.intercalate "," (List.replicate 65 "0xaaaaaaaa")] do
+    checkWeb (Viewer.Signatures.keys? bad).isNone "bad selector accepted"
 end WebTests
 
 def main : IO Unit := do
   WebTests.viewer
+  WebTests.signatures
   IO.println "Viewer RPC, cache, fallback and renderer checks passed."
