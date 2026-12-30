@@ -201,6 +201,17 @@ function logWindows(model, body) {
   return windows;
 }
 
+// Unknown revisions can still show matching projections without term help.
+// Reject obsolete conditional syntax even when both projections and every
+// byte offset agree. The codec's quoted bytes never contain escape sequences.
+function hasRetiredGuard(text) {
+  if (!text.includes("unless")) return false;
+  for (const [token] of text.matchAll(/"[^"\n]*"|\bunless\b/g)) {
+    if (token === "unless") return true;
+  }
+  return false;
+}
+
 function inspectArtifact(a, expected) {
   requireField(a?.versions?.schema === "evm-decompiler-artifact" &&
     a.versions.producer === "lean-evm-decompiler" &&
@@ -246,6 +257,8 @@ function inspectArtifact(a, expected) {
     cert.model === a.versions.model && ["linear", "guard", "structured"].includes(cert.kind) &&
     Array.isArray(cert.rows) && Array.isArray(a.mapping),
     "正式文本或证书与当前产物不匹配。");
+  requireField(!hasRetiredGuard(formal.text) && !hasRetiredGuard(formal.reading),
+    "这份产物使用了旧版条件语法，请从原始字节码重新导出。");
   for (const row of cert.rows) {
     const site = sites[pcIndex.get(row.pc)];
     requireField(site && row.width === site.end - site.pc &&

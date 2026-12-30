@@ -3052,6 +3052,30 @@ test("single-use expressions keep their original checkpoints and exact nested re
     "高级语言正文与正式文本不一致");
 });
 
+test("retired conditional syntax cannot be displayed with internally consistent offsets",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const api = origin + "/api/artifact";
+  const source = "0x346007575f5ffd5b00";
+  const {artifact} = await (await fetch(api, {method: "POST", body: source})).json();
+  const {formal} = artifact;
+  assert.equal(formal.reading, 'if (evm.callvalue() == 0) { revert hex"" };\nstop');
+  // All anchors follow the first keyword. Move them with the old spelling
+  // so a stale packet cannot be rejected just because a span is misaligned.
+  const legacy = s => s.replace("if (evm.callvalue() ==", "unless (evm.callvalue() !=");
+  const data = {...artifact,
+    formal: {...formal, text: legacy(formal.text), reading: legacy(formal.reading)},
+    mapping: artifact.mapping.map(m => ({...m, start: m.start + 4, end: m.end + 4,
+      readingStart: m.readingStart + 4, readingEnd: m.readingEnd + 4}))};
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser);
+  await page.route(api, route => route.fulfill({json: {analysisMs: 1, artifact: data}}));
+  await page.goto(origin + "/decompiler?source=" + source);
+  await page.locator("#artifact-progress").filter({hasText: "旧版条件语法"}).waitFor({timeout: watchdog(2500)});
+  assert.ok(await page.locator("#artifact-result").isHidden());
+});
+
 // A mocked wire image isolates shared payload positions from the backend's
 // choice of which Solidity error templates to abbreviate.
 test("both error frames validate exact role and gas anchors before revealing a common payload",
@@ -3066,7 +3090,7 @@ test("both error frames validate exact role and gas anchors before revealing a c
   t.after(() => browser.close());
   const page = await readerPage(browser, {viewport: {width: 390, height: 844}});
   const code = page.locator("#formal-code");
-  for (const [kind, message] of [["words", 'ascii"Move: NOT ENOUGH (x0)"'], ["copy", 'hex"00feff"']]) {
+  for (const [kind, message] of [["words", 'ascii"Move: NOT ENOUGH (x0) unless false"'], ["copy", 'hex"00feff"']]) {
     const roles = ["@base", "@arg", "@size", "@data", "@reload"];
     if (kind === "words") roles.push("@delta");
     roles.push("@length");
@@ -3526,6 +3550,17 @@ test("the outline distinguishes direct short circuits, paid arms and unrelated e
   await page.keyboard.press("Home");
   await page.keyboard.press("Tab");
   assert.ok(await code.evaluate(el => el === document.activeElement));
+  for (const [token, context, signature] of [
+    ["if", "if !(x6)", "if cond { a } else { b }"],
+    ["!", "!(x6)", "!(b) → bool"],
+    ["!=", "!= 0", "(a != b) → bool"],
+    ["<", "< 96", "(a < b) → bool"],
+    ["==", "== 0", "(a == b) → bool"],
+  ]) {
+    await inspectToken(page, code, token, text.indexOf(context));
+    assert.equal(await page.locator("#term-signature").textContent(), signature);
+    await page.keyboard.press("Escape");
+  }
   for (const [op, value] of [["||","false"], ["&&","true"]]) {
     await code.evaluate((el, op) => {
       const at = el.textContent.indexOf(op);

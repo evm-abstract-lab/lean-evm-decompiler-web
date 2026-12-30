@@ -226,12 +226,14 @@ $('data').remove();
 const fmt=x=>x.toLocaleString('en-US'),size=120;
 function element(tag,cl='',text=''){const e=document.createElement(tag);if(cl)e.className=cl;e.textContent=text;return e}
 function tokenize(node,value,start,links,offset){
- const re=/(?:ascii|hex)"[^"]*"|@[a-z_]+|\b(?:let|mut|if|else|loop|break|continue|return|revert|stop|invalid|set)\b|\b(?:evm|abi|slot|storage|buffer|resource|bool)\.[a-z0-9_]+|\b(?:pack_bytes|unpack_bytes|slice_zero_padded|cast|overlay)\b|\bx\d+\b|\b0x[\da-f]+\b|\b\d+\b/g;
+ // Consume a quoted payload before looking for any operators. The codec
+ // prints comparison signs with spaces, type arguments without them.
+ const re=/(?:ascii|hex)"[^"]*"|(!=|==|<=|>=|&&|\|\||!|(?<= )[<>](?= ))|@[a-z_]+|\b(?:let|mut|if|else|loop|break|continue|return|revert|stop|invalid|set)\b|\b(?:evm|abi|slot|storage|buffer|resource|bool)\.[a-z0-9_]+|\b(?:pack_bytes|unpack_bytes|slice_zero_padded|cast|overlay)\b|\bx\d+\b|\b0x[\da-f]+\b|\b\d+\b/g;
  let pos=0;
  if(value.length>8000){node.append(value);return}
  for(const match of value.matchAll(re)){
   const token=match[0];node.append(value.slice(pos,match.index));
-  const style=/^x\d/.test(token)?'local':token.startsWith('@')?'price':/^\d|"/.test(token)?'lit':token.includes('.')||['pack_bytes','unpack_bytes','overlay','cast','slice_zero_padded'].includes(token)?'op':'kw';
+  const style=/^x\d/.test(token)?'local':token.startsWith('@')?'price':/^\d|"/.test(token)?'lit':match[1]||token.includes('.')||['pack_bytes','unpack_bytes','overlay','cast','slice_zero_padded'].includes(token)?'op':'kw';
   const part=element('span',style,token);
   if(style==='local'){if(links?.has(start+match.index))part.classList.add('linked');part.dataset.col=offset+match.index;part.title='查看 '+token+' 的声明'}
   node.append(part);pos=match.index+token.length;

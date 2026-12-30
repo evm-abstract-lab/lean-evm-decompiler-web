@@ -64,6 +64,38 @@ test("the reader checks external bytes, rejects modified packets and keeps exist
   assert.ok((await readFile(unrestricted, "utf8")).includes('"profile":"unrestricted"'));
 });
 
+test("offline help distinguishes negation from comparisons in both projections", async t => {
+  const temp = await mkdtemp(join(tmpdir(), "lean-guards-"));
+  t.after(() => rm(temp, {force: true, recursive: true}));
+  const browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH, headless:true});
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(10000);
+  const errors = [];
+  page.on("pageerror", err => errors.push(String(err)));
+  for (const [hex, operators] of [
+    ["365b341561000e575f805e5f5ffd5b602081101561001e575f805e5f5ffd5b5f5500", ["!", "==", "&&", ">="]],
+    ["365b341515610017575b602081101561001b575b5f55005b5f50fe5b5f50fe", ["!=", "||", ">="]],
+  ]) {
+    const source = join(temp, hex + ".hex"), output = join(temp, hex + ".html");
+    await writeFile(source, hex);
+    await generate(source, output);
+    await page.goto(pathToFileURL(output).href);
+    for (const mode of ["reading", "text"]) {
+      if (mode === "text") await page.locator("#text").click();
+      const code = page.locator("#code");
+      await code.locator(".kw").filter({hasText: /^if$/}).click();
+      assert.equal(await page.locator("#definition code").textContent(), "if cond { a } else { b }");
+      for (const word of operators) {
+        await code.locator(".op").and(page.getByText(word, {exact:true})).click();
+        const signature = word === "!" ? "!(b)" : "(a " + word + " b)";
+        assert.equal(await page.locator("#definition code").textContent(), signature + " → bool");
+      }
+    }
+  }
+  assert.deepEqual(errors, []);
+});
+
 test("a single file retains the paired instruction links, local scope, and the full document", async t => {
   const temp = await mkdtemp(join(tmpdir(), "lean-reader-"));
   t.after(() => rm(temp, {force: true, recursive: true}));
