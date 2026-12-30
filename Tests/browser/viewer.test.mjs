@@ -3066,9 +3066,9 @@ async function sharedOffsetPage(t, bytes) {
     }}), {times: 1});
     await page.goto(origin + "/decompiler?source=" + source);
   };
-  const reject = async formal => {
+  const reject = async (formal, problem = "函数声明、调用位置与正文不一致") => {
     await open(formal);
-    await page.locator("#artifact-progress").filter({hasText: "函数声明、调用位置与正文不一致"})
+    await page.locator("#artifact-progress").filter({hasText: problem})
       .waitFor({timeout: watchdog(2500)});
     assert.ok(await page.locator("#artifact-result").isHidden());
   };
@@ -3114,31 +3114,63 @@ test("shared length checks can charge the literal value of a caller's immutable 
   }
 });
 
-function sharedTupleProgram(withImage) {
-  // Seven entries share three word results. Check the offset in the
-  // second slot after each of six potentially overlapping writes.
-  const address = n => n.toString(16).padStart(4, "0");
-  let bytes = "60806040525f3560e01c";
+// Keep the dispatch prefix identical while varying the internal call
+// patterns. Offsets are absolute EVM byte positions.
+function withSelectorBodies(start, count, emit) {
+  let bytes = start + "5f3560e01c";
   const targets = [];
-  for (let i = 0; i < 7; i++) {
+  for (let i = 0; i < count; i++) {
     bytes += "8063" + (0x10100200 + i).toString(16) + "1461";
     targets.push(bytes.length);
     bytes += "000057";
   }
   bytes += "fe";
-  for (const pos of targets) {
-    bytes = bytes.slice(0, pos) + address(bytes.length / 2) + bytes.slice(pos + 4);
-    bytes += "5b5060043580600355";
-    // Keep the length, cursor and end, or return the updated byte image.
-    bytes += withImage ? "80602002604051816020018101604052828152" :
-      "602002604051816020018101806002555f55";
-    for (let j = 0; j < 6; j++) {
-      bytes += "34365280515f10";
-      bytes += "61" + address(bytes.length / 2 + 5) + "57fe5b";
-    }
-    bytes += "5f5560015560c05ff300";
+  for (const [i, pos] of targets.entries()) {
+    const pc = bytes.length / 2;
+    bytes = bytes.slice(0, pos) + pc.toString(16).padStart(4, "0") + bytes.slice(pos + 4);
+    bytes += emit(i, pc);
   }
   return bytes;
+}
+
+function sharedTupleProgram(withImage) {
+  // Seven entries share three word results. Check the offset in the
+  // second slot after each of six potentially overlapping writes.
+  return withSelectorBodies("6080604052", 7, (_, pc) => {
+    let body = "5b5060043580600355";
+    // Keep the length, cursor and end, or return the updated byte image.
+    body += withImage ? "80602002604051816020018101604052828152" :
+      "602002604051816020018101806002555f55";
+    for (let j = 0; j < 6; j++) {
+      body += "34365280515f10";
+      body += "61" + (pc + body.length / 2 + 5).toString(16).padStart(4, "0") + "57fe5b";
+    }
+    return body + "5f5560015560c05ff300";
+  });
+}
+
+function sharedPayloadProgram() {
+  // Three identical exits share the second part of an error frame.
+  // The remaining messages keep the first part in a separate helper.
+  return withSelectorBodies("34604052", 12, i => {
+    const message = Buffer.from(i < 3 ? "VERIFY FIRST" : "CHECK " + String.fromCharCode(65 + i) + ".".repeat(i));
+    const hex = n => n.toString(16).padStart(2, "0");
+    return "5b50604080516308c379a060e01b81526020600482015260" + hex(message.length) + "6024820152" +
+      "60" + hex(8 * (32 - message.length)) + "60020a" + hex(0x5f + message.length) + message.toString("hex") +
+      "02604482015290519081900360640190fd";
+  });
+}
+
+function loopExitWordProgram() {
+  // A bound load occupies the extra slot before four loop registers.
+  // The third register carries a calldata word to all seven writes.
+  let bytes = "335f525f5f356020355f5b815180518210156100235750600101926001019261000a565b600355600455600555";
+  for (let i = 0; i < 7; i++) {
+    bytes += "60" + (45 + i).toString(16) + "5f35";
+    bytes += "806020526003018060405260040180606052600501806080526006018060a0526007018060c052";
+    bytes += "60" + (59 + i).toString(16) + "83018152505060a05fa0";
+  }
+  return bytes + "60065500";
 }
 
 test("a folded length offset follows the correct result of a shared tuple",
@@ -3182,6 +3214,53 @@ test("a folded offset and its returned byte image need distinct, visible results
     await reject({...formal, text: formal.text.replace(result, altered),
       reading: formal.reading.replace(result, altered)});
   }
+});
+
+test("a loop can return a new first word without shifting the origin of a later write",
+    {timeout: watchdog(30000)}, async t => {
+  const {page, code, formal, reject} = await sharedOffsetPage(t, loopExitWordProgram());
+  assert.ok(formal.reading.includes("let (x3..x7) = {"));
+  assert.ok(formal.reading.includes("let x1 = evm.calldataload(0);"));
+  const sites = formal.certificate.functions[0].calls;
+  assert.equal(sites.length, 7);
+  for (const [i, call] of sites.entries()) {
+    const line = formal.reading.slice(call.readingEnd).split("\n")[1];
+    assert.ok(line.endsWith("pack_bytes<uint256>((x6 + " + (59 + i) + ")));"));
+  }
+  await page.locator("#toggle-gas").click();
+  assert.equal(await code.textContent(), formal.text);
+  for (const [from, to] of [
+    ["(0, x2, x1, 0)", "(0, x1, x2, 0)"],
+    ["break (x16, x8, x9, x10, x11)", "break (x16, x8, x9, x11, x10)"],
+    ["(x18, x9, x10, x19)", "(x18, x9, x11, x19)"],
+    ["(x6 + 59)", "(x7 + 59)"]
+  ]) {
+    assert.ok(formal.text.includes(from) && formal.reading.includes(from));
+    await reject({...formal, text:formal.text.replace(from, to), reading:formal.reading.replace(from, to)},
+      "缓冲区写入、费用与来源位置不一致");
+  }
+});
+
+test("a shared exit keeps the returned payload separate from the installed image",
+    {timeout: watchdog(30000)}, async t => {
+  const {page, code, formal, reject} = await sharedOffsetPage(t, sharedPayloadProgram());
+  const calls = formal.certificate.functions[1].calls;
+  assert.equal(calls.length, 3);
+  assert.ok(formal.reading.includes("buffer = x6;\n  revert slice_zero_padded(x7, x8, x10)"));
+  await inspectToken(page, code, "f1", calls[0].readingStart);
+  assert.match(await page.locator("#term-rule").textContent(), /x4 是上一条 f0 调用返回的缓冲区/);
+  await page.keyboard.press("Escape");
+  // Offsets stay unchanged. Swapping the two word results also keeps
+  // the slice and its charge in sync, but changes their actual producers.
+  for (const [from, to, problem] of [
+    ["(x5, x6, x7, x3)", "(x3, x6, x7, x5)"],
+    ["buffer = x6;", "buffer = x7;"],
+    ["(x7, x8, x10, x6)", "(x7, x10, x8, x6)", "缓冲区写入、费用与来源位置不一致"]
+  ]) {
+    assert.ok(formal.text.includes(from) && formal.reading.includes(from));
+    await reject({...formal, text:formal.text.replace(from, to), reading:formal.reading.replace(from, to)}, problem);
+  }
+  await reject({...formal, text: formal.text.replace("memory(0, x8, x10, 0)", "memory(0, x8, x11, 0)")});
 });
 
 test("retired conditional syntax cannot be displayed with internally consistent offsets",

@@ -352,7 +352,7 @@ function inspectArtifact(a, expected) {
       previous = loc;
     }
     checkImagePrices(model, cert.rows, visible, metered.imageFees);
-    checkImageWrites(metered.updates, body, cert, model);
+    checkImageWrites(metered.updates, body, cert, model, metered.imageExits);
     const replyCalls = model.functions.reduce((n, d) => d.replyBuffer ? n + d.calls.length : n, 0);
     requireField(replySamples === 3 * replyCalls, "资源检查点与证书行不一致。");
   } else {
@@ -1277,7 +1277,7 @@ function innerCalls(defs, full, visible, conflict) {
   return expected;
 }
 
-const imageTuple = / -> \((?:uint256, )+bytes\) \{$/;
+const imageTuple = / -> \((?:(?:uint256, )+|bytes, uint256, uint256, )bytes\) \{$/;
 
 function imageWords(text, image) {
   for (const [name,id] of text.matchAll(/\bx(\d+)\b/g))
@@ -1536,6 +1536,43 @@ function imageProjection(line, count, slot) {
   if (!depth && index === count) return hit;
 }
 
+// A loop can prepend the loaded bound to its outgoing registers.
+// Only follow an unchanged register back to the exact outer binding.
+// The bound itself is a fresh local, never an alias of the initializer.
+function imageLoopWord(visible, local, name, source, loc, lines, init, body) {
+  const out = offsetSlots(local.names, true), regs = offsetSlots(init[1], true);
+  const next = offsetSlots(body[1], true), values = init[2].slice(1,-1).split(", ");
+  if (!local.plain || !out || !regs || !next || out.length !== regs.length + 1 || out.length > 128 ||
+      next.length !== regs.length || values.length !== regs.length || !values.every(copyOperand)) return false;
+  const i = out.indexOf(name) - 1;
+  if (i < 0 || !/^x\d+$/.test(source) || values.indexOf(source) !== i || values.lastIndexOf(source) !== i ||
+      loc?.role !== "value" || loc.precision !== "direct") return false;
+  const load = /^let (x(?:0|[1-9]\d*)) = unpack_bytes<uint256>\(slice_zero_padded\(buffer, (x\d+), 32\)\);$/.exec(lines[3]);
+  const test = /^if \((x\d+) >= unpack_bytes<uint256>\(slice_zero_padded\(buffer, (x\d+), 32\)\)\) \{$/.exec(lines[4]);
+  if (!load || !test || !regs.includes(load[2]) || !regs.includes(test[1]) || test[2] !== load[1] ||
+      lines[2] !== "let (" + body[1] + ") = {" || lines[5] !== "break (" + [load[1], ...regs].join(", ") + ")" ||
+      lines[6] !== "} else {") return false;
+  const names = [...out, ...regs, ...next, load[1], source];
+  if (new Set(names).size !== names.length || names.includes("_")) return false;
+  const set = lines.indexOf("set " + init[1] + " = " + body[1] + ";");
+  const tuple = /^\(([^)]+)\)$/.exec(lines[set-3])?.[1];
+  const update = tuple && offsetSlots(tuple, true);
+  if (set < 10 || lines[set-1] !== "};" || lines[set-2] !== "}" ||
+      lines[set+1] !== "continue" || lines[set+2] !== "}" || lines[set+3] !== "};" ||
+      update?.length !== regs.length || update.includes("_") || update[i] !== regs[i]) return false;
+  let depth = 0;
+  for (const line of lines.slice(7,set-3)) {
+    const binding = /^(?:let|mut) \(([^)]+)\) = /.exec(line)?.[1];
+    if (binding && imageSlot(binding, regs[i]) >= 0) return false;
+    if (/\b(?:break|continue|set)\b/.test(line) || line.match(/\bx\d+\b/g)?.includes(regs[i])) return false;
+    if (line.startsWith("}") && --depth < 0) return false;
+    if (line.endsWith("{")) depth++;
+  }
+  const prior = imageLocal(visible, local.end, source);
+  return !depth && !!prior?.plain && prior.slot &&
+    prior.end - prior.rhs.length === loc.readingStart && prior.end === loc.readingEnd + 1;
+}
+
 // The first producer of a loop register can be its initializer.
 // Conditional bindings can pass a word along in different slots.
 // Always move to an earlier declaration and bound the entire search.
@@ -1566,8 +1603,10 @@ function imageAlias(visible, at, name, source, loc, budget = {left:64, seen:new 
     const body = /^let \(([^)]+)\) = (?:if .+ )?\{$/.exec(lines[2]);
     const words = /^loop -> \((uint256(?:, uint256)*|uint256\*\d+)\) \{$/.exec(lines[1])?.[1];
     if (!init || !body || !names.test(init[1]) || !names.test(body[1]) ||
-        imageArity(init[1]) !== count || imageArity(body[1]) !== count ||
         !(words === "uint256*" + count || words?.split(", ").length === count)) return false;
+    if (imageArity(init[1]) === count-1)
+      return imageLoopWord(visible, local, name, source, loc, lines, init, body);
+    if (imageArity(init[1]) !== count || imageArity(body[1]) !== count) return false;
     for (const line of lines.slice(3)) {
       if (line === "break (" + init[1] + ")") return match(local.end,init[2]);
       if (/^(?:set |x\d+ = |break |continue|\})/.test(line)) return false;
@@ -2139,11 +2178,38 @@ function imageWrite(full, visible, metered, start, first, output, conflict, bind
     expression, pack:store && text.indexOf(write[3])});
 }
 
-function checkImageWrites(updates, body, {rows, regions}, model) {
-  if (!updates) return;
+// The two word results can be returned in either order. Follow the
+// stack arguments of this exit to the exact producers in its helper.
+function checkImageExits(exits, body, rows, model, slots, conflict) {
+  for (const loc of body) {
+    if (loc.role !== "statement") continue;
+    const exit = exits.get(loc.readingStart);
+    if (!exit) continue;
+    const row = rows[loc.step];
+    requireField(row.opcode === exit.opcode && loc.start === exit.start &&
+      loc.end === exit.end && loc.readingEnd === exit.readingEnd &&
+      loc.precision === "direct" && loc.origins.length === 1 &&
+      loc.origins[0].pc === row.pc && loc.origins[0].kind === "operation", conflict);
+    for (const [index, word] of exit.words.entries()) {
+      const step = slots.producer(loc.step, index);
+      const source = model.occurrences.get(step + ".value");
+      requireField(step < loc.step && source?.role === "value" && source.step === step &&
+        source.precision === "direct" && source.origins.length === 1 &&
+        source.origins[0].pc === rows[step].pc && source.origins[0].kind === "operation" &&
+        source.readingStart === word.start && source.readingEnd === word.end, conflict);
+    }
+    exits.delete(loc.readingStart);
+  }
+  requireField(exits.size === 0, conflict);
+}
+
+function checkImageWrites(updates, body, {rows, regions}, model, exits) {
+  if (!updates && !exits) return;
   const conflict = "缓冲区写入、费用与来源位置不一致。";
   const {occurrences} = model;
   const links = sourceSlots(model, ok => requireField(ok, conflict));
+  if (exits) checkImageExits(exits, body, rows, model, links, conflict);
+  if (!updates) return;
   const needed = new Map();
   for (const {expression} of updates.values()) if (expression) needed.set(expression.start, null);
   if (needed.size) for (const loc of body) {
@@ -2196,6 +2262,59 @@ function checkImageWrites(updates, body, {rows, regions}, model) {
   requireField(!left, conflict);
 }
 
+// A helper can return a terminal slice and a different buffer to
+// install. The slice consumes the first three slots. Its charge fixes
+// which of the two words is the offset and which is the size.
+function terminalImage(def, use, line, full, visible, metered) {
+  const names = /^ *let \(([^)]+)\) = $/.exec(line)?.[1];
+  const bound = names && offsetSlots(names, true);
+  if (bound?.length !== 4 || bound.includes("_")) return false;
+  const [payload, a, b, installed] = bound;
+  const indent = /^ */.exec(line)[0];
+  const gap = ";\n" + indent + "buffer = " + installed + ";\n" + indent;
+  const at = use.readingEnd + gap.length, start = use.end + gap.length;
+  const nextLine = (view, pos) => {
+    const end = view.indexOf(10, pos);
+    return decoder.decode(view.subarray(pos, end < 0 ? view.length : end));
+  };
+  const tail = nextLine(visible, at);
+  const exit = /^(?:return|revert) slice_zero_padded\((x\d+), (x\d+), (x\d+)\)$/.exec(tail);
+  if (!exit || exit[1] !== payload || !(exit[2] === a && exit[3] === b || exit[2] === b && exit[3] === a))
+    return false;
+  const text = nextLine(full, start);
+  const fee = "memory(0, " + exit[2] + ", " + exit[3] + ", 0)";
+  const suffix = fee + ") " + tail;
+  const price = metered.charges.get(start + text.length - suffix.length);
+  if (!text.endsWith(suffix) || price?.fee !== fee || price.readingStart !== at) return false;
+
+  // The private byte image used by the slice is a later version of
+  // the returned buffer. Check both names in the actual declaration.
+  const body = visible.subarray(def.body.readingStart, def.body.readingEnd);
+  const end = body.lastIndexOf(10) + 1;
+  const tuple = /^ *\(([^)]+)\)$/.exec(nextLine(body, end))?.[1];
+  const outputs = tuple && offsetSlots(tuple, false);
+  if (outputs?.length !== 4 || new Set(outputs).size !== 4) return false;
+  const base = imageLocal(body, end, outputs[3]);
+  const bytes = imageLocal(body, end, outputs[0]);
+  const consistent = base?.plain && base.slot && base.rhs.startsWith("overlay(") &&
+    bytes?.plain && bytes.slot && bytes.end > base.end &&
+    /^(?:overlay\()+(x\d+), /.exec(bytes.rhs)?.[1] === outputs[3];
+  if (!consistent) return false;
+  const words = [];
+  for (const name of [exit[2], exit[3]]) {
+    const word = imageLocal(body, end, outputs[bound.indexOf(name)]);
+    if (!word?.plain || !word.slot || word.end <= bytes.end) return false;
+    const past = def.body.readingStart + word.end;
+    words.push({start:past - word.rhs.length, end:past - 1});
+  }
+  const exits = metered.imageExits ??= new Map();
+  if (exits.has(at)) return false;
+  const past = start + text.length;
+  exits.set(at, {words, opcode:tail.startsWith("return ") ? 0xf3 : 0xfd,
+    start:past - tail.length, end:past, readingEnd:at + tail.length});
+  return true;
+}
+
 // Images.forward replaces the installation between two calls with a
 // priced byte argument. Check each adjacent pair in the message, never
 // a local with the same number in a different arm or a declaration.
@@ -2220,6 +2339,8 @@ function imageCalls(calls, defs, full, visible, metered, conflict) {
     requireField(!next || next === output, conflict);
     const suffix = output && !next && !write ? gap + "buffer = " + output + ";\n" : ";\n";
     requireField(follows(full, use.end, suffix) && follows(visible, use.readingEnd, suffix), conflict);
+    if (def.header.endsWith(" -> (bytes, uint256, uint256, bytes) {"))
+      requireField(!next && !write && terminalImage(def, use, line, full, visible, metered), conflict);
     if (write) imageWrite(full, visible, metered, use.end + gap.length,
       use.readingEnd + gap.length, output, conflict, line, def);
     if (!image && (!def.buffered || (!next && !write))) continue;
