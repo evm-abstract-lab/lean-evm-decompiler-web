@@ -992,7 +992,7 @@ function castTest(visible, test, name, cast) {
 // A call pays for the load and the comparison. Returning an index also
 // charges for subtraction between them. Step over the parsed tokens so
 // commas inside memory prices do not separate arguments.
-function checkBoundCall(def, use, head, call, full, visible, {charges}, conflict) {
+function checkBoundCall(def, use, head, call, full, visible, {charges}, conflict, functions) {
   const text = decoder.decode(full.subarray(use.start, use.end));
   const args = call.slice(head.length, -1).split(", ");
   const last = def.boundRead === "last";
@@ -1020,7 +1020,7 @@ function checkBoundCall(def, use, head, call, full, visible, {charges}, conflict
   const load = memoryCharge.exec(tails[0]);
   requireField(text.slice(at) === call.slice(head.length) && load &&
     load[2] === "32" && load[3] === "0" &&
-    imageOffset(visible, use.readingStart, args[1], load[1]) && tails.at(-1) === "10", conflict);
+    imageOffset(visible, use.readingStart, args[1], load[1], null, null, functions) && tails.at(-1) === "10", conflict);
   if (!last) return;
   const line = visible.lastIndexOf(10, use.readingStart - 1) + 1;
   const outputs = /^ *let \((x\d+), (x\d+)\) = $/.exec(decoder.decode(visible.subarray(line, use.readingStart)));
@@ -1401,6 +1401,23 @@ function imageCaller(local, functions) {
   if (use) return {def, use};
 }
 
+// The language compresses only runs of three to 128 consecutive locals.
+// Nonconsecutive binders keep their written order. A discard occupies a
+// result slot and cannot supply a value.
+function offsetSlots(names, binding) {
+  const span = /^x(0|[1-9]\d*)\.\.x(0|[1-9]\d*)$/.exec(names);
+  if (span) {
+    const first = Number(span[1]), last = Number(span[2]);
+    const count = last - first + 1;
+    if (!nat(first) || !nat(last) || count < 3 || count > 128) return;
+    return Array.from({length:count}, (_, i) => "x" + (first + i));
+  }
+  const slots = names.split(", ");
+  const used = binding ? slots.filter(s => s !== "_") : slots;
+  if (slots.length < 2 || (binding && new Set(used).size !== used.length)) return;
+  if (used.every(s => /^x(?:0|[1-9]\d*)$/.test(s) && nat(Number(s.slice(1))))) return slots;
+}
+
 function imageOffset(visible, at, arg, fee, binding, def, functions) {
   if (!copyOperand(arg)) return false;
   if (imageDecimal(arg) === fee) return true;
@@ -1413,19 +1430,23 @@ function imageOffset(visible, at, arg, fee, binding, def, functions) {
   const targets = binding && /^ *let \(([^)]+)\) = $/.exec(binding)?.[1];
   const slot = targets ? imageSlot(targets, arg) : -1;
   if (slot >= 0) {
-    // A constant address can be returned alongside the byte image.
-    // Read the matching result slot in this declaration, never a
-    // local bearing the caller's number in an unrelated function.
+    // Cross exactly the recorded call. The declaration and the caller
+    // can use different local numbers and different tuple spellings.
+    const caller = offsetSlots(targets, true);
+    if (!def || caller?.[slot] !== arg) return false;
+    const count = caller.length;
+    const compact = count >= 3 && count <= 128 && def.header.endsWith(" -> (uint256*" + count + ") {");
+    if (!compact) {
+      const result = / -> \(((?:uint256, )+(?:uint256|bytes))\) \{$/.exec(def.header)?.[1]?.split(", ");
+      if (result?.length !== count || result[slot] !== "uint256") return false;
+    }
     const b = def.body;
     const body = visible.subarray(b.readingStart, b.readingEnd);
     const start = body.lastIndexOf(10) + 1;
     const line = decoder.decode(body.subarray(start));
-    const tuple = /^ *\((x\d+(?:, x\d+)+)\)$/.exec(line)?.[1];
-    if (!tuple) return false;
-    const outputs = tuple.split(", ");
-    const result = / -> \(((?:uint256, )+(?:uint256|bytes))\) \{$/.exec(def.header)?.[1]?.split(", ");
-    if (outputs.length !== result?.length || imageArity(targets) !== result.length || result[slot] !== "uint256")
-      return false;
+    const tuple = /^ *\(([^)]+)\)$/.exec(line)?.[1];
+    const outputs = tuple && offsetSlots(tuple, false);
+    if (outputs?.length !== count) return false;
     visible = body;
     at = start + line.indexOf("(");
     arg = outputs[slot];
@@ -2496,7 +2517,7 @@ function functionsIn(formal, full, visible, prefix, metered) {
           call.split(", ").length === def.inputs;
       requireField(valid && call.startsWith(head) &&
         decoder.decode(full.subarray(use.start, use.start + head.length)) === head, conflict);
-      if (def.boundRead) checkBoundCall(def, use, head, call, full, visible, metered, conflict);
+      if (def.boundRead) checkBoundCall(def, use, head, call, full, visible, metered, conflict, index);
       if (def.checked) {
         // The real revert belongs to the caller. The tuple's second
         // result must control it, including for a nested decoder.

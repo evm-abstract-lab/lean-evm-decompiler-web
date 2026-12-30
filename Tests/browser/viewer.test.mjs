@@ -3052,10 +3052,34 @@ test("single-use expressions keep their original checkpoints and exact nested re
     "高级语言正文与正式文本不一致");
 });
 
+async function sharedOffsetPage(t, bytes) {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const api = origin + "/api/artifact", source = "0x" + bytes;
+  const {artifact} = await (await fetch(api, {method: "POST", body: source})).json();
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser);
+  const code = page.locator("#formal-code");
+  const open = async formal => {
+    await page.route(api, route => route.fulfill({json: {
+      analysisMs: 1, artifact: {...artifact, formal}
+    }}), {times: 1});
+    await page.goto(origin + "/decompiler?source=" + source);
+  };
+  const reject = async formal => {
+    await open(formal);
+    await page.locator("#artifact-progress").filter({hasText: "函数声明、调用位置与正文不一致"})
+      .waitFor({timeout: watchdog(2500)});
+    assert.ok(await page.locator("#artifact-result").isHidden());
+  };
+  await open(artifact.formal);
+  await code.waitFor();
+  assert.equal(await code.textContent(), artifact.formal.reading);
+  return {page, code, formal:artifact.formal, reject};
+}
+
 test("shared length checks can charge the literal value of a caller's immutable offset",
     {timeout: watchdog(30000)}, async t => {
-  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
-  const api = origin + "/api/artifact";
   // Reading the initial cursor binds x1 to 128. An intervening write at
   // CALLDATASIZE keeps the contents unknown. Repeat to enable sharing.
   let bytes = "60806040523461000b57fe5b604051";
@@ -3064,9 +3088,7 @@ test("shared length checks can charge the literal value of a caller's immutable 
     const dest = (bytes.length / 2 + 5).toString(16).padStart(4, "0");
     bytes += "61" + dest + "57fe5b";
   }
-  const source = "0x" + bytes + "5000";
-  const {artifact} = await (await fetch(api, {method: "POST", body: source})).json();
-  const {formal} = artifact;
+  const {page, code, formal, reject} = await sharedOffsetPage(t, bytes + "5000");
   const [def] = formal.certificate.functions;
   assert.equal(def.calls.length, 23);
   assert.ok(formal.reading.includes("let x1 = 128;"));
@@ -3074,18 +3096,6 @@ test("shared length checks can charge the literal value of a caller's immutable 
     assert.equal(formal.reading.slice(use.readingStart, use.readingEnd), "f0(buffer, x1)");
     assert.ok(formal.text.slice(use.start, use.end).includes("memory(3, 128, 32, 0)"));
   }
-  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
-  t.after(() => browser.close());
-  const page = await readerPage(browser);
-  const code = page.locator("#formal-code");
-  const open = async projection => {
-    await page.route(api, route => route.fulfill({json: {
-      analysisMs: 1, artifact: {...artifact, formal: projection}
-    }}), {times: 1});
-    await page.goto(origin + "/decompiler?source=" + source);
-  };
-  await open(formal);
-  await code.waitFor();
   for (const mode of ["reading", "text"]) {
     if (mode === "text") await page.locator("#toggle-gas").click();
     const first = def.calls[0];
@@ -3100,10 +3110,53 @@ test("shared length checks can charge the literal value of a caller's immutable 
     {...formal, text: formal.text.replace("let x1 =", "mut x1 ="),
       reading: formal.reading.replace("let x1 =", "mut x1 =")},
   ]) {
-    await open(projection);
-    await page.locator("#artifact-progress").filter({hasText: "函数声明、调用位置与正文不一致"})
-      .waitFor({timeout: watchdog(2500)});
-    assert.ok(await page.locator("#artifact-result").isHidden());
+    await reject(projection);
+  }
+});
+
+test("a folded length offset follows the correct result of a shared tuple",
+    {timeout: watchdog(30000)}, async t => {
+  // Seven entries share three word results. Check the offset in the
+  // second slot after each of six potentially overlapping writes.
+  const address = n => n.toString(16).padStart(4, "0");
+  let bytes = "60806040525f3560e01c";
+  const targets = [];
+  for (let i = 0; i < 7; i++) {
+    bytes += "8063" + (0x10100200 + i).toString(16) + "1461";
+    targets.push(bytes.length);
+    bytes += "000057";
+  }
+  bytes += "fe";
+  for (const pos of targets) {
+    bytes = bytes.slice(0, pos) + address(bytes.length / 2) + bytes.slice(pos + 4);
+    bytes += "5b5060043580600355602002604051816020018101806002555f55";
+    for (let j = 0; j < 6; j++) {
+      bytes += "34365280515f10";
+      bytes += "61" + address(bytes.length / 2 + 5) + "57fe5b";
+    }
+    bytes += "5f5560015560c05ff300";
+  }
+  const {page, code, formal, reject} = await sharedOffsetPage(t, bytes);
+  const [producer, reader] = formal.certificate.functions;
+  assert.equal(producer.calls.length, 7);
+  assert.equal(reader.calls.length, 42);
+  assert.ok(formal.reading.includes("let x2 = 128;"));
+  assert.ok(formal.reading.includes("let (x4, x5, x7) = f0(x2);"));
+  for (const use of reader.calls) {
+    assert.equal(formal.reading.slice(use.readingStart, use.readingEnd), "f1(buffer, x5)");
+    assert.ok(formal.text.slice(use.start, use.end).includes("memory(3, 128, 32, 0)"));
+  }
+  await inspectToken(page, code, "f1", reader.calls.at(-1).readingStart);
+  assert.match(await page.locator("#term-rule").textContent(), /字节偏移 x5 .*长度是否非零/);
+  await page.keyboard.press("Escape");
+  // Every substitution keeps both projections and all offsets aligned.
+  for (const [from, to] of [
+    ["x4, x5, x7", "x5, x4, x7"],
+    ["uint256*3", "uint256*2"],
+    ["(x1..x3)", "(x1..x4)"],
+  ]) {
+    assert.ok(formal.text.includes(from) && formal.reading.includes(from));
+    await reject({...formal, text: formal.text.replace(from, to), reading: formal.reading.replace(from, to)});
   }
 });
 
