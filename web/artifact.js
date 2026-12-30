@@ -339,7 +339,7 @@ function inspectArtifact(a, expected) {
       previous = loc;
     }
     checkImagePrices(model, cert.rows, visible, metered.imageFees);
-    checkImageWrites(metered.updates, body, cert, model.occurrences);
+    checkImageWrites(metered.updates, body, cert, model);
     const replyCalls = model.functions.reduce((n, d) => d.replyBuffer ? n + d.calls.length : n, 0);
     requireField(replySamples === 3 * replyCalls, "资源检查点与证书行不一致。");
   } else {
@@ -1066,9 +1066,11 @@ function imageResult(header, line, conflict) {
     requireField(nat(Number(span[2])) && Number(span[2]) - Number(span[1]) === count - 1, conflict);
     return "x" + span[2];
   }
-  const slots = names.split(", ");
-  requireField(slots.length === count && new Set(slots).size === count &&
-    slots.every(x => /^x(?:0|[1-9]\d*)$/.test(x) && nat(Number(x.slice(1)))), conflict);
+  // A caller may discard unused words. Discards still occupy their
+  // declared slots and cannot replace the byte result at the end.
+  const slots = names.split(", "), named = slots.filter(x => x !== "_");
+  requireField(slots.length === count && slots.at(-1) !== "_" && new Set(named).size === named.length &&
+    named.every(x => /^x(?:0|[1-9]\d*)$/.test(x) && nat(Number(x.slice(1)))), conflict);
   return slots.at(-1);
 }
 
@@ -1111,28 +1113,753 @@ function storedShift(model, rows, last, {count, amount, start, readingStart, wid
   return false;
 }
 
+// A compact binding and an explicit tuple expose the same ordered slots.
+// Do not infer a slot merely because another local has a nearby number.
+function imageSlot(list, name) {
+  const span = /^x(\d+)\.\.x(\d+)$/.exec(list);
+  if (!span) return list.split(", ").indexOf(name);
+  const i = Number(name.slice(1));
+  return i >= Number(span[1]) && i <= Number(span[2]) ? i - Number(span[1]) : -1;
+}
+
+function imageArity(names) {
+  if (!names) return 1;
+  const span = /^x(\d+)\.\.x(\d+)$/.exec(names);
+  return span ? Number(span[2]) - Number(span[1]) + 1 : names.split(", ").length;
+}
+
+// Search earlier declarations in this block and its enclosing blocks.
+// A sibling arm can reuse the very same local numbers. Stop at a new
+// function or a shadowing binding, even if the value is not a literal.
+function imageLocal(visible, at, name) {
+  let end = visible.lastIndexOf(10, at - 1);
+  // Printed indentation is capped; braces still delimit every arm.
+  let closed = 0;
+  for (let left = 65536; left && end > 0; left--) {
+    const first = visible.lastIndexOf(10, end - 1) + 1;
+    let p = first;
+    while (p < end && visible[p] === 32) p++;
+    if (visible[p] === 102 && visible[p+1] === 110 && visible[p+2] === 32) return; // fn
+    const open = visible[end-1] === 123;
+    const inside = open && !closed;
+    if (open && closed) closed--;
+    if (visible[p] === 125) closed++;
+    if (!closed && !inside) {
+      const line = decoder.decode(visible.subarray(p, end));
+      if (line === 'mut buffer = hex"";') return;
+      const declared = /^(let|mut) (?:\(([^)]+)\)|(x\d+)) = (.*)$/.exec(line);
+      if (declared && (declared[3] === name || declared[2] && imageSlot(declared[2], name) >= 0))
+        return {slot:declared[3] === name, plain:declared[1] === "let", rhs:declared[4], names:declared[2], end};
+    }
+    end = first - 1;
+  }
+}
+
+// A local can be the result of an earlier invocation. Require this
+// very use, not just a helper with a matching result signature.
+function imageCaller(local, functions) {
+  if (!local?.plain) return;
+  const id = /^f(\d+)\(.*\);$/.exec(local.rhs)?.[1];
+  if (id === undefined) return;
+  const def = functions[id];
+  const use = def?.calls.find(u => u.readingEnd === local.end-1 && u.readingStart === local.end-local.rhs.length);
+  if (use) return {def, use};
+}
+
+function imageOffset(visible, at, arg, fee, binding, def, functions) {
+  if (!copyOperand(arg)) return false;
+  if (imageDecimal(arg) === fee) return true;
+  if (!/^x\d+$/.test(arg) || !/^\d+$/.test(fee)) return false;
+  if (!def && functions) {
+    const caller = imageLocal(visible, at, arg);
+    def = imageCaller(caller, functions)?.def;
+    if (def && caller.names) binding = "let (" + caller.names + ") = ";
+  }
+  const targets = binding && /^ *let \(([^)]+)\) = $/.exec(binding)?.[1];
+  const slot = targets ? imageSlot(targets, arg) : -1;
+  if (slot >= 0) {
+    // A constant address can be returned alongside the byte image.
+    // Read the matching result slot in this declaration, never a
+    // local bearing the caller's number in an unrelated function.
+    const b = def.body;
+    const body = visible.subarray(b.readingStart, b.readingEnd);
+    const start = body.lastIndexOf(10) + 1;
+    const line = decoder.decode(body.subarray(start));
+    const tuple = /^ *\((x\d+(?:, x\d+)+)\)$/.exec(line)?.[1];
+    if (!tuple) return false;
+    const outputs = tuple.split(", ");
+    const result = / -> \(((?:uint256, )+(?:uint256|bytes))\) \{$/.exec(def.header)?.[1]?.split(", ");
+    if (outputs.length !== result?.length || imageArity(targets) !== result.length || result[slot] !== "uint256")
+      return false;
+    visible = body;
+    at = start + line.indexOf("(");
+    arg = outputs[slot];
+  }
+  const local = imageLocal(visible, at, arg);
+  const value = local?.plain && local.slot && /^(\w+);$/.exec(local.rhs)?.[1];
+  return !!value && !value.startsWith("x") && copyOperand(value) && imageDecimal(value) === fee;
+}
+
+// Only a single binary operation on canonical words can be forwarded.
+// The result still needs its own source location in both projections.
+function imageCalculation(text, copy) {
+  if (!text) return;
+  const infix = /^\((\w+) (\+|-|\*|\/|%|&|\||\^|<<|>>) (\w+)\)$/.exec(text);
+  const evm = /^evm\.(signextend|byte)\((\w+), (x\d+)\)$/.exec(text);
+  const size = !copy && /^\((x\d+) \+ abi\.dynamic_size\((x\d+)\)\)$/.exec(text);
+  if (size && copyOperand(size[1]) && copyOperand(size[2]))
+    return {a:size[1], op:"+", b:size[2], text, dynamic:true};
+  if (!infix && !evm) return;
+  const [,a,op,b] = infix || [text,evm[2],evm[1],evm[3]];
+  if (!copyOperand(a) || !copyOperand(b) || !a.startsWith("x") && !b.startsWith("x")) return;
+  if (copy && op !== "+") return;
+  return {a,op,b,text};
+}
+
+// Constant folding may have replaced a loaded word, or arithmetic on
+// that word, with its literal value. Accept the exact direct occurrence
+// of that producer when the stack expression itself is not closed.
+function imageConstant(model, index, budget, slots, visible) {
+  const n = slots.word(index, budget);
+  if (n !== undefined) return n;
+  const row = model.a.formal.certificate.rows[index];
+  const loc = model.occurrences.get(index + ".value");
+  if (row && [1, 2, 3, 0x51].includes(row.opcode) && loc?.step === index &&
+      loc.role === "value" && loc.precision === "direct" && loc.origins.length === 1 &&
+      loc.origins[0].pc === row.pc && loc.origins[0].kind === "operation" &&
+      loc.readingEnd - loc.readingStart <= 66) {
+    const token = decoder.decode(visible.subarray(loc.readingStart, loc.readingEnd));
+    if (/^\d/.test(token) && copyOperand(token)) return BigInt(token);
+  }
+}
+
+// Resolve a named result of this very declaration back to its caller
+// slot. A different helper may legitimately use the same local name.
+function imageActual(model, index, expr) {
+  const loc = model.occurrences.get(index + ".value");
+  if (!loc || loc.step !== index || loc.role !== "value" || loc.precision !== "direct") return;
+  const {visible, def, binding} = expr;
+  const start = visible.lastIndexOf(10, loc.readingStart - 1) + 1;
+  const name = /^ *let (x\d+) = $/.exec(decoder.decode(visible.subarray(start, loc.readingStart)))?.[1];
+  if (!name) return;
+  if (loc.readingStart >= model.functions.at(-1).body.readingEnd) return name;
+  if (loc.readingStart < def.body.readingStart || loc.readingEnd > def.body.readingEnd) return;
+  const end = def.body.readingEnd;
+  const tuple = decoder.decode(visible.subarray(visible.lastIndexOf(10, end - 1) + 1, end));
+  const result = /^ *\((x\d+(?:, x\d+)+)\)$/.exec(tuple)?.[1];
+  const caller = /^ *let \(([^)]+)\) = $/.exec(binding)?.[1];
+  if (!result || !caller) return;
+  const at = result.split(", ").indexOf(name);
+  if (at < 0) return;
+  const range = /^x(\d+)\.\.x\d+$/.exec(caller);
+  return range ? "x" + (Number(range[1]) + at) : caller.split(", ")[at];
+}
+
+// A branch may return a single word or a tuple. Ignore separators
+// inside the other slots' subexpressions.
+function imageProjection(line, count, slot) {
+  if (count === 1) return line;
+  const span = /^\(x(\d+)\.\.x(\d+)\)$/.exec(line);
+  if (span) return Number(span[2]) - Number(span[1]) + 1 === count ? "x" + (Number(span[1])+slot) : undefined;
+  if (!line.startsWith("(") || !line.endsWith(")") || line.includes('"')) return;
+  let depth = 0, index = 0, from = 1, hit;
+  for (let i = 1; i < line.length; i++) {
+    if (!depth && (i === line.length-1 || line.startsWith(", ", i))) {
+      if (index++ === slot) hit = line.slice(from, i);
+      from = i+2;
+    } else if (line[i] === "(") depth++;
+    else if (line[i] === ")" && --depth < 0) return;
+  }
+  if (!depth && index === count) return hit;
+}
+
+// The first producer of a loop register can be its initializer.
+// Conditional bindings can pass a word along in different slots.
+// Always move to an earlier declaration and bound the entire search.
+function imageAlias(visible, at, name, source, loc, budget = {left:64, seen:new Set()}) {
+  if (budget.left-- <= 0) return false;
+  const local = imageLocal(visible, at, name);
+  if (!local) return false;
+  const key = local.end + "/" + name;
+  if (budget.seen.has(key)) return false;
+  budget.seen.add(key);
+  if (budget.functions) {
+    const call = imageCaller(local, budget.functions);
+    if (call) return imageReturned(visible, local, name, call, loc);
+  }
+  const slot = local.slot ? 0 : imageSlot(local.names, name);
+  const count = imageArity(local.names);
+  const match = (first, line) => {
+    const value = imageProjection(line, count, slot);
+    return value === source || /^x\d+$/.test(value) && imageAlias(visible, first, value, source, loc, budget);
+  };
+  if (local.rhs.endsWith(";")) return match(local.end, local.rhs.slice(0,-1));
+  // A zero-iteration edge reaches the initial tuple through break.
+  if (local.rhs === "{" && !local.slot) {
+    const bytes = visible.subarray(local.end+1, Math.min(at,local.end+8192));
+    const lines = decoder.decode(bytes).split("\n",64).map(s => s.trim());
+    const names = /^(?:x\d+\.\.x\d+|x\d+(?:, x\d+)+)$/;
+    const init = /^mut \(([^)]+)\) = (\(.+\));$/.exec(lines[0]);
+    const body = /^let \(([^)]+)\) = (?:if .+ )?\{$/.exec(lines[2]);
+    const words = /^loop -> \((uint256(?:, uint256)*|uint256\*\d+)\) \{$/.exec(lines[1])?.[1];
+    if (!init || !body || !names.test(init[1]) || !names.test(body[1]) ||
+        imageArity(init[1]) !== count || imageArity(body[1]) !== count ||
+        !(words === "uint256*" + count || words?.split(", ").length === count)) return false;
+    for (const line of lines.slice(3)) {
+      if (line === "break (" + init[1] + ")") return match(local.end,init[2]);
+      if (/^(?:set |x\d+ = |break |continue|\})/.test(line)) return false;
+    }
+    return false;
+  }
+  if (!local.rhs.endsWith("{")) return false;
+  // A nested conditional can itself be the result of an arm.
+  // A statement ending in "};" discards its result. Its tuple cannot
+  // provide any of the enclosing binding's result slots.
+  const scopes = [{open:local.end, arm:local.end, tail:true}];
+  for (let i = local.end+1; i < at;) {
+    const end = visible.indexOf(10, i);
+    if (end < i || end > at) return false;
+    let first = i;
+    while (first < end && visible[first] === 32) first++;
+    const scope = scopes.at(-1);
+    if (visible[first] === 125) {
+      const line = decoder.decode(visible.subarray(first, end));
+      if (line.startsWith("} else ")) scope.arm = end;
+      else {
+        if (scopes.length === 1) return false;
+        scopes.pop();
+        if (scope.found && line === "}") {
+          if (scopes.length === 1) return true;
+          scopes.at(-1).found = true;
+        }
+      }
+    } else if (visible[end-1] === 123) {
+      const branch = decoder.decode(visible.subarray(first, end)).startsWith("if ");
+      scopes.push({open:end, arm:end, tail:scope.tail && branch});
+    } else if (scope.tail && (visible[first] === 40 || visible[first] === 120 ||
+        visible[first] >= 48 && visible[first] <= 57 || local.slot && loc.readingStart === first &&
+        loc.readingEnd === end && budget.terminal?.()) &&
+        scopes.every(s => loc.readingStart < s.open || loc.readingStart > s.arm && loc.readingEnd <= end) &&
+        match(first, decoder.decode(visible.subarray(first, end)))) {
+      if (scopes.length === 1) return true;
+      scope.found = true;
+    }
+    i = end+1;
+  }
+  return false;
+}
+
+// This nested word is the nine-instruction round-up and length prefix.
+// Check the exact two ranges and every operation in order.
+function imageDynamic(model, i, expression) {
+  const loc = model.occurrences.get(i + ".value");
+  const width = ("abi.dynamic_size(" + expression.b + ")").length;
+  const end = expression.start + expression.text.length - 1;
+  const readingEnd = expression.readingStart + expression.text.length - 1;
+  if (i < 8 || loc?.step !== i || loc.role !== "value" || loc.precision !== "direct" ||
+      loc.start !== end-width || loc.end !== end || loc.readingStart !== readingEnd-width ||
+      loc.readingEnd !== readingEnd || loc.origins.length !== 9) return false;
+  const rows = model.a.formal.certificate.rows;
+  const bytes = ["0x601f","0x01","0x6020","0x80","0x91","0x04","0x02","0x6020","0x01"];
+  return bytes.every((code,k) => {
+    const row = rows[i-8+k], origin = loc.origins[(k+1)%9];
+    return model.sites[model.pcIndex.get(row.pc)].bytes === code && row.gas === model.hir[row.pc].baseGas &&
+      origin.kind === "operation" && origin.pc === row.pc && (!k || rows[i-9+k].pc + rows[i-9+k].width === row.pc);
+  });
+}
+
+// On a shared branch the stack begins in the region's register bank.
+// A two-element transfer appends one word after the preserved prefix.
+// Locate the same incoming height on every edge and count down from it.
+function imageRegister(model, region, slot, name, local, visible) {
+  const regions = model.a.formal.certificate.regions;
+  const width = !local.plain && /^x0\.\.x(\d+)$/.exec(local.names)?.[1];
+  const height = Number(name.slice(1)) + slot;
+  if (!width || height > Number(width) || height > 1024 || name === "x0" ||
+      !Array.isArray(region.jumps) || !region.jumps.length) return false;
+  let exact = false;
+  const tag = String(region.tag);
+  return region.jumps.every(j => {
+    const from = regions.find(r => r?.body && r.body.readingStart <= j?.readingStart && r.body.readingEnd >= j.readingEnd);
+    const text = decoder.decode(visible.subarray(j.readingStart, j.readingEnd));
+    if (from) {
+      // A tag-only transfer preserves every incoming word.
+      exact = true;
+      return text === tag ? from.preserved === height :
+        from.preserved === height-1 && imageProjection(text, 2, 0) === tag;
+    }
+    // The initial edge can fill the whole bank, with zero padding.
+    // It must agree with a transfer that fixed the height exactly.
+    if (j.readingEnd > regions[0].body.readingStart || !text.startsWith("(") || !text.endsWith(")")) return false;
+    const args = text.slice(1,-1).split(", ");
+    return args.length === Number(width)+1 && args[0] === tag && args.every(copyOperand) &&
+      args.slice(height+1).every(x => x === "0");
+  }) && exact;
+}
+
+// An internal return may precede the loop on the other arm of
+// the same conditional. At the loop back edge, resume that return
+// only if its target is the instruction after the original call.
+function imageLoopReturn(model, slots, step, budget) {
+  const rows = model.a.formal.certificate.rows;
+  let loop = false;
+  for (let i = step-2; i > 0 && i >= step-8192 && budget.left-- > 0; i--) {
+    if (rows[i].pc === rows[step].pc) return null;
+    if (!loop && slots.pushedEdge(step-1, rows[i])) loop = true;
+    if (!loop || rows[i].opcode !== 0x56) continue;
+    const branch = slots.otherSuccessor(i+1);
+    if (branch === null || rows[branch].opcode !== 0x57) continue;
+    const src = slots.producer(i, 0, budget);
+    if (src === undefined || !pushes(model.sites[model.pcIndex.get(rows[src].pc)], rows[step].pc)) continue;
+    for (let j = src+1; j < branch && j <= src+16; j++) {
+      if (rows[j-1].pc + rows[j-1].width !== rows[j].pc) break;
+      if (rows[j].opcode === 0x56 && rows[j].pc+1 === rows[step].pc &&
+          slots.pushedEdge(j, rows[j+1])) return i;
+      if (rows[j].opcode === 0x56 || rows[j].opcode === 0x57) break;
+    }
+  }
+  return null;
+}
+
+// The first arm of a conditional can jump to a return site, followed
+// in the certificate by the second arm at the original fallthrough.
+// Recover that edge only after proving the other return's actual target.
+function imagePrevious(model, slots, step, budget) {
+  const i = slots.predecessor(step, budget);
+  const rows = model.a.formal.certificate.rows;
+  if (i !== null || rows[step].opcode !== 0x5b || budget.left <= 0) return i;
+  // A target can also be moved by SWAP and POP before its JUMPI.
+  // Follow only the straight-line fallthrough ending at this exit.
+  if ([0xfd,0xfe].includes(rows[step-1].opcode)) {
+    for (let j = step-2; j > 0 && j >= step-192 && budget.left-- > 0; j--) {
+      const row = rows[j];
+      if (row.pc+row.width !== rows[j+1].pc || [0,0x56,0xf3,0xfd,0xfe,0xff].includes(row.opcode)) break;
+      if (row.opcode === 0x57) {
+        const target = slots.word(slots.producer(j,0,budget),budget);
+        return target === BigInt(rows[step].pc) ? j : null;
+      }
+    }
+    return null;
+  }
+  if (rows[step-1].opcode !== 0x56 || (budget.nested ?? 0) >= 8) return null;
+  budget.nested = (budget.nested ?? 0) + 1;
+  const origin = slots.producer(step-1, 0, budget, (j,b) => imagePrevious(model,slots,j,b));
+  budget.nested--;
+  const pc = slots.word(origin,budget);
+  if (pc === BigInt(rows[step].pc)) return step-1;
+  if (pc === undefined || model.sites[model.pcIndex.get(Number(pc))]?.bytes !== "0x5b") return null;
+  for (let j = step-2; j > 0 && j >= step-32; j--) {
+    const row = rows[j];
+    if (row.opcode === 0x57 && row.pc+1 === rows[step].pc && slots.pushedEdge(j,rows[j+1])) return j;
+    if (row.pc+row.width !== rows[j+1].pc || row.opcode === 0x56) break;
+  }
+  return imageLoopReturn(model, slots, step, budget);
+}
+
+// Cross a helper boundary at the exact result slot. Values can be
+// named in the declaration or returned directly by one of its arms.
+function imageReturned(visible, local, arg, caller, source, literal) {
+  const {def, use} = caller;
+  const b = def.body;
+  const slot = local.slot ? 0 : imageSlot(local.names, arg);
+  const count = imageArity(local.names);
+  let token = literal;
+  const body = decoder.decode(visible.subarray(b.readingStart,b.readingEnd));
+  const lines = body.split("\n").map(line => line.trim());
+  if (!token) {
+    if (!source || source.precision !== "direct" || source.readingEnd - source.readingStart > 4096) return false;
+    const text = decoder.decode(visible.subarray(source.readingStart,source.readingEnd));
+    if (source.readingStart >= b.readingStart && source.readingEnd <= b.readingEnd) {
+      const start = visible.lastIndexOf(10,source.readingStart-1)+1;
+      token = /^ *let (x\d+) = $/.exec(decoder.decode(visible.subarray(start,source.readingStart)))?.[1] || text;
+    } else if (source.readingStart >= use.readingStart && source.readingEnd <= use.readingEnd && /^x\d+$/.test(text)) {
+      const prefix = decoder.decode(visible.subarray(use.readingStart, source.readingStart));
+      token = "x" + (prefix.split(", ").length - 1);
+    } else return false;
+  }
+  for (const [i,line] of lines.entries()) {
+    if (i+1 < lines.length && !lines[i+1].startsWith("}")) continue;
+    const out = imageProjection(line,count,slot);
+    if (out === token || /^x\d+$/.test(out) && lines.includes("let " + out + " = " + token + ";")) return true;
+  }
+  return false;
+}
+
+// Forwarding can hide the MLOAD of a just-stored helper result.
+// Require both paid checkpoints, the same physical address, and an
+// uninterrupted stack-only interval before following the stored word.
+function imageReload(model, expression, caller, read, slots, budget) {
+  const rows = model.a.formal.certificate.rows;
+  const owner = model.occurrences.get(read + ".resource");
+  // The paid overlay may be in the declaration or at the call site.
+  const b = caller?.def.body;
+  if (!owner || !((b && owner.start >= b.start && owner.end <= b.end) ||
+      owner.readingStart <= expression.readingStart && expression.readingStart < owner.readingEnd)) return;
+  const {full} = expression;
+  const price = decoder.decode(full.subarray(owner.start, owner.end));
+  const address = /^memory\(3, (\d+), 32, 0\)$/.exec(price)?.[1];
+  if (!address || address.length > 78) return;
+  const at = i => slots.word(slots.producer(i, 0, budget), budget) === BigInt(address);
+  if (!at(read)) return;
+  for (let j = read; j >= 0 && j >= read-64; j--) {
+    const row = rows[j], paid = model.occurrences.get(j + ".resource");
+    if (paid?.step !== j || paid.role !== "resource" || paid.precision !== "direct" ||
+        paid.readingStart !== owner.readingStart || paid.readingEnd !== owner.readingEnd) return;
+    if (j === read) continue;
+    if (row.pc + row.width !== rows[j+1].pc) return;
+    if (row.opcode === 0x52) {
+      if (decoder.decode(full.subarray(paid.start, paid.end)) === price && at(j))
+        return slots.producer(j, 1, budget);
+      return;
+    }
+    if (row.opcode !== 0x50 && (row.opcode < 0x5f || row.opcode > 0x9f)) return;
+  }
+}
+
+// A join can carry several identical folded literals. Bind the printed
+// result to the slot on entry to the continuation, even in that case.
+function imageJoinedSlot(model, expression, local, name, trace) {
+  if (!local.plain || !local.rhs.startsWith("if ")) return false;
+  const {visible} = expression;
+  let p = local.end+1, depth = 1;
+  while (p < expression.readingStart && depth) {
+    const end = visible.indexOf(10,p);
+    if (end < p) return false;
+    while (p < end && visible[p] === 32) p++;
+    if (visible[p] === 125) depth--;
+    if (visible[end-1] === 123) depth++;
+    p = end+1;
+  }
+  if (depth || visible[p-2] !== 59) return false;
+  const end = visible.indexOf(10,p);
+  const target = local.slot ? 0 : imageSlot(local.names,name);
+  let hit = false;
+  trace((step, slot) => {
+    if (model.a.formal.certificate.rows[step].opcode !== 0x5b) return true;
+    const paid = model.occurrences.get(step + ".resource");
+    if (!paid || paid.readingStart < p || paid.readingStart >= end) return true;
+    hit = paid.step === step && paid.role === "resource" && paid.precision === "direct" && slot === target;
+    return false;
+  });
+  return hit;
+}
+
+// If folding removed the value link, prove a closed value or cross
+// one checked identity into the exact declaration that supplied it.
+function imageFolded(model, expression, loc, k, arg, local, i, slots, budget, prior) {
+  const {visible,readingStart} = expression;
+  const rows = model.a.formal.certificate.rows;
+  const from = (j,n) => slots.producer(j,n,budget,prior);
+  const number = j => slots.word(j,budget);
+  const input = (j,n) => number(from(j,n));
+  const word = n => n < 65536n ? String(n) : "0x" + n.toString(16);
+  const value = j => {
+    const source = model.occurrences.get(j + ".value");
+    if (source && source.step === j && source.role === "value" && source.precision === "direct" &&
+        source.origins[0]?.pc === rows[j].pc && source.origins[0].kind === "operation") return source;
+  };
+  const paid = j => {
+    const p = model.occurrences.get(j + ".resource");
+    return p && p.step === j && p.role === "resource" && p.precision === "direct" &&
+      p.origins[0]?.kind === "gas-checkpoint" && p.origins[0].pc === rows[j].pc &&
+      rows[j].gas === model.hir[rows[j].pc].baseGas;
+  };
+  const text = m => decoder.decode(visible.subarray(m.readingStart,m.readingEnd));
+  const join = () => imageJoinedSlot(model, expression, local, arg,
+    visit => slots.producer(loc.step,k,budget,(step,b,n) => visit(step,n) ? prior(step,b,n) : null));
+  const direct = value(i);
+  if (direct) return matches(i,text(direct),direct.readingStart);
+  if (!paid(i)) return false;
+  const owner = model.occurrences.get(i + ".resource");
+  const n = number(i);
+  if (n !== undefined) {
+    if (!join()) return false;
+    const token = word(n);
+    if (owner.readingStart === local.end-local.rhs.length) {
+      // The price covers the selection itself, so the constant must
+      // be present at this very position in both returned tuples.
+      const lines = text(owner).split("\n").map(s => s.trim());
+      const split = lines.indexOf("} else {");
+      const at = local.slot ? 0 : imageSlot(local.names,arg);
+      const count = imageArity(local.names);
+      return lines[0] === local.rhs && lines.at(-1) === "}" && split > 1 &&
+        [lines[split-1],lines.at(-2)].every(line => imageProjection(line,count,at) === token);
+    }
+    return imageAlias(visible,readingStart,arg,token,{readingStart:-1});
+  }
+
+  function identity(j) {
+    const op = rows[j]?.opcode;
+    if (![1,2,4,0x1b,0x1c].includes(op) || !paid(j)) return;
+    if (op === 4) return input(j,1) === 1n ? from(j,0) : undefined;
+    if (op === 0x1b || op === 0x1c) return input(j,0) === 0n ? from(j,1) : undefined;
+    for (const slot of [0,1]) if (input(j,slot) === (op === 1 ? 0n : 1n)) return from(j,1-slot);
+  }
+
+  // Check the constants and the names in the small source expression.
+  function matches(j, term, at, depth = 0) {
+    if (j === undefined || depth > 6) return false;
+    if (/^\d/.test(term) && copyOperand(term)) return number(j) === BigInt(term);
+    if (/^x\d+$/.test(term)) {
+      const decl = imageLocal(visible,at,term);
+      if (!decl) return false;
+      if (!value(j)) j = identity(j);
+      if (j === undefined) return false;
+      const m = value(j);
+      if (!m) return false;
+      const call = imageCaller(decl, model.functions);
+      return call ? imageReturned(visible,decl,term,call,m) :
+        text(m) === term || imageActual(model,j,expression) === term && decl.end === m.readingEnd+1;
+    }
+    const m = value(j);
+    if (!m || text(m) !== term) return false;
+    const check = (k,s) => matches(from(j,k),s,m.readingStart,depth+1);
+    const op = rows[j].opcode;
+    const head = /^abi\.head\((0|[1-9]\d*)\)$/.exec(term);
+    if (head) return op === 0x35 && input(j,0) === 4n + 32n*BigInt(head[1]);
+    const load = /^unpack_bytes<uint256>\(slice_zero_padded\(buffer, (x\d+|\(.+\)), 32\)\)$/.exec(term);
+    if (load) return op === 0x51 && check(0,load[1]);
+    const storage = /^evm\.sload\((.+)\)$/.exec(term);
+    if (storage) return op === 0x54 && check(0,storage[1]);
+    if (!term.startsWith("(") || !term.endsWith(")")) return false;
+    let d = 0;
+    for (let t = 1; t < term.length-1; t++) {
+      if (term[t] === "(") d++;
+      else if (term[t] === ")" && --d < 0) return false;
+      if (!d && term[t] === " ") return ({"+":1,"*":2,"%":6})[term[t+1]] === op && term[t+2] === " " &&
+        check(0,term.slice(1,t)) && check(1,term.slice(t+3,-1));
+    }
+    return false;
+  }
+
+  const masked = rows[i].opcode === 0x16;
+  const left = masked && number(from(i,0)) !== undefined;
+  const j = masked ? from(i,left ? 1 : 0) : identity(i);
+  if (j === undefined) return false;
+  const source = value(j), name = imageActual(model,j,expression);
+  if (!source || !name || source.readingEnd-source.readingStart > 512 ||
+      !matches(j,text(source),source.readingStart)) return false;
+  if (name === arg ? local.end !== source.readingEnd+1 : !imageAlias(visible,readingStart,arg,name,source)) return false;
+  // Keep the caller's result, even if a particular arm or the
+  // first pass through a loop happens to return an earlier local.
+  if (visible[owner.readingStart] === 123 &&
+      (local.rhs !== "{" || owner.readingStart !== local.end-1)) return false;
+  if (rows[i].opcode === 2) {
+    // Multiplication by one survives in the overflow check. Its
+    // quotient uses the merged name for both operands.
+    for (let r = i+1; r < loc.step && r <= i+32; r++) {
+      if (rows[r].opcode !== 4) continue;
+      const v = value(r);
+      return !!v && owner.readingStart <= v.readingStart && v.readingEnd <= owner.readingEnd &&
+        text(v) === "(" + arg + " / " + arg + ")" && from(r,0) === i && from(r,1) === j;
+    }
+    return false;
+  }
+  if (!masked) return true;
+
+  // For a low-bit mask, either a remainder proves the whole range
+  // or a checked unsigned comparison rejects the high values.
+  const maskSlot = from(i,left ? 0 : 1);
+  const mask = number(maskSlot);
+  if (!mask || (mask & (mask+1n)) !== 0n) return false;
+  const mod = /^\((\d+) \+ \(x\d+ % (\d+)\)\)$/.exec(text(source));
+  if (mod) return BigInt(mod[1]) + BigInt(mod[2]) <= mask+1n;
+  const branch = slots.otherSuccessor(i);
+  // A decoder can reject every word that changes under the mask,
+  // then return the checked pair in one of two orders. Keep the
+  // selected arm and both physical checks, even for a shared decoder.
+  if (branch === null && rows[j].opcode === 0x51 && local.plain &&
+      local.rhs.startsWith("if ") && imageArity(local.names) === 2) {
+    const slot = imageSlot(local.names, arg);
+    if (owner.readingStart <= local.end || owner.readingStart-local.end > 512) return false;
+    const pair = decoder.decode(visible.subarray(local.end+1, owner.readingStart)).split("\n").map(s => s.trim());
+    const order = /^\((x\d+), (x\d+)\)$/.exec(pair[0]);
+    if (pair.length !== 5 || !order || order[1] === order[2] || pair[1] !== "} else {" || pair[3] !== "};" ||
+        pair[2] !== "(" + order[2] + ", " + order[1] + ")") return false;
+    // The tuple itself owns a charge at the transfer. Follow only
+    // the predecessor that delivered this slot to the continuation.
+    let entry, arm;
+    const selected = slots.producer(i, left ? 1 : 0, budget, (step,b,n) => {
+      const p = prior(step, b, n);
+      if (p !== null && n === slot && rows[step].opcode === 0x5b && paid(p)) {
+        const r = model.occurrences.get(p + ".resource");
+        if (local.end < r.readingStart && r.readingEnd <= owner.readingStart &&
+            model.occurrences.get(step + ".resource")?.readingStart === owner.readingStart) {
+          entry = step;
+          arm = text(r);
+        }
+      }
+      return p;
+    });
+    if (selected !== j || entry === undefined || arm !== pair[0] && arm !== pair[2]) return false;
+    const width = (mask+1n).toString(2).length-1;
+    // Recheck the two inputs at the join. The nearest conditional
+    // on each backward path must have tested that very load.
+    return [0,1].every(n => {
+      let guard, pass;
+      const src = slots.producer(entry, n, budget, (step,b,d) => {
+        const p = prior(step, b, d);
+        if (p !== null && rows[p].opcode === 0x57) {
+          guard = p;
+          pass = step;
+        }
+        return p;
+      });
+      const printed = imageProjection(arm, 2, n);
+      if (src === undefined || rows[src].opcode !== 0x51 || n === slot && src !== j ||
+          imageActual(model, src, expression) !== printed || guard === undefined || guard <= src ||
+          guard-src > 24 || pass-guard > 24 || rows[guard].gas !== 10 ||
+          !slots.pushedEdge(guard, rows[pass]) || rows[pass-1].opcode !== 0xfd) return false;
+      const read = value(src);
+      if (!read || !matches(src, text(read), read.readingStart) ||
+          imageLocal(visible, local.end, printed)?.end !== read.readingEnd+1) return false;
+      for (let t = guard; t < pass-1; t++) {
+        if (rows[t].pc + rows[t].width !== rows[t+1].pc ||
+            t !== guard && (rows[t].opcode < 0x5f || rows[t].opcode > 0x9f)) return false;
+      }
+      const test = model.occurrences.get(guard + ".statement");
+      const cast = "cast<uint" + width + ">(" + printed + ")";
+      if (test?.step !== guard || test.role !== "statement" || test.precision !== "direct" ||
+          test.origins[0]?.pc !== rows[guard].pc || test.origins[0].kind !== "operation" ||
+          text(test) !== "(" + printed + " == " + cast + ")") return false;
+      const eq = from(guard, 1);
+      if (rows[eq]?.opcode !== 0x14 || !paid(eq)) return false;
+      const a = from(eq, 0), c = from(eq, 1);
+      const and = a === src ? c : c === src ? a : undefined;
+      if (rows[and]?.opcode !== 0x16 || !paid(and)) return false;
+      const field = value(and);
+      return !!field && text(field) === cast && field.readingEnd === test.readingEnd-1 &&
+        field.end === test.end-1 &&
+        [0,1].some(t => from(and, t) === src && input(and, 1-t) === mask);
+    });
+  }
+  if (branch === null || rows[branch].opcode !== 0x57 || rows[branch].pc+1 !== rows[i].pc ||
+      !slots.pushedEdge(branch,rows[branch+1]) || rows[i-1].opcode !== 0xfd || !join()) return false;
+  const test = model.occurrences.get(branch + ".statement");
+  const gt = from(branch,1);
+  return test?.role === "statement" && test.step === branch && test.precision === "direct" &&
+    test.origins[0]?.pc === rows[branch].pc && test.origins[0].kind === "operation" &&
+    text(test) === "(" + name + " > " + word(mask) + ")" && rows[gt]?.opcode === 0x11 &&
+    from(gt,0) === j && from(gt,1) === maskSlot;
+}
+
+function imageInput(model, expression, loc, k, arg, slots, budget) {
+  const {visible,readingStart} = expression;
+  const local = imageLocal(visible,readingStart,arg);
+  if (!local) return false;
+  const cert = model.a.formal.certificate;
+  const region = !local.plain && Array.isArray(cert.regions) &&
+    cert.regions.find(r => r?.body && r.body.start <= loc.start && loc.end <= r.body.end);
+  let register;
+  const from = (step,b,slot) => {
+    if (step === region?.step) {
+      register = slot;
+      return null;
+    }
+    return imagePrevious(model, slots, step, b);
+  };
+  let i = slots.producer(loc.step,k,budget,from);
+  if (expression.dynamic && k === 1) {
+    if (i === undefined || !imageDynamic(model, i, expression)) return false;
+    i = slots.producer(i-8,0,budget,from);
+  }
+  if (register !== undefined) return imageRegister(model,region,register,arg,local,visible);
+  if (i === undefined) return false;
+  const caller = imageCaller(local,model.functions);
+  if (cert.rows[i].opcode === 0x51 && !model.occurrences.get(i + ".value")) {
+    i = imageReload(model, expression, caller, i, slots, budget);
+    if (i === undefined) return false;
+  }
+  const op = cert.rows[i].opcode;
+  const source = model.occurrences.get(i + ".value");
+  if (op >= 0x5f && op <= 0x7f) {
+    // A literal can populate one slot of an actual branch result.
+    // Never accept an arbitrary in-scope name in place of a PUSH.
+    const n = slots.word(i,budget);
+    if (n === undefined) return false;
+    const token = n < 65536n ? String(n) : "0x" + n.toString(16);
+    if (caller) return imageReturned(visible, local, arg, caller, source, token);
+    return (local.rhs.endsWith("{") || !local.slot && !local.plain && local.rhs.startsWith("(")) &&
+      imageAlias(visible, readingStart, arg, token, source ?? {readingStart:-1});
+  }
+  const actual = imageActual(model,i,expression);
+  if (actual) return actual === arg || imageAlias(visible,readingStart,arg,actual,source);
+  const token = source?.precision === "direct" && source.readingEnd - source.readingStart <= 4096 &&
+    decoder.decode(visible.subarray(source.readingStart,source.readingEnd));
+  if (token === arg && source.origins[0]?.pc === cert.rows[i].pc && source.origins[0].kind === "operation") return true;
+  if (caller) return imageReturned(visible, local, arg, caller, source);
+  const derived = () => imageFolded(model, expression, loc, k, arg, local, i, slots, budget, from);
+  if (source) return token && imageAlias(visible, readingStart, arg, token, source,
+    {left:64, seen:new Set(), functions:model.functions, terminal:derived});
+  return derived();
+}
+
+function imageCalculationAt(model, loc, expression, end, slots) {
+  if (!loc || loc.step >= end || loc.precision !== "direct" || loc.origins.length !== 1 ||
+      loc.start !== expression.start || loc.end !== loc.start + expression.text.length ||
+      loc.readingStart !== expression.readingStart || loc.readingEnd !== loc.readingStart + expression.text.length ||
+      model.occurrences.get(loc.step + ".value") !== loc) return false;
+  const row = model.a.formal.certificate.rows[loc.step];
+  const {a,op,b} = expression;
+  const opcode = {"+":1,"*":2,"-":3,"/":4,"%":6,signextend:11,byte:26,"&":22,"|":23,"^":24,"<<":27,">>":28}[op];
+  const gas = [2,4,6,11].includes(row.opcode) ? 5 : 3;
+  if (row.width !== 1 || row.gas !== gas || gas !== model.hir[row.pc].baseGas ||
+      loc.origins[0].pc !== row.pc || loc.origins[0].kind !== "operation" ||
+      loc.origins[0].start !== row.pc || loc.origins[0].end !== row.pc + 1) return false;
+  // A negative addend may be displayed as subtraction. Dividing by
+  // an exact power of two may be displayed as a logical right shift.
+  const negated = op === "-" && row.opcode === 1;
+  const divided = op === ">>" && row.opcode === 4;
+  if (row.opcode !== opcode && !negated && !divided) return false;
+  if ((negated || divided) && b.startsWith("x")) return false;
+  const pair = swap => [a,b].every((arg,k) => {
+    const fuel = {left:65536};
+    const slot = swap ? 1-k : k;
+    if (arg.startsWith("x")) return imageInput(model, expression, loc, slot, arg, slots, fuel);
+    const i = slots.producer(loc.step,slot,fuel);
+    const raw = imageConstant(model, i, fuel, slots, expression.visible);
+    if (raw === undefined) return false;
+    const n = BigInt(arg);
+    if (k === 1 && negated) return raw === BigInt.asUintN(256, -n);
+    if (k === 1 && divided) return n < 256n && raw === (1n << n);
+    return raw === n;
+  });
+  // ADD can place the encoded negative constant on either side.
+  return pair(row.opcode === 0x1b || row.opcode === 0x1c) || (negated && pair(true));
+}
+
 // An overlay can consume the last byte result in place of an immediate
 // install. Its final price belongs to the write itself. MCOPY still
 // reads buffer, so it must retain the separate installation.
-function imageWrite(full, visible, metered, start, first, output, conflict, binding) {
+function imageWrite(full, visible, metered, start, first, output, conflict, binding, def) {
   const last = visible.indexOf(10, first) - 1;
   requireField(last > first && visible[last] === 59, conflict);
   const text = decoder.decode(visible.subarray(first, last));
   const write = /^buffer = overlay\((x\d+), (\w+), (.+)\)$/.exec(text);
   requireField(write && write[1] === output && copyOperand(write[2]), conflict);
-  const copy = /^slice_zero_padded\(evm\.calldata\(\), (\w+), (\w+)\)$/.exec(write[3]);
+  const copy = /^slice_zero_padded\(evm\.calldata\(\), (\w+|\(\w+ \+ \w+\)), (\w+)\)$/.exec(write[3]);
   const store = /^pack_bytes<uint(8|256)>\((.+)\)$/.exec(write[3]);
   const shift = store?.[1] === "256" && /^evm\.sar\((0x[\da-f]+|\d+), (x\d+)\)$/.exec(store[2]);
   // StoreBytes.encode may compact constants as a complement or shift.
   const value = store && /^(?:evm\.not\((\w+)\)|\((\w+) << (0|[1-9]\d{0,2})\))$/.exec(store[2]);
-  requireField(copy ? copyOperand(copy[1]) && copyOperand(copy[2]) :
-    store && (shift || copyOperand(store[2]) || (value && copyOperand(value[1] ?? value[2]) &&
+  const expression = !value && imageCalculation(copy?.[1] || store?.[2], !!copy);
+  requireField(copy ? (copyOperand(copy[1]) || expression) && copyOperand(copy[2]) :
+    store && (shift || expression || copyOperand(store[2]) || (value && copyOperand(value[1] ?? value[2]) &&
       (value[3] === undefined || Number(value[3]) < 256))), conflict);
   requireField(imageWords(write[2] + ", " + write[3], output), conflict);
   const opcode = copy ? 0x37 : store[1] === "8" ? 0x53 : 0x52;
   const size = copy ? imageDecimal(copy[2]) : opcode === 0x53 ? "1" : "32";
-  const fee = "memory(3, " + imageDecimal(write[2]) + ", " + size + ", " + (copy ? 3 : 0) + ")";
   const {prices, end} = imageMeter(metered, start, first, last, conflict);
+  const quote = memoryCharge.exec(prices.at(-1).fee);
+  requireField(quote && quote[3] === (copy ? "3" : "0") &&
+    imageOffset(visible, first, write[2], quote[1], binding, def) &&
+    (size === quote[2] || copy && imageOffset(visible, first, copy[2], quote[2], binding, def)), conflict);
+  if (expression) {
+    const at = text.lastIndexOf(expression.text);
+    Object.assign(expression, {full, visible, def, binding});
+    expression.start = end + at;
+    expression.readingStart = first + at;
+  }
   if (shift) {
     requireField(prices.length >= 3 && copyOperand(shift[1]) &&
       /^ *let \((x\d+), x\d+\) = $/.exec(binding)?.[1] === shift[2], conflict);
@@ -1142,22 +1869,32 @@ function imageWrite(full, visible, metered, start, first, output, conflict, bind
     prices.at(-2).storedShift = {count:prices.length - 1, amount:shift[1],
       start:end + at, readingStart:first + at, width:shift[0].length};
   }
-  requireField(prices.at(-1).fee === fee &&
-    decoder.decode(full.subarray(end, end + text.length + 2)) === text + ";\n", conflict);
+  requireField(decoder.decode(full.subarray(end, end + text.length + 2)) === text + ";\n", conflict);
   const updates = (metered.updates ??= new Map());
   requireField(!updates.has(first), conflict);
-  updates.set(first, {prices, opcode, start:end, end:end + text.length, readingEnd:last});
+  updates.set(first, {prices, opcode, start:end, end:end + text.length, readingEnd:last,
+    expression, pack:store && text.indexOf(write[3])});
 }
 
-function checkImageWrites(updates, body, {rows, regions}, occurrences) {
+function checkImageWrites(updates, body, {rows, regions}, model) {
   if (!updates) return;
   const conflict = "缓冲区写入、费用与来源位置不一致。";
+  const {occurrences} = model;
+  const links = sourceSlots(model, ok => requireField(ok, conflict));
+  const needed = new Map();
+  for (const {expression} of updates.values()) if (expression) needed.set(expression.start, null);
+  if (needed.size) for (const loc of body) {
+    if (loc.role !== "value" || !needed.has(loc.start)) continue;
+    requireField(!needed.get(loc.start), conflict);
+    needed.set(loc.start, loc);
+  }
   let left = updates.size;
   for (const loc of body) {
     if (loc.role !== "statement") continue;
     const write = updates.get(loc.readingStart);
     if (!write) continue;
-    const {prices, opcode, start, end, readingEnd} = write;
+    const {prices, opcode, start, end, readingEnd, expression} = write;
+    if (expression) requireField(imageCalculationAt(model, needed.get(expression.start), expression, loc.step, links), conflict);
     const row = rows[loc.step];
     const first = loc.step + 1 - prices.length;
     // The memory charge can have its own gas-checkpoint occurrence
@@ -1172,6 +1909,25 @@ function checkImageWrites(updates, body, {rows, regions}, occurrences) {
       loc.origins[0].pc === row.pc && loc.origins[0].kind === "operation" &&
       prices.every((p,i) => p.step === (!explicit && i + 1 === prices.length ? undefined : first + i)), conflict);
     write.seen = true;
+    left--;
+  }
+  // A forwarded memory word can retain the writer as the value
+  // of the packed bytes. The final fee then belongs to the removed
+  // load of that very word. Require the full paid range in this case.
+  if (left) for (const [at,w] of updates) {
+    if (w.seen) continue;
+    const {prices, opcode, start, end, readingEnd, pack} = w;
+    const first = prices[0].step, last = prices.at(-1).step;
+    const fee = prices.at(-1).fee;
+    requireField(opcode === 0x52 && pack && !w.expression && nat(first) && nat(last) &&
+      rows[last].opcode === 0x51 && prices.every((p,i) => p.step === first+i), conflict);
+    const writers = prices.filter(p => p.fee === fee && rows[p.step].opcode === opcode);
+    const step = writers[0]?.step, loc = occurrences.get(step + ".value");
+    requireField(writers.length === 1 && loc?.step === step && loc.role === "value" &&
+      loc.precision === "direct" && loc.start === start + pack && loc.end === end - 1 &&
+      loc.readingStart === at + pack && loc.readingEnd === readingEnd - 1 &&
+      loc.origins.length === 1 && loc.origins[0].kind === "byte-writer" &&
+      loc.origins[0].pc === rows[step].pc && structuredCharge(rows[step], fee), conflict);
     left--;
   }
   requireField(!left, conflict);
@@ -1202,7 +1958,7 @@ function imageCalls(calls, defs, full, visible, metered, conflict) {
     const suffix = output && !next && !write ? gap + "buffer = " + output + ";\n" : ";\n";
     requireField(follows(full, use.end, suffix) && follows(visible, use.readingEnd, suffix), conflict);
     if (write) imageWrite(full, visible, metered, use.end + gap.length,
-      use.readingEnd + gap.length, output, conflict, line);
+      use.readingEnd + gap.length, output, conflict, line, def);
     if (!image && (!def.buffered || (!next && !write))) continue;
 
     // Check the first argument of both calls. Only the incoming local
@@ -1284,13 +2040,52 @@ function checkImagePrices(model, rows, visible, imageFees) {
       if (i + 1 !== prices.length || !rows[step] || !structuredCharge(rows[step], price.fee)) return false;
       const loc = model.occurrences.get(step + ".value") ?? model.occurrences.get(step + ".statement");
       const b = owner.body;
+      // A word load can be forwarded as the first argument after
+      // the image. The exact paid address and both use spans matter.
+      if (loc && owner === def && rows[step].opcode === 0x51 && loc.start >= use.start && loc.end <= use.end) {
+        const params = args.slice(0,-1).split(", ");
+        const word = params[1], at = params.slice(1).join(", ").length + 1;
+        const addr = memoryCharge.exec(price.fee)?.[1];
+        const prev = rows[step-1];
+        return /^x\d+$/.test(word) && imageLocal(visible, use.readingStart, word) &&
+          loc.step === step && loc.role === "value" && loc.precision === "direct" &&
+          loc.origins.length === 1 && loc.origins[0].pc === rows[step].pc && loc.origins[0].kind === "operation" &&
+          loc.start === use.end - at && loc.end === loc.start + word.length &&
+          loc.readingStart === use.readingEnd - at && loc.readingEnd === loc.readingStart + word.length &&
+          /^\d+$/.test(addr) && prev && prev.pc + prev.width === rows[step].pc &&
+          pushes(model.sites[model.pcIndex.get(prev.pc)], addr);
+      }
+      // A shared selection on one Boolean can place the JUMPI on
+      // its actual argument. Match both ranges and the declared slot.
+      if (loc && owner === def && def.flagCondition?.value && rows[step].opcode === 0x57 &&
+          loc.start >= use.start && loc.end <= use.end) {
+        const params = args.slice(0,-1).split(", ");
+        const flag = def.flagCondition.index;
+        const at = params.slice(flag).join(", ").length + 1;
+        const text = params[flag];
+        return flag > 0 && /^x\d+$/.test(text) && loc.step === step && loc.role === "statement" &&
+          loc.precision === "direct" && loc.origins.length === 1 && loc.origins[0].pc === rows[step].pc &&
+          loc.origins[0].kind === "operation" && loc.start === use.end - at && loc.end === loc.start + text.length &&
+          loc.readingStart === use.readingEnd - at && loc.readingEnd === loc.readingStart + text.length &&
+          rows[step].width === 1 && rows[step].gas === 10 && price.fee === "10";
+      }
       if (!loc || loc.step !== step || loc.start < b.start || loc.end > b.end ||
           loc.readingStart < b.readingStart || loc.readingEnd > b.readingEnd ||
           !loc.origins.some(o => o.pc === rows[step].pc && o.kind === "operation")) return false;
       const offset = access.exec(decoder.decode(visible.subarray(loc.readingStart, loc.readingEnd)))?.[1];
       if (!offset) return true;
       const actual = offset.startsWith("x") ? args.slice(0, -1).split(", ")[Number(offset.slice(1))] : offset;
-      return actual && copyOperand(actual) && memoryCharge.exec(price.fee)?.[1] === imageDecimal(actual);
+      if (rows[step].opcode === 0x5e) {
+        const operation = decoder.decode(visible.subarray(loc.readingStart, loc.readingEnd));
+        const operands = /^overlay\((x\d+), (\w+), slice_zero_padded\(\1, (\w+), (\w+)\)\)$/.exec(operation);
+        const charge = copyCharge.exec(price.fee);
+        const parameters = args.slice(0,-1).split(", ");
+        return operands && charge?.[1] === "ranges" && operands.slice(2).every((arg,i) => {
+          const variable = arg.startsWith("x") ? parameters[Number(arg.slice(1))] : arg;
+          return variable && imageOffset(visible, use.readingStart, variable, charge[i+2], null, null, model.functions);
+        });
+      }
+      return actual && imageOffset(visible, use.readingStart, actual, memoryCharge.exec(price.fee)?.[1], null, null, model.functions);
     }), conflict);
   }
 }
@@ -1461,11 +2256,13 @@ function functionsIn(formal, full, visible, prefix, metered) {
         // result must control it, including for a nested decoder.
         const start = visible.lastIndexOf(10, use.readingStart - 1) + 1;
         const binding = decoder.decode(visible.subarray(start, use.readingStart));
-        const result = /^ *let \((x\d+), (x\d+)\) = $/.exec(binding);
-        const after = visible.indexOf(59, use.readingEnd + 1);
-        requireField(result && result[1] !== result[2] && after > use.readingEnd &&
-          decoder.decode(visible.subarray(use.readingEnd, after)).replace(/\n +/g, " ") ===
-            '; unless ' + result[2] + ' { revert hex"" }', conflict);
+        const result = /^( *)let \((x\d+), (x\d+)\) = $/.exec(binding);
+        requireField(result && result[2] !== result[3], conflict);
+        const beforeExit = ";\n" + result[1] + "unless " + result[3] + " { ";
+        const tail = beforeExit + 'revert hex"" };';
+        requireField(decoder.decode(visible.subarray(use.readingEnd, use.readingEnd + tail.length)) === tail &&
+          decoder.decode(full.subarray(use.end, use.end + tail.length)) === tail, conflict);
+        (def.checkedExits ??= []).push(use.end + beforeExit.length);
       }
       if ((condition || !def.buffered || def.wordLoad || def.wordPair) && !def.reply) {
         const original = decoder.decode(full.subarray(use.start, use.end));
@@ -1616,6 +2413,161 @@ function closedPrice(row, token, words) {
   return end > words && total === BigInt(row.gas) ? end : null;
 }
 
+// Use the same bounded predecessor and stack rules for every
+// metadata check. Only a closed expression can prove a return address.
+function sourceSlots(model, check) {
+  const {a, sites, pcIndex, hir} = model;
+  const rows = a.formal.certificate.rows;
+  const site = row => sites[pcIndex.get(row.pc)];
+
+  function pushedEdge(i, dest) {
+    return i > 0 && rows[i - 1].pc + rows[i - 1].width === rows[i].pc &&
+      dest.opcode === 0x5b && pushes(site(rows[i - 1]), dest.pc);
+  }
+
+  // The trace lists siblings in source order. On entry to the
+  // second arm the intervening code belongs to the other successor,
+  // which can end at a join, a loop transfer or an early exit.
+  // A sibling can contain thousands of rows. Index its other entry
+  // once. Each deferred edge is tied to a physical JUMPI, its PUSH
+  // and its first observed successor, and is consumed on first use.
+  let siblings;
+  function otherSuccessor(step) {
+    if (siblings) return siblings.get(step) ?? null;
+    siblings = new Map();
+    const pending = new Map(), twins = new Map();
+    for (let i = 1; i < rows.length; i++) {
+      const row = rows[i];
+      // Internal calls may reach the same destination before the
+      // deferred arm. Do not spend a sibling edge on such a return.
+      const prior = rows[i - 1];
+      if (pending.has(row.pc) && (prior.opcode === 0x56 || prior.pc + prior.width !== row.pc ||
+          [0, 0xf3, 0xfd, 0xfe, 0xff].includes(prior.opcode)) &&
+          !(prior.opcode === 0x57 && pushedEdge(i - 1, row)) &&
+          !(prior.opcode === 0x56 && row.opcode === 0x5b &&
+            (i < 2 || rows[i - 2].opcode < 0x60 || rows[i - 2].opcode > 0x7f || pushedEdge(i - 1, row)))) {
+        siblings.set(i, pending.get(row.pc));
+        pending.delete(row.pc);
+      }
+      if (row.opcode !== 0x57 || i + 1 === rows.length) continue;
+      const enter = rows[i + 1], fall = row.pc + 1;
+      // A branch on an earlier comparison can duplicate the paid
+      // ISZERO / PUSH / JUMPI suffix in the two arms. Each copy owns
+      // its original charges. Rejoin at the common comparison only
+      // for opposite edges with exactly the same physical test.
+      const old = twins.get(row.pc);
+      twins.set(row.pc, i);
+      if (old && old + 1 < i && rows[old + 1].pc !== enter.pc &&
+          (rows[old + 1].pc === fall ? pushedEdge(i, enter) : enter.pc === fall && pushedEdge(old, rows[old + 1]))) {
+        let a = old - 1, b = i - 1;
+        if (pushedEdge(i, enter.pc === fall ? rows[old + 1] : enter) && rows[a].pc === rows[b].pc) {
+          while (a > 0 && b > old + 1 && rows[a - 1].pc === rows[b - 1].pc &&
+              rows[a - 1].opcode === 0x15 && rows[a - 1].pc + 1 === rows[a].pc) {
+            a--;
+            b--;
+          }
+          if (a > 0 && b > old + 1 && [0xfd, 0xfe].includes(rows[b - 1].opcode) &&
+              rows[a - 1].pc + rows[a - 1].width === rows[a].pc &&
+              rows[a - 1].opcode >= 0x10 && rows[a - 1].opcode <= 0x15)
+            siblings.set(b, a - 1);
+        }
+      }
+      if (enter.pc !== fall) {
+        if (pushedEdge(i, enter)) pending.set(fall, i);
+      } else {
+        const source = rows[i - 1];
+        if (source.opcode < 0x60 || source.opcode > 0x7f || source.pc + source.width !== row.pc) continue;
+        const pc = Number(BigInt("0x" + site(source).bytes.slice(4)));
+        if (pc !== fall && Number.isSafeInteger(pc) && sites[pcIndex.get(pc)]?.bytes === "0x5b")
+          pending.set(pc, i);
+      }
+    }
+    return siblings.get(step) ?? null;
+  }
+
+  function predecessor(step, budget) {
+    const prev = rows[step - 1], next = rows[step];
+    if (prev.opcode === 0x56 || prev.opcode === 0x57) {
+      if (pushedEdge(step - 1, next)) return step - 1;
+      if (prev.opcode === 0x57 && prev.pc + 1 === next.pc) return step - 1;
+    } else if (![0, 0xf3, 0xfd, 0xfe, 0xff].includes(prev.opcode) && prev.pc + prev.width === next.pc) {
+      return step - 1;
+    }
+    const sibling = otherSuccessor(step);
+    if (sibling !== null) return sibling;
+    if (prev.opcode === 0x56 && next.opcode === 0x5b && returned(step - 1, next, budget))
+      return step - 1;
+    return null;
+  }
+
+  // Follow a single stack slot. DUP and SWAP are permutations, and
+  // unrelated operands may be skipped using the verified arities.
+  function producer(step, slot, budget = {left:192}, previous = predecessor) {
+    // Nested returns share the same fuel. Every recursive step moves
+    // strictly backwards, even on an untrusted certificate.
+    while (step > 0 && budget.left-- > 0) {
+      const i = previous(step, budget, slot);
+      if (i === null) return;
+      const row = rows[i], op = row.opcode;
+      if (op >= 0x80 && op <= 0x8f) {
+        slot = slot ? slot - 1 : op - 0x80;
+      } else if (op >= 0x90 && op <= 0x9f) {
+        if (!slot || slot === op - 0x8f) slot = op - 0x8f - slot;
+      } else {
+        const {required, produced} = hir[row.pc];
+        check(nat(required) && nat(produced) && required <= 1024 && produced <= 1024);
+        if (slot < produced) return i;
+        slot += required - produced;
+      }
+      step = i;
+    }
+  }
+
+  // Fold bounded, closed stack expressions only. An unknown value
+  // cannot become a target merely by matching a JUMPDEST somewhere.
+  function word(i, budget, depth = 0) {
+    if (i === undefined || depth >= 12 || budget.left <= 0) return;
+    const row = rows[i], op = row.opcode;
+    if (op === 0x5f) return 0n;
+    if (op >= 0x60 && op <= 0x7f) return BigInt("0x" + site(row).bytes.slice(4));
+    if (![1, 2, 3, 4, 10, 21, 22, 23, 24, 25, 27, 28].includes(op)) return;
+    const arg = slot => word(producer(i, slot, budget), budget, depth + 1);
+    const a = arg(0);
+    if (a === undefined) return;
+    const wrap = x => BigInt.asUintN(256, x);
+    if (op === 0x15) return a ? 0n : 1n;
+    if (op === 0x19) return wrap(~a);
+    const b = arg(1);
+    if (b === undefined) return;
+    switch (op) {
+      case 1: return wrap(a + b);
+      case 2: return wrap(a * b);
+      case 3: return wrap(a - b);
+      case 4: return b ? a / b : 0n;
+      case 10: if (b <= 255n) return wrap(a ** b); return;
+      case 22: return a & b;
+      case 23: return a | b;
+      case 24: return a ^ b;
+      case 27: return a < 256n ? wrap(b << a) : 0n;
+      case 28: return a < 256n ? b >> a : 0n;
+    }
+  }
+
+  const returns = new Set();
+  function returned(i, dest, budget = {left:65536, depth:0}) {
+    if (returns.has(i)) return true;
+    if ((budget.depth ?? 0) >= 48) return false;
+    budget.depth = (budget.depth ?? 0) + 1;
+    const target = word(producer(i, 0, budget), budget);
+    budget.depth--;
+    if (target !== BigInt(dest.pc)) return false;
+    returns.add(i);
+    return true;
+  }
+
+  return {pushedEdge, otherSuccessor, predecessor, producer, word, returned};
+}
+
 // Both jumps keep a direct statement on their own operand. The two
 // failure paths can then share one printed exit and its entire price.
 // Validate that exact window before giving the earlier path a cursor.
@@ -1630,7 +2582,7 @@ function joinedGuards(model, body, full, visible, metered, mainStart) {
   const site = row => sites[pcIndex.get(row.pc)];
   const exits = new Map(), expected = new Map(), early = new Map();
   const guards = {full:new Map(), reading:new Map(), links:new Map()};
-  const checked = new Set(), reserved = new Set();
+  const checked = new Set(), reserved = new Set(), reused = new Set();
 
   // A long list can have adjacent @gas groups. Walk the tokens already
   // recognized by the projection, including any nested price arguments.
@@ -1678,68 +2630,7 @@ function joinedGuards(model, body, full, visible, metered, mainStart) {
   }
   for (const at of expected.keys()) check(exits.get(at)?.length === 2);
 
-  // A price group can start at the return JUMP of an internal check.
-  // Source order lists the failure arm first. Follow the other edge
-  // only if a direct conditional transfer accounts for that whole arm.
-  function pushedEdge(i, dest) {
-    return i > 0 && rows[i - 1].pc + rows[i - 1].width === rows[i].pc &&
-      dest.opcode === 0x5b && pushes(site(rows[i - 1]), dest.pc);
-  }
-
-  function predecessor(step, budget) {
-    const prev = rows[step - 1], next = rows[step];
-    if (prev.opcode === 0x56) {
-      if (next.opcode !== 0x5b) return null;
-      return pushedEdge(step - 1, next) || returned(step - 1, next, budget) ? step - 1 : null;
-    }
-    if (prev.opcode !== 0xfd && prev.opcode !== 0xfe) {
-      if ([0, 0xf3, 0xff].includes(prev.opcode)) return null;
-      return prev.pc + prev.width === next.pc ? step - 1 : null;
-    }
-    for (let i = step - 2; i > 0 && i >= step - 48; i--) {
-      const row = rows[i], after = rows[i + 1];
-      if (row.opcode === 0x57) {
-        if (row.pc + row.width === next.pc && pushedEdge(i, after)) return i;
-        if (row.pc + row.width === after.pc && pushedEdge(i, next)) return i;
-        return null;
-      }
-      if (row.opcode === 0x56 ? !pushedEdge(i, after) :
-        [0, 0xf3, 0xfd, 0xfe, 0xff].includes(row.opcode) || row.pc + row.width !== after.pc) return null;
-    }
-    return null;
-  }
-
-  // Follow a single stack slot. DUP and SWAP are permutations, and
-  // unrelated operands may be skipped using the verified arities.
-  function producer(step, slot, budget = {left:192}, previous = predecessor) {
-    // Nested returns share the same fuel. Every recursive step moves
-    // strictly backwards, even on an untrusted certificate.
-    while (step > 0 && budget.left-- > 0) {
-      const i = previous(step, budget);
-      if (i === null) return;
-      const row = rows[i], op = row.opcode;
-      if (op >= 0x80 && op <= 0x8f) {
-        slot = slot ? slot - 1 : op - 0x80;
-      } else if (op >= 0x90 && op <= 0x9f) {
-        if (!slot || slot === op - 0x8f) slot = op - 0x8f - slot;
-      } else {
-        const {required, produced} = hir[row.pc];
-        check(nat(required) && nat(produced) && required <= 1024 && produced <= 1024);
-        if (slot < produced) return i;
-        slot += required - produced;
-      }
-      step = i;
-    }
-  }
-
-  const returns = new Set();
-  function returned(i, dest, budget) {
-    if (returns.has(i)) return true;
-    const origin = producer(i, 0, budget);
-    if (origin === undefined || !pushes(site(rows[origin]), dest.pc)) return false;
-    returns.add(i);
-    return true;
-  }
+  const {pushedEdge, otherSuccessor, predecessor, producer, word, returned} = sourceSlots(model, check);
 
   // Exchanging both source PCs and origins can preserve every cost.
   // Check each interior edge as well as the two conditional transfers.
@@ -1799,7 +2690,14 @@ function joinedGuards(model, body, full, visible, metered, mainStart) {
         (op === 0x5f ? arg === "0" : pushes(site(row), arg)));
     } else {
       const name = binding(i);
-      if (name) check(arg === name);
+      if (name && arg !== name) {
+        // Constant propagation can specialize the fee while the
+        // original charged binding remains available in the text.
+        const loc = occurrences.get(i + ".value");
+        check(/^\d/.test(arg) && copyOperand(arg) && loc.origins.length === 1 &&
+          text(loc) === arg && raw(loc.start, loc.end) === arg &&
+          full[loc.end] === 59 && visible[loc.readingEnd] === 59);
+      }
     }
   }
 
@@ -1828,61 +2726,199 @@ function joinedGuards(model, body, full, visible, metered, mainStart) {
     });
   }
 
-  // The value of an AND can move to the far side of a field read.
-  // Its charge stays here. Match the cast to that precise AND and to
-  // the local supplying the word. The mask may have been computed.
-  function addressMask(i) {
-    if (i < 1 || rows[i]?.opcode !== 0x16) return;
-    const push = (offset, n) => i >= offset && pushes(site(rows[i - offset]), n);
-    if (push(1, (1n << 160n) - 1n)) return i - 1;
-    if (i < 5 || rows[i - 1].opcode !== 3 || !push(5, 1)) return;
-    if ((rows[i - 2].opcode === 0x1b && push(3, 160) && push(4, 1)) ||
-        (rows[i - 2].opcode === 0x0a && push(3, 2) && push(4, 160))) return i - 5;
+  // Keep the AND's own occurrence even when the comparison uses
+  // only the resulting address. A single mask can serve both sides.
+  function addressInput(i, budget) {
+    if (rows[i]?.opcode !== 0x16) return;
+    const mask = (1n << 160n) - 1n;
+    for (const slot of [0, 1]) {
+      if (word(producer(i, slot, budget), budget) === mask)
+        return producer(i, 1 - slot, budget);
+    }
   }
 
-  // ReadTest also forwards a local or a pure calculation. Keep the
-  // producer and its original price separate. Reference the complete
-  // expression in both projections and check the physical operands.
-  function forwardedOperand(field, first, test, arg, start) {
-    const eq = test.step - test.origins.length;
-    check(rows[eq]?.opcode === 0x14);
-    const budget = {left:192};
+  // The immediately preceding decoder can establish that an input
+  // word already fits the mask. Match the same stack producer on
+  // both sides, the actual pass edge and the intervening failure.
+  function addressGuard(i, name, first, budget) {
+    if (rows[first - 1]?.opcode !== 0xfd) return false;
+    for (let j = first - 2; j > 0 && j >= first - 24; j--) {
+      if (rows[j].opcode !== 0x57) continue;
+      const test = occurrences.get(j + ".statement");
+      if (!test || test.precision !== "direct" || !pushedEdge(j, rows[first]) ||
+          rows[j].pc + 1 !== rows[j + 1].pc || text(test) !== "(" + name + " == cast<address>(" + name + "))")
+        return false;
+      const cmp = producer(j, 1, budget);
+      if (rows[cmp]?.opcode !== 0x14) return false;
+      const a = producer(cmp, 0, budget), b = producer(cmp, 1, budget);
+      if (!((a === i && addressInput(b, budget) === i) ||
+            (b === i && addressInput(a, budget) === i))) return false;
+      path(j + 1, first - 1);
+      return true;
+    }
+    return false;
+  }
+
+  // A shared word reader has one declaration but many callers.
+  // Use the actual paid buffer argument to identify the right result.
+  function returnedWord(i, name, test, first) {
+    const loc = occurrences.get(i + ".value");
+    if (i !== first - 1 || rows[i]?.opcode !== 0x51 || !loc || loc.precision !== "direct" ||
+        loc.origins.length !== 1 || loc.origins[0].kind !== "operation" || loc.origins[0].pc !== rows[i].pc) return false;
+    const bind = imageLocal(visible, test.readingStart, name);
+    if (!bind?.slot || !bind.plain) return false;
+    const label = /^f(\d+)\(buffer(?:, (x\d+|\d+|0x[\da-f]+))?\);$/.exec(bind.rhs);
+    if (!label) return false;
+    const def = model.functions[Number(label[1])];
+    const use = def?.calls.find(c => c.readingEnd === bind.end - 1);
+    if (!use || use.readingEnd - use.readingStart !== bind.rhs.length - 1 ||
+        loc.readingStart !== def.body.readingStart || loc.readingEnd !== def.body.readingEnd) return false;
+    const body = text(loc);
+    const readAt = /^unpack_bytes<uint256>\(slice_zero_padded\(x0, (x1|\d+|0x[\da-f]+), 32\)\)$/.exec(body);
+    if (!readAt || (readAt[1] === "x1") !== !!label[2]) return false;
+    const offset = label[2] || readAt[1];
+    const arg = use.start + label[1].length + 2;
+    const cursor = use.end - (label[2] ? label[2].length + 3 : 1);
+    const price = before(cursor - 6);
+    return price.start === arg && raw(cursor - 6, cursor) === "buffer" &&
+      price.fees.at(-1)?.fee === "memory(3, " + offset + ", 32, 0)";
+  }
+
+  // A second environment read may use the immutable name of its
+  // first result. It must still own this exact occurrence.
+  function repeatedField(i, name, start) {
+    const loc = occurrences.get(i + ".value");
+    if (!loc || loc.precision !== "direct" || loc.start !== start || loc.end !== start + name.length ||
+        text(loc) !== name || loc.readingStart !== project(start) || loc.origins.length !== 1 ||
+        loc.origins[0].pc !== rows[i].pc || loc.origins[0].kind !== "operation") return false;
+    const input = imageLocal(visible, loc.readingStart, name);
+    const getters = {0x30:"address", 0x32:"origin", 0x33:"caller", 0x34:"callvalue", 0x36:"calldatasize"};
+    return input?.slot && input.plain && getters[rows[i].opcode] &&
+      input.rhs === "evm." + getters[rows[i].opcode] + "();";
+  }
+
+  // A later MLOAD can reuse the first read or an untouched zero
+  // word. Require the exact subexpression under the mask. Stop at
+  // an unknown writer or when we cannot follow the original path.
+  function readAgain(i, name, start, budget) {
+    const loc = occurrences.get(i + ".value");
+    const charge = occurrences.get(i + ".resource");
+    if (rows[i]?.opcode !== 0x51 || charge?.step !== i ||
+        charge.precision !== "direct" || !memoryCharge.test(raw(charge.start, charge.end))) return false;
+    if (loc && (loc.step !== i || loc.role !== "value" ||
+        loc.precision !== "direct" || loc.origins.length !== 1 ||
+        loc.origins[0].pc !== rows[i].pc || loc.origins[0].kind !== "operation" ||
+        loc.start !== start || loc.end !== start + name.length ||
+        loc.readingStart !== project(start) || text(loc) !== name)) return false;
+    const number = (k, slot) => word(producer(k, slot, budget), budget);
+    const at = number(i, 0), zero = name === "0";
+    let local;
+    if (!zero) {
+      local = imageLocal(visible, project(start), name);
+      if (!local?.slot || !local.plain || at === undefined) return false;
+    }
+    let j = i;
+    while (j > 0 && budget.left-- > 0) {
+      j = predecessor(j, budget);
+      if (j === null) return false;
+      const op = rows[j].opcode;
+      if (!zero && op === 0x51 && binding(j) === name) {
+        const read = occurrences.get(j + ".value");
+        const address = at < 65536n ? String(at) : "0x" + at.toString(16);
+        return local.end === read.readingEnd + 1 && at === number(j, 0) &&
+          local.rhs === "unpack_bytes<uint256>(slice_zero_padded(buffer, " + address + ", 32));";
+      }
+      if ([0xf1, 0xf2, 0xf4, 0xfa].includes(op)) return false;
+      if ([0x37, 0x39, 0x3c, 0x3e, 0x52, 0x53, 0x5e].includes(op)) {
+        const size = op === 0x52 ? 32n : op === 0x53 ? 1n : number(j, op === 0x3c ? 3 : 2);
+        if (size === 0n) continue;
+        const off = number(j, op === 0x3c ? 1 : 0);
+        if (at === undefined || off === undefined || size === undefined || off < at + 32n && at < off + size)
+          return false;
+      }
+    }
+    return zero && j === 0 && rows[0].pc === 0;
+  }
+
+  // ReadTest forwards the operand through stack rearrangements and
+  // through internal returns. Follow the actual comparison feeding
+  // this JUMPI, including negations added after an internal call.
+  function forwardedOperand(field, first, test, arg, start, pass) {
+    const budget = {left:2048};
     const from = (i, slot) => producer(i, slot, budget);
+    let eq = from(test.step, 1);
+    let equal = pass;
+    while (eq > field.step && rows[eq].opcode === 0x15) {
+      equal = !equal;
+      eq = from(eq, 0);
+    }
+    // EQ is nonzero on equality. SUB and XOR are nonzero on
+    // inequality, including on words that wrap modulo 2^256.
+    check(eq > field.step && (equal ? rows[eq].opcode === 0x14 :
+      rows[eq].opcode === 3 || rows[eq].opcode === 0x18));
     const a = from(eq, 0), b = from(eq, 1);
-    const isField = i => i === field.step || (i !== undefined && addressMask(i) === field.step + 1);
-    check(isField(a) !== isField(b));
-    let i = isField(a) ? b : a;
+    function sameField(i) {
+      if (i === field.step) return true;
+      // Two physical reads of one immutable field can map to its
+      // sole printed occurrence. Both retain their own operation.
+      const loc = occurrences.get(i + ".value"), op = rows[i]?.opcode;
+      if (!(i > field.step && i < eq && [0x30, 0x32, 0x33, 0x34, 0x36].includes(op) &&
+        rows[field.step].opcode === op && loc?.step === i && loc.precision === "direct" &&
+        loc.origins.length === 1 && loc.origins[0].pc === rows[i].pc && loc.origins[0].kind === "operation" &&
+        loc.start === field.start && loc.end === field.end &&
+        loc.readingStart === field.readingStart && loc.readingEnd === field.readingEnd)) return false;
+      reused.add(direct(i, "value"));
+      return true;
+    }
+    const isField = i => sameField(i) || sameField(addressInput(i, budget));
+    const left = isField(a);
+    check(left !== isField(b));
+    let i = left ? b : a;
     check(i !== undefined);
     if (/^x(?:0|[1-9]\d*)$/.test(arg)) {
-      check(binding(i) === arg);
+      if (binding(i) !== arg && !returnedWord(i, arg, test, first) && !repeatedField(i, arg, start) &&
+          !readAgain(i, arg, start, budget)) {
+        // A known address can pass through a redundant 160-bit mask.
+        const inner = addressInput(i, budget);
+        const value = occurrences.get(inner + ".value");
+        check(value && binding(inner) === arg && ([0x30, 0x32, 0x33, 0x41].includes(rows[inner].opcode) ||
+          text(value).startsWith("cast<address>(") || addressGuard(inner, arg, first, budget)));
+      }
       return;
     }
-    // Two masks can normalize the same word. Only the first AND has
-    // a visible value. Both prices must still match their own rows.
     while (i >= first && !occurrences.get(i + ".value")) {
-      const mask = addressMask(i);
-      check(mask !== undefined && mask >= first);
-      i = mask - 1;
+      const inner = addressInput(i, budget);
+      check(inner !== undefined && inner < i);
+      i = inner;
     }
     const value = occurrences.get(i + ".value");
     check(value?.step === i && value.role === "value" && value.precision === "direct" &&
       value.start === start && value.end === test.end - 1 &&
       value.readingStart === project(start) && value.readingEnd === test.readingEnd - 1 &&
       value.origins.length === 1 && value.origins[0].pc === rows[i].pc && value.origins[0].kind === "operation");
-    const cast = /^cast<address>\((x(?:0|[1-9]\d*))\)$/.exec(arg);
+    const cast = /^cast<address>\((?:(0|x(?:0|[1-9]\d*))|\((x(?:0|[1-9]\d*)) >> ([1-9]\d{0,2})\))\)$/.exec(arg);
     if (cast) {
-      const mask = addressMask(i);
-      check(mask !== undefined && mask >= first);
-      let source = from(mask, 0);
-      // Old code generators can shift a packed slot by zero bytes.
-      // The divisor is 256^0 and the input below it is the original word.
-      if (rows[source]?.opcode === 4 && source === first + 4 && rows[first].opcode === 0x90 &&
-          pushes(site(rows[first + 1]), 256) && rows[first + 2].opcode === 0x0a &&
-          rows[first + 3].opcode === 0x90) {
-        check(charges.get(occurrences.get((first + 2) + ".resource")?.start)?.fee === "exponent(10, 0)");
-        source = from(first, 0);
+      let source = addressInput(i, budget);
+      if (cast[2]) {
+        // A byte-packed field can shift down before the 160-bit
+        // mask. The exact subexpression has its own physical row.
+        const shift = occurrences.get(source + ".value");
+        const n = BigInt(cast[3]), op = rows[source]?.opcode;
+        const begin = start + "cast<address>(".length;
+        check(n < 256n && (op === 4 || op === 0x1c) && shift?.step === source &&
+          shift.role === "value" && shift.precision === "direct" &&
+          shift.start === begin && shift.end === value.end - 1 &&
+          shift.readingStart === project(begin) && shift.readingEnd === value.readingEnd - 1 &&
+          shift.origins.length === 1 && shift.origins[0].pc === rows[source].pc &&
+          shift.origins[0].kind === "operation");
+        const amount = word(from(source, op === 4 ? 1 : 0), budget);
+        check(amount === (op === 4 ? 1n << n : n) && binding(from(source, op === 4 ? 0 : 1)) === cast[2]);
+        return;
       }
-      check(binding(source) === cast[1]);
+      if (rows[source]?.opcode === 4 && word(from(source, 1), budget) === 1n)
+        source = from(source, 0);
+      check(binding(source) === cast[1] || returnedWord(source, cast[1], test, first) ||
+        readAgain(source, cast[1], start + "cast<address>(".length, budget));
       return;
     }
     function input(slot) {
@@ -1903,6 +2939,34 @@ function joinedGuards(model, body, full, visible, metered, mainStart) {
     check(arg === (op === 16 || op === 17 || op === 20 ? "bool.word(" + binary + ")" : binary));
   }
 
+  // The next transfer can assign a dispatcher label. Serialized
+  // arms between it and its destination are separate functions of
+  // that label, with no physical edge to follow between them.
+  // regionsIn validates every label, transfer and projected span.
+  let transfers;
+  function dispatchAfter(exit) {
+    const regions = a.formal.certificate.regions;
+    if (!regions) return;
+    if (!transfers) {
+      check(Array.isArray(regions) && regions.length <= rows.length);
+      transfers = new Map();
+      for (const region of regions) {
+        check(Array.isArray(region?.jumps));
+        for (const jump of region.jumps) {
+          check(nat(jump?.start));
+          transfers.set(jump.start, region);
+        }
+      }
+    }
+    let start = exit.end + 3;
+    if (full[start++] !== 10) return;
+    while (full[start] === 32) start++;
+    const region = transfers.get(start);
+    if (!region) return;
+    check(rows[region.step]?.opcode === 0x5b && rows[region.step].pc === region.pc);
+    return region.pc;
+  }
+
   // Keep the two projected operands opaque. Check the surrounding
   // syntax and the jump's own terminal price, not an arithmetic model.
   function predicate(loc, fees, target, pass, exit) {
@@ -1911,8 +2975,42 @@ function joinedGuards(model, body, full, visible, metered, mainStart) {
       count >= 0 && fees.length >= count + 2 && fees.at(-1).fee === "10");
     direct(step, "statement", count);
     const first = step + 1 - fees.length, dest = rows[step - 1], fail = rows[step + 1];
-    const next = rows[exit.step + 1]?.pc ?? hir.length;
+    let next = rows[exit.step + 1]?.pc ?? hir.length;
     path(first, step);
+    // The second exit can be the end of a larger conditional arm.
+    // In that case the next serialized row belongs to a sibling.
+    // Follow its actual incoming edges backwards from the common join.
+    if (step === secondJump && !(pass ? pushes(site(dest), next) : next === jump.pc + 1)) {
+      const transfer = dispatchAfter(exit);
+      if (transfer !== undefined) next = transfer;
+      else {
+        const start = exit.step + 1;
+        const fork = otherSuccessor(start);
+        check(fork !== null && fork < firstJump);
+        const budget = {left:4096};
+        let end = start + 1;
+        while (end < rows.length && end - start <= 4096 &&
+            !(pass ? pushes(site(dest), rows[end].pc) : rows[end].pc === jump.pc + 1)) end++;
+        check(end < rows.length && end - start <= 4096 && rows[end].opcode === 0x5b);
+        const target = rows[end];
+        next = target.pc;
+        let parent = fork;
+        while (end > start && budget.left-- > 0) {
+          const i = predecessor(end, budget);
+          check(i !== null && i < end);
+          if (i < start) {
+            // An outer alternative may appear after this sibling and
+            // before the common continuation. Its preceding jump must
+            // reach that same continuation independently.
+            check(i === otherSuccessor(end) && i < parent && rows[end - 1].opcode === 0x56 &&
+              pushedEdge(end - 1, target));
+            parent = i;
+            end--;
+          } else end = i;
+        }
+        check(end === start);
+      }
+    }
     check(pushes(site(dest), pass ? next : fail.pc) &&
       (pass ? fail.pc : next) === jump.pc + 1 && sites[pcIndex.get(pass ? next : fail.pc)]?.bytes === "0x5b");
     // Do not lose an immediate comparison origin. A separately mapped
@@ -1920,7 +3018,20 @@ function joinedGuards(model, body, full, visible, metered, mainStart) {
     const prior = step - count - 2;
     if (prior >= first && rows[prior].opcode >= 0x10 && rows[prior].opcode <= 0x15) {
       const value = occurrences.get(prior + ".value");
-      check(value?.step === prior && value.role === "value");
+      if (value) check(value.step === prior && value.role === "value");
+      else {
+        // Constant propagation can discharge a chain of ISZEROs
+        // on a literal before it becomes the first operand of EQ.
+        const budget = {left:64};
+        const literal = word(prior, budget);
+        const other = occurrences.get(producer(prior + 1, 1, budget) + ".value");
+        const same = other?.start === loc.start && other.end === loc.end &&
+          other.readingStart === loc.readingStart && other.readingEnd === loc.readingEnd;
+        check(count > 0 && rows[prior].opcode === 0x15 && rows[prior + 1].opcode === 0x14 &&
+          producer(prior + 1, 0, budget) === prior && literal !== undefined &&
+          [" == ", " != "].some(sign => text(loc).startsWith("(" + literal + sign) ||
+            same && text(loc).endsWith(sign + literal + ")")));
+      }
     }
     const operand = text(loc).replace(/"[^"\n]*"/g, '""');
     let depth = 0;
@@ -1934,6 +3045,51 @@ function joinedGuards(model, body, full, visible, metered, mainStart) {
     reserved.add(fees.at(-1).start);
     paid(first, fees.slice(0, -1), target);
     return first;
+  }
+
+  // A checked decoder can have two failure returns. The function
+  // pays the two paths separately, returning (0, false) at either one.
+  // Its caller owns a single "unless flag" with both REVERT origins.
+  // Keep this case separate from a raw short-circuit in the caller.
+  for (const def of model.functions) {
+    if (!def.checked) continue;
+    const block = def.body, code = raw(block.start, block.end);
+    const returns = [...code.matchAll(/\(0, false\)/g)];
+    if (returns.length < 2) continue;
+    const leaves = returns.map(m => {
+      const start = block.start + m.index, end = start + m[0].length;
+      return {...before(start), readingStart:project(start), readingEnd:project(end)};
+    });
+    check(def.checkedExits?.length === def.calls.length);
+    for (const start of def.checkedExits) {
+      const pair = exits.get(start);
+      check(!expected.has(start) && pair?.length === leaves.length);
+      for (const [i, loc] of pair.entries()) {
+        const leaf = leaves[i];
+        const guard = loc.step - leaf.fees.length - 1;
+        const branch = rows[guard], test = occurrences.get(guard + ".statement");
+        check(leaf.fees.length && branch?.opcode === 0x57 && test && test.start >= block.start &&
+          test.end <= leaf.start && test.readingEnd <= leaf.readingStart &&
+          (i === 0 || guard > pair[i - 1].step) &&
+          rows[loc.step].opcode === 0xfd && loc.precision === "direct" && text(loc) === 'revert hex""' &&
+          loc.origins.length === 1 && loc.origins[0].pc === rows[loc.step].pc &&
+          loc.origins[0].kind === "operation" && loc.start === start && loc.end === start + 12 &&
+          loc.readingStart === project(start));
+        const fail = rows[guard + 1], pass = rows[loc.step + 1];
+        check(pass && ((fail.pc === branch.pc + 1 && pushedEdge(guard, pass)) ||
+          (pass.pc === branch.pc + 1 && pushedEdge(guard, fail))));
+        path(guard + 1, loc.step);
+        for (const [j, fee] of leaf.fees.entries()) {
+          const step = guard + 1 + j, cost = occurrences.get(step + ".resource");
+          check(cost?.step === step && cost.precision === "direct" &&
+            cost.start === fee.start && cost.end === fee.end &&
+            cost.readingStart === leaf.readingStart && cost.readingEnd === leaf.readingEnd &&
+            cost.origins.length === 1 && cost.origins[0].pc === rows[step].pc &&
+            cost.origins[0].kind === "gas-checkpoint");
+        }
+      }
+      exits.delete(start);
+    }
   }
 
   for (const [at, pair] of exits) {
@@ -1991,7 +3147,7 @@ function joinedGuards(model, body, full, visible, metered, mainStart) {
         site(rows[field.step]).name === text(field).slice(4, -2).toUpperCase());
       path(field.step - prefix.fees.length, field.step + 1);
       if (!/^(?:0|[1-9]\d*|0x[1-9a-f][\da-f]*|evm\.not\(0\))$/.test(arg))
-        forwardedOperand(field, field.step - prefix.fees.length, left, arg, end);
+        forwardedOperand(field, field.step - prefix.fees.length, left, arg, end, pass);
       paid(field.step - prefix.fees.length, prefix.fees, field);
     }
     predicate(left, lhs.fees, target, pass, one);
@@ -2047,6 +3203,10 @@ function joinedGuards(model, body, full, visible, metered, mainStart) {
       // the ordinary projection checks. They never authorize a payment.
       if (loc.role === "value" && !checked.has(loc) && !reserved.has(loc.start)) continue;
       if (!steps.has(loc.step) && !reserved.has(loc.start)) continue;
+      if (reused.has(loc)) {
+        check(previous === loc.step && checked.has(occurrences.get(loc.step + ".resource")));
+        continue;
+      }
       check(checked.has(loc) && previous < loc.step);
       previous = loc.step;
     }
@@ -2464,9 +3624,18 @@ function displayedOperation(term, op) {
   if (opposite[op] === found) return found;
 }
 
+function selectorOperation(reading, layout) {
+  // Check the claimed key at its own comparison, never search the body
+  // for a matching string. Small uint256 literals may be decimal.
+  const test = reading.slice(layout.readingStart, layout.readingEnd);
+  const literal = /^\((0x[\da-f]+|\d+) [!=]= | [!=]= (0x[\da-f]+|\d+)\)$/.exec(test);
+  if (literal && Number(literal[1] ?? literal[2]) === Number(layout.selector))
+    return displayedOperation(test, "==");
+}
+
 // Layouts are optional observations. Only enable links with intact ranges in
 // both renderings. Never derive a PC, a source occurrence or a name from them.
-function inferredLayouts({a, full, reading}, project) {
+function inferredLayouts({a, full, reading, guards}, project) {
   if (!Array.isArray(a.layouts)) return [];
   const inside = (view, start, end) => nat(start) && nat(end) && start < end &&
     end <= view.root.hi && view.boundary(start) && view.boundary(end);
@@ -2502,11 +3671,61 @@ function inferredLayouts({a, full, reading}, project) {
   // Whole arms may contain gas markers and definitions that disappear
   // in the reading. Check the endpoints against the validated projection
   // and require every advertised head to belong to this same interval.
+  // A merged guard can put the selector at the head of its own arm.
+  // A full arm begins at a line's first token (including any meters)
+  // and ends at the first dedent, or at EOF for top-level sequences.
+  function wholeTail({bytes}, start, end) {
+    const line = bytes.subarray(0, start).lastIndexOf(10) + 1;
+    if (bytes[start] === 32 || bytes.subarray(line, start).some(c => c !== 32)) return false;
+    const indent = start - line;
+    if (!indent) return end === bytes.length;
+    for (let at = start; at < end;) {
+      const eol = bytes.indexOf(10, at);
+      if (eol < 0 || eol > end) return false;
+      at = eol + 1;
+      while (bytes[at] === 32) at++;
+      const next = at - eol - 1;
+      if (eol === end) return next + 2 === indent && bytes[at] === 125;
+      if (next < indent) return false;
+    }
+    return false;
+  }
+  let loads;
+  function headLoad(p) {
+    if (!loads) {
+      loads = new Map();
+      for (const loc of a.mapping) {
+        if (loc.role !== "value" || loc.precision !== "direct") continue;
+        const row = a.formal.certificate.rows[loc.step];
+        if (row.opcode === 0x35 && loc.origins.length === 1 &&
+            loc.origins[0].pc === row.pc && loc.origins[0].kind === "operation") loads.set(loc.start, loc);
+      }
+    }
+    const loc = loads.get(p.start);
+    return loc && loc.end === p.end && loc.readingStart === p.readingStart && loc.readingEnd === p.readingEnd &&
+      reading.slice(p.readingStart, p.readingEnd) === "abi.head(" + p.word + ")";
+  }
   function validArm(f) {
     const b = f.branch;
-    return corresponding(b) && f.end <= b.start && f.readingEnd <= b.readingStart &&
-      f.params.every(p => b.start <= p.start && p.end <= b.end &&
-        b.readingStart <= p.readingStart && p.readingEnd <= b.readingEnd);
+    if (!corresponding(b) || !f.params.every(p => b.start <= p.start && p.end <= b.end &&
+        b.readingStart <= p.readingStart && p.readingEnd <= b.readingEnd)) return false;
+    const gate = guards?.reading.get(f.readingEnd + 1);
+    const opening = guards?.reading.get(b.readingStart);
+    if (!gate) return f.end <= b.start && f.readingEnd <= b.readingStart &&
+      (!opening || !!selectorOperation(reading, f));
+    // joinedGuards has verified the two JUMPIs and the shared exit.
+    // Match its exact left operand, in both views, with this selector.
+    const test = gate.left;
+    const exit = gate.exits[0];
+    return !b.shared && b.start < f.start && f.end < b.end &&
+      opening === gate && guards.full.get(f.end + 1) === gate &&
+      f.readingStart === b.readingStart + gate.keyword.length + 2 &&
+      reading.slice(f.readingStart, f.readingEnd) === test && full.slice(f.start, f.end) === test &&
+      selectorOperation(reading, f) === (gate.pass ? "==" : "!=") &&
+      exit.end + 3 < b.end && exit.readingEnd + 3 < b.readingEnd &&
+      f.params.every((p, i) => (!i || f.params[i - 1].word < p.word) && exit.end + 3 < p.start &&
+        exit.readingEnd + 3 < p.readingStart && headLoad(p)) &&
+      wholeTail(full, b.start, b.end) && wholeTail(reading, b.readingStart, b.readingEnd);
   }
   // Recheck polarity and the exact constant operand of the outer
   // comparison. Construct the allowed spellings from a 256-bit value.
@@ -2714,12 +3933,7 @@ function exactEntry(model, key) {
   const layout = model.layouts?.find(item => item.selector === selector);
   if (!layout?.branch || model.a.layouts.filter(item =>
     typeof item?.selector === "string" && item.selector.toLowerCase() === selector).length !== 1) return;
-  // Check the claimed key at its own comparison, never search the body
-  // for a matching string. Small uint256 literals may be decimal.
-  const test = model.reading.slice(layout.readingStart, layout.readingEnd);
-  const literal = /^\((0x[\da-f]+|\d+) [!=]= | [!=]= (0x[\da-f]+|\d+)\)$/.exec(test);
-  if (literal && Number(literal[1] ?? literal[2]) === Number(selector) && displayedOperation(test, "=="))
-    return selector;
+  if (selectorOperation(model.reading, layout)) return selector;
 }
 
 function entryLink(model) {

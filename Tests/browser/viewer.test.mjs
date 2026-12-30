@@ -2044,6 +2044,36 @@ test("entry links reject malformed, duplicate, ambiguous or unpaired locations w
   await fallback(source, key, rows => { rows[1].branch.end++; });
   await fallback(source, key, rows => { rows.push({...rows[1], branch: null}); });
   await fallback(source, "0x12345678", rows => { rows[1].selector = "0x12345678"; });
+  // A selector can be the first operand of a checked short-circuit
+  // condition. Its selected arm starts before that comparison.
+  const together = "0x365f3560e01c8063112233401460335780635566778814601d575f5ffd5b60208210156029575f5ffd5b6004355f5260205ff35b00";
+  const opposed = "0x365f3560e01c80631122334014602d578063556677881415602f575b602082106033575b6004355f5260205ff35b005b5f5ffd5b5f5ffd";
+  for (const input of [together, opposed]) {
+    const next = page.waitForResponse(api);
+    await page.goto(origin + "/decompiler?source=" + input + "&entry=" + key);
+    const {artifact} = await (await next).json();
+    await code.waitFor();
+    const {branch, params, readingStart} = artifact.layouts[1];
+    assert.ok(branch.readingStart < readingStart && params.length === 1);
+    assert.equal(await page.locator("#section-select").inputValue(), "arm-1");
+    assert.equal(await notice.isVisible(), false);
+    const f = artifact.formal;
+    assert.equal(await code.textContent(), excerpt(f.reading, branch.readingStart, branch.readingEnd));
+    assert.match(await code.textContent(), input === together ? /^unless \(.* && / : /^if \(.* \|\| /);
+    await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), excerpt(f.text, branch.start, branch.end));
+  }
+  // Keep both projections aligned while corrupting the selected extent
+  // or the word. The optional link must disappear in all three cases.
+  await fallback(together, key, rows => {
+    rows[1].branch.start += "@gas(3, 3, 3, 3, 10) ".length;
+  });
+  await fallback(together, key, rows => {
+    rows[1].branch.end--; rows[1].branch.readingEnd--;
+  });
+  await fallback(together, key, rows => {
+    Object.assign(rows[1].params[0], {word:1, offset:36});
+  });
   await fallback("0x00", key);
   await page.goto(origin + "/decompiler?source=0xf1&entry=" + key);
   await notice.waitFor();
@@ -3999,6 +4029,79 @@ test("an image update shifts the word returned alongside the bytes",
   }
 });
 
+test("an image update retains the paid arithmetic in a copy source or stored word",
+    {timeout: watchdog(45000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser), errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  const api = origin + "/api/artifact", code = page.locator("#formal-code");
+  // The helper returns a word and an image. CALLDATACOPY consumes
+  // the word in an offset. MSTORE consumes it with a negative addend
+  // or after a paid store and load of that very word in the helper.
+  for (const example of ["copy", "minus", "reload"]) {
+    const copy = example === "copy", reload = example === "reload";
+    let src = "335f52";
+    for (let i = 0; i < 7; i++) {
+      src += (copy ? "6010" : "") + "60" + (45 + i).toString(16) + "5f35";
+      src += "806020526003018060405260040180606052600501806080526006018060a0526007018060c052";
+      if (reload) src += "604052604051";
+      const consumer = copy ? "019037" : reload ? "01815250" : "1901815250";
+      src += "60" + (67 + i).toString(16) + consumer + "60a05fa0";
+    }
+    const response = page.waitForResponse(api);
+    await page.goto(origin + "/decompiler?source=0x" + src + "00");
+    const {artifact} = await (await response).json();
+    const f = artifact.formal, expr = copy || reload ? "(67 + x6)" : "(x6 - 68)";
+    const rhs = copy ? "slice_zero_padded(evm.calldata(), " + expr + ", 16)" : "pack_bytes<uint256>(" + expr + ")";
+    const target = "buffer = overlay(x4, 45, " + rhs + ")";
+    const loc = artifact.mapping.find(m => m.role === "value" && f.text.slice(m.start, m.end) === expr);
+    const write = artifact.mapping.find(m => m.role === "statement" && f.text.slice(m.start, m.end) === target);
+    assert.ok(loc && write && loc.step < write.step);
+    assert.equal(f.certificate.rows[loc.step].opcode, 1);
+    assert.equal(f.certificate.rows[write.step].opcode, copy ? 0x37 : 0x52);
+    await code.waitFor();
+    for (const full of [false, true]) {
+      if (full) await page.locator("#toggle-gas").click();
+      assert.equal(await code.textContent(), full ? f.text : f.reading);
+      assert.equal(await code.locator('[data-occurrence="' + loc.id + '"]').textContent(), expr);
+    }
+    const reject = async (alter, conflict) => {
+      const bad = structuredClone(artifact);
+      alter(bad);
+      await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact:bad}}), {times:1});
+      await page.reload();
+      await page.locator("#artifact-progress").filter({hasText:conflict}).waitFor();
+      assert.ok(await page.locator("#artifact-result").isHidden());
+    };
+    const misplaced = "缓冲区写入、费用与来源位置不一致";
+    for (const wrong of [expr.replace(/6[78]/, "69"), expr.replace("x6", "x1"), expr.replace(/6[78]/, "x1")]) {
+      await reject(({formal}) => {
+        for (const key of ["reading","text"]) formal[key] = formal[key].replace(expr, wrong);
+      }, misplaced);
+    }
+    if (reload) {
+      const links = [loc.step - 4, loc.step - 2].map(step =>
+        artifact.mapping.find(m => m.role === "resource" && m.step === step));
+      assert.deepEqual(links.map(m => f.certificate.rows[m.step].opcode), [0x52, 0x51]);
+      await reject(({formal}) => {
+        for (const {start, end} of links) {
+          assert.equal(formal.text.slice(start, end), "memory(3, 64, 32, 0)");
+          formal.text = formal.text.slice(0, start) + "memory(3, 65, 32, 0)" + formal.text.slice(end);
+        }
+      }, misplaced);
+    }
+    await reject(({mapping}) => mapping.splice(artifact.mapping.indexOf(loc), 1), misplaced);
+    await reject(({formal}) => {
+      const fee = copy ? "memory(3, 45, 16, 3)" : "memory(3, 45, 32, 0)";
+      formal.text = formal.text.replace(fee, fee.replace("45", "46"));
+      assert.notEqual(formal.text, f.text);
+    }, "函数声明、调用位置与正文不一致");
+  }
+  assert.deepEqual(errors, []);
+});
+
 test("a paid helper takes the preceding byte result and installs its own image",
     {timeout: watchdog(45000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
@@ -5458,6 +5561,75 @@ test("the counter test, memory read and next index keep their instruction links"
   assert.deepEqual(errors, []);
 });
 
+test("a shared decoder keeps both paid failure paths at the caller's single revert",
+    {timeout:watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const api = origin + "/api/artifact";
+  const browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser);
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  const code = page.locator("#formal-code"), progress = page.locator("#artifact-progress");
+
+  // Eight return addresses reuse a two-word decoder. The CALLER branch
+  // in the second program moves the same bindings one level deeper.
+  for (const [source, indent, pcs] of [
+    ["0x365f5f376032602d8080808080805b343615602a578060200190516021575f5ffd5b5180602a575f5ffd5b90565b50600e565b00", "", [32,41]],
+    ["0x33600557005b365f5f37603860338080808080805b3436156030578060200190516027575f5ffd5b51806030575f5ffd5b90565b506014565b00", "  ", [38,47]]
+  ]) {
+    const reply = page.waitForResponse(api);
+    await page.goto(origin + "/decompiler?source=" + source);
+    const {artifact} = await (await reply).json();
+    assert.equal(artifact.source, source);
+    const {reading, text, certificate:{functions:[def], rows}} = artifact.formal;
+    assert.equal(def.calls.length, 8);
+    const body = reading.slice(def.body.readingStart, def.body.readingEnd);
+    assert.equal(body.match(/\(0, false\)/g)?.length, 2);
+    const exits = artifact.mapping.filter(m => m.role === "statement" && rows[m.step].opcode === 0xfd);
+    for (const call of def.calls) {
+      const pair = exits.filter(m => m.start === text.indexOf('revert hex""', call.end));
+      assert.deepEqual(pair.map(m => m.origins[0].pc), pcs);
+      assert.ok(pair.every(m => m.readingStart === reading.indexOf('revert hex""', call.readingEnd)));
+    }
+    const first = def.calls[0];
+    const [,value,flag] = /let \((x\d+), (x\d+)\) = $/.exec(reading.slice(0, first.readingStart));
+    assert.ok(reading.startsWith(';\n' + indent + 'unless ' + flag + ' { revert hex"" };', first.readingEnd));
+    await page.locator('#artifact[aria-busy="false"]').waitFor();
+    assert.equal(await progress.textContent(), "");
+    assert.ok(await code.isVisible());
+    assert.equal(await code.textContent(), reading);
+    await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), text);
+
+    const reject = async (edit, message) => {
+      const changed = structuredClone(artifact);
+      edit(changed);
+      await page.route(api, route => route.fulfill({json:{analysisMs:1,artifact:changed}}), {times:1});
+      const sent = page.waitForResponse(api);
+      await page.locator("#raw-lookup .submit").click();
+      await sent;
+      await progress.filter({hasText:message}).waitFor();
+      assert.ok(await page.locator("#artifact-result").isHidden());
+    };
+    const [a,b] = exits.slice(0, 2).map(m => artifact.mapping.indexOf(m));
+    for (const i of [a,b]) await reject(x => x.mapping.splice(i,1), "短路检查");
+    await reject(x => { x.mapping[b].origins = x.mapping[a].origins; }, "短路检查");
+    // Equal PUSH0 prices still belong to different failure leaves.
+    await reject(({mapping}) => {
+      const fee = i => mapping.find(m => m.id === (mapping[i].step - 1) + ".resource");
+      const {start,end,readingStart,readingEnd} = fee(a);
+      Object.assign(fee(b), {start,end,readingStart,readingEnd});
+    }, "短路检查");
+    await reject(x => { x.formal.text = text.replace("@gas(2, 2) (0, false)", "@gas(2, 3) (0, false)"); }, "资源检查点");
+    await reject(({formal}) => {
+      for (const key of ["reading","text"])
+        formal[key] = formal[key].replace("unless " + flag, "unless " + value);
+    }, "函数声明、调用位置与正文不一致");
+  }
+  assert.deepEqual(errors, []);
+});
+
 test("adjacent guards require the complete ordered prices and both physical failures",
     {timeout:watchdog(45000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
@@ -5587,6 +5759,104 @@ test("adjacent guards require the complete ordered prices and both physical fail
     }
   }
   assert.deepEqual(errors, []);
+});
+
+test("field comparisons follow the actual packed word, mask and return target",
+    {timeout:watchdog(45000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const api = origin + "/api/artifact";
+  const browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport:{width:390, height:844}});
+  const code = page.locator("#formal-code");
+  const mask = "73" + "ff".repeat(20) + "16";
+  const packed = "cast<address>((x1 >> 8))";
+  const returned = "((3 <= x2) || (x2 <= 1))";
+  const samples = [
+    // DIV by 256 and SHR by eight yield the same reading. The source
+    // operation and its price remain distinct.
+    ["365f546101009004" + mask + "3314610027575f5ffd5b801515610032575f5ffd5b5f5500", packed, 4, "5"],
+    ["365f5460081c" + mask + "3314610025575f5ffd5b801515610030575f5ffd5b5f5500", packed, 0x1c, "3"],
+    ["365f5433600160a060020a03908116911614610019575f5ffd5b801515610024575f5ffd5b5f5500", "cast<address>(x1)"],
+    // The earlier caller, empty range and reloaded word keep
+    // different operation sites, even when the reading reuses them.
+    ["36335f5533321461000e575f5ffd5b801515610019575f5ffd5b5f5500", "(evm.origin() == x1)"],
+    ["36335f52608051600160a060020a03163314610019575f5ffd5b801515610024575f5ffd5b5f5500",
+      "cast<address>(0)"],
+    ["36365f5f37608051600155608051600255608051600355608051600455608051600160a060020a03163314610032575f5ffd5b80151561003d575f5ffd5b5f5500",
+      "cast<address>(x2)"],
+    ["365f5433031561000d575f5ffd5b801515610018575f5ffd5b5f5500", "(evm.caller() == x1)"],
+    ["365f5433181561000d575f5ffd5b801515610018575f5ffd5b5f5500", "(evm.caller() == x1)"],
+    ["365b34151561003f575b60208110151561003f575b61001c61002a565b600181111561003f575b5f55005b600435806003111561003f579063ffffffff16565b5f5ffd", returned],
+    ["365b341515610040575b602081101515610040575b61001c61002a565b6001811115610040575b5f55005b6004358060031115610040579060010160019003565b5f5ffd", returned]
+  ];
+  for (const [src, phrase, operation, price] of samples) {
+    const reply = page.waitForResponse(api);
+    await page.goto(origin + "/decompiler?source=0x" + src);
+    const {artifact} = await (await reply).json();
+    const {text, reading, certificate:{rows}} = artifact.formal;
+    await code.waitFor();
+    assert.equal(await code.textContent(), reading);
+    assert.ok(reading.includes(phrase));
+    const op = phrase === returned ? "||" : "&&";
+    const exits = artifact.mapping.filter(m => m.role === "statement" && rows[m.step].opcode === 0xfd).slice(-2);
+    assert.equal(exits.length, 2);
+    const labels = exits.map((m, i) => (i ? "右侧" : "左侧") + "失败 · PC " + rows[m.step].pc);
+    await inspectToken(page, code, op, reading.lastIndexOf(op));
+    assert.deepEqual(await page.locator("#term-inputs button").allTextContents(), labels);
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => getSelection().removeAllRanges());
+    await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), text);
+    const reject = async change => {
+      const bad = structuredClone(artifact);
+      change(bad);
+      await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact:bad}}), {times:1});
+      await page.reload();
+      await page.locator("#artifact-progress").filter({hasText:/短路检查|资源检查点|位置不一致/}).waitFor();
+      assert.ok(await page.locator("#artifact-result").isHidden());
+    };
+    if (operation) {
+      const step = rows.findIndex(r => r.opcode === operation);
+      const value = artifact.mapping.find(m => m.step === step && m.role === "value");
+      const cost = artifact.mapping.find(m => m.step === step && m.role === "resource");
+      assert.equal(text.slice(value.start, value.end), "(x1 >> 8)");
+      assert.equal(text.slice(cost.start, cost.end), price);
+      await reject(({formal}) => {
+        for (const view of ["text", "reading"])
+          formal[view] = formal[view].replace("x1 >> 8", "x1 >> 9");
+      });
+      await reject(({mapping}) => { mapping[artifact.mapping.indexOf(value)].precision = "conservative"; });
+    } else if (phrase === returned) {
+      // An otherwise valid JUMPDEST is no evidence for the computed
+      // destination. Replace the saved address with the callee's PUSH.
+      await reject(({formal, mapping}) => {
+        const r = formal.certificate.rows;
+        const i = r.findIndex(row => row.opcode === 0x56);
+        const use = step => mapping.find(m => m.step === step && m.role === "resource");
+        r[i-2] = r[i-1];
+        use(i-2).origins = use(i-1).origins;
+      });
+    } else if (phrase === "(evm.origin() == x1)") {
+      await reject(({formal}) => {
+        for (const view of ["text", "reading"])
+          formal[view] = formal[view].replace("let x1 = evm.caller()", "let x1 = evm.origin()");
+      });
+    } else if (phrase === "cast<address>(0)" || phrase === "cast<address>(x2)") {
+      await reject(({formal}) => {
+        for (const view of ["text", "reading"])
+          formal[view] = formal[view].replace(phrase, phrase.replace(/0|2/, "1"));
+      });
+      const reads = artifact.mapping.filter(m => m.role === "resource" && rows[m.step].opcode === 0x51);
+      const last = reads.at(-1);
+      assert.equal(text.slice(last.start, last.end), "memory(3, 128, 32, 0)");
+      await reject(({formal}) => {
+        formal.text = text.slice(0, last.start) + "memory(3, 129, 32, 0)" + text.slice(last.end);
+      });
+    } else if (text.includes("exponent(10, 160)")) {
+      await reject(({formal}) => { formal.text = text.replace("exponent(10, 160)", "exponent(10, 159)"); });
+    }
+  }
 });
 
 test("forwarded guard operands and prices follow a return to a second pair",
