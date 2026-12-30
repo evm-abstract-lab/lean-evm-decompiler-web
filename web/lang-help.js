@@ -89,9 +89,7 @@ function sectionLines(excerpt, text) {
 
 // Locate the same UTF-16 character in the untrimmed source. Clipped
 // entries may start in a binding and omit indentation from every line.
-function callArguments(code, range, excerpt, resolve) {
-  if (!resolve) return;
-  const name = range.toString();
+function termPosition(code, range, excerpt) {
   const offset = textOffset(code, range), text = code.textContent;
   let source = text, at = offset;
   if (excerpt) {
@@ -101,6 +99,15 @@ function callArguments(code, range, excerpt, resolve) {
     source = excerpt.source;
     at = row.full + offset - row.local;
   }
+  return {source, at, offset, text};
+}
+
+function callArguments(code, range, excerpt, resolve) {
+  if (!resolve) return;
+  const name = range.toString();
+  const position = termPosition(code, range, excerpt);
+  if (!position) return;
+  const {source, at, offset, text} = position;
   const call = resolve(name, source, at);
   if (!call || !text.startsWith(call.raw, offset)) return;
   const links = [], seen = new Set();
@@ -303,7 +310,7 @@ export function createTermHelp(code) {
   const button = $("term-help"), card = $("term-card");
   const jump = $("term-jump"), inputs = $("term-inputs");
   const prev = $("term-prev"), next = $("term-next");
-  let active = null, returnFocus = null, timer, excerpt, resolveCall;
+  let active = null, returnFocus = null, timer, excerpt, resolveCall, resolveGuard;
   button.title = $("term-tip").textContent;
 
   function atPoint(x, y) {
@@ -371,6 +378,13 @@ export function createTermHelp(code) {
   function trace(hit) {
     inputs.replaceChildren();
     const links = hit.local?.external ? [] : hit.call?.links ?? hit.store?.links ?? hit.local?.links ?? [];
+    if (hit.guard) {
+      inputs.hidden = false;
+      for (const {label, visit} of hit.guard.targets) {
+        control(label, label, () => { close(); visit(); });
+      }
+      return;
+    }
     inputs.hidden = !hit.parent && !links.length;
     if (inputs.hidden) return;
     function control(text, label, run) {
@@ -419,6 +433,10 @@ export function createTermHelp(code) {
     if (fn && !hit.call) hit = {...hit, call:callArguments(code, range, excerpt, resolveCall)};
     if (!hit.store && entry.signature.startsWith("abi.packed_store<"))
       hit = {...hit, store:storeArguments(code, range)};
+    if (resolveGuard && /^(?:unless|if|&&|\|\||revert|invalid)$/.test(range.toString())) {
+      const position = termPosition(code, range, excerpt);
+      if (position) hit = {...hit, guard:resolveGuard(position.source, position.at)};
+    }
     active = hit;
     // Each actual field is named again in the ordered list. Leave room
     // for the source buttons even on a narrow screen with full-width words.
@@ -426,17 +444,17 @@ export function createTermHelp(code) {
     signature.textContent = hit.store ? "abi.packed_store(…) → bytes" : entry.signature;
     signature.title = hit.store ? entry.signature : "";
     const role = fn && $("section-" + fn)?.dataset.summary;
-    $("term-summary").textContent = hit.store ?
+    $("term-summary").textContent = hit.guard?.summary ?? (hit.store ?
       "每项写入完整的 32 字节大端字，后写覆盖先写。类型只标注字段前缀宽度。" :
-      role ? "语法线索 · " + role : entry.summary;
+      role ? "语法线索 · " + role : entry.summary);
     $("term-rule").hidden = !!hit.store;
-    $("term-rule").textContent = hit.call?.offset ?? entry.rule;
-    $("term-example").textContent = hit.call?.bindings ?? hit.store?.bindings ?? entry.example;
+    $("term-rule").textContent = hit.guard?.rule ?? hit.call?.offset ?? entry.rule;
+    $("term-example").textContent = hit.guard?.example ?? hit.call?.bindings ?? hit.store?.bindings ?? entry.example;
     trace(hit);
     jump.hidden = !hit.openCall && (!hit.local || hit.local.atDefinition);
     jump.textContent = hit.openCall ? "查看函数定义" : hit.returning ? "回到引用" :
       hit.local?.external ? "查看全文声明" : "查看声明";
-    $("term-sample-label").textContent = hit.local ? "声明" : hit.store ? "本次写入顺序" : hit.call ?
+    $("term-sample-label").textContent = hit.guard ? "当前检查" : hit.local ? "声明" : hit.store ? "本次写入顺序" : hit.call ?
       "形参 ← 本次实参" + (hit.call.paid ? " · 省略前置计费" : "") : "示例";
     const source = $("term-source");
     source.textContent = "Lean 定义 · " + entry.path.split("/").at(-1) + ":" + entry.line + " ↗";
@@ -498,7 +516,8 @@ export function createTermHelp(code) {
         if (local) return browse({range: range.cloneRange(), entry: local.entry, local});
       }
       if (node === range.endContainer && node.nodeType === Node.TEXT_NODE && code.contains(node) &&
-          (variable || selected.startsWith("abi.packed_store<") || /^(?:\|\||&&|f\d+)$/.test(selected))) {
+          (variable || selected.startsWith("abi.packed_store<") || /^(?:\|\||&&|f\d+)$/.test(selected) ||
+            resolveGuard && /^(?:unless|if|revert|invalid)$/.test(selected))) {
         for (const match of node.data.matchAll(lexeme)) {
           if (match.index > range.startOffset) break;
           if (match.index === range.startOffset && match[0] === range.toString())
@@ -618,9 +637,10 @@ export function createTermHelp(code) {
   code.addEventListener("scroll", onScroll);
   window.addEventListener("scroll", onScroll);
   window.addEventListener("resize", close);
-  return {atPoint, show, close, setExcerpt(context) { excerpt = context; }, setVersion(version, resolve) {
+  return {atPoint, show, close, setExcerpt(context) { excerpt = context; }, setVersion(version, resolve, guard) {
     close();
     resolveCall = resolve;
+    resolveGuard = guard;
     excerpt = null;
     button.hidden = version !== languageVersion;
     if (button.hidden) code.removeAttribute("aria-describedby");

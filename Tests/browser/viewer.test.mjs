@@ -5102,6 +5102,129 @@ test("SSA language exports show conditional message calls and dynamic fees", {ti
   assert.deepEqual(errors, []);
 });
 
+test("adjacent guards require the complete ordered prices and both physical failures",
+    {timeout:watchdog(45000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const api = origin + "/api/artifact";
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport:{width:320, height:760}});
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  const code = page.locator("#formal-code");
+  for (const [source, op, pcs, terminal, amount] of [
+    ["0x365b341561000f575f5f5f5e5f5ffd5b6020811015610020575f5f5f5e5f5ffd5b5f5500", "&&", [14,31], "revert", "0"],
+    ["0x365b341561000e575f805e5f5ffd5b602081101561001e575f805e5f5ffd5b5f5500", "&&", [13,29], "revert", "x0"],
+    ["0x365b341561000e575f5f525f5ffd5b602081101561001e575f5f525f5ffd5b5f5500", "&&", [13,29], "revert"],
+    ["0x365b3415610016575b6020811015610018575b5f55005bfe5bfe", "||", [23,25], "invalid"],
+    ["0x365b341561000957fe5b602081101561001457fe5b5f5500", "&&", [8,19], "invalid"]
+  ]) {
+    const reply = page.waitForResponse(api);
+    await page.goto(origin + "/decompiler?source=" + source);
+    const {artifact} = await (await reply).json();
+    const {text,reading,certificate:{rows}} = artifact.formal;
+    const jumps = artifact.mapping.filter(m => m.role === "statement" && rows[m.step].opcode === 0x57);
+    const exits = artifact.mapping.filter(m => m.role === "statement" && pcs.includes(rows[m.step].pc));
+    assert.equal(jumps.length, 2);
+    assert.equal(exits.length, 2);
+    assert.deepEqual(exits.map(m => rows[m.step].pc), pcs);
+    assert.equal(exits[0].start, exits[1].start);
+    assert.equal(exits[0].readingStart, exits[1].readingStart);
+    await code.waitFor();
+    assert.equal(await code.textContent(), reading);
+    await inspectToken(page, code, op, reading.indexOf(op));
+    const labels = ["左侧失败 · PC " + pcs[0], "右侧失败 · PC " + pcs[1]];
+    const targets = page.locator("#term-inputs button");
+    assert.deepEqual(await targets.allTextContents(), labels);
+    assert.match(await page.locator("#term-summary").textContent(), /跳过右侧的判断和费用/);
+    assert.match(await page.locator("#term-rule").textContent(), op === "&&" ? /左侧为真/ : /左侧为假/);
+    await targets.last().click();
+    const linked = page.locator("#physical-rows .linked");
+    assert.equal(await linked.getAttribute("data-pc"), String(pcs[1]));
+    await page.locator("#occurrence-links .guard-link").first().click();
+    assert.equal(await linked.getAttribute("data-pc"), String(pcs[0]));
+    await page.locator("#close-source").click();
+    await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), text);
+    await inspectToken(page, code, terminal, exits[0].start);
+    assert.deepEqual(await targets.allTextContents(), labels);
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => getSelection().removeAllRanges());
+
+    const copy = artifact.mapping.filter(m => rows[m.step].opcode === 0x5e);
+    if (copy.length) {
+      await code.locator('[data-occurrence="' + copy[0].id + '"]').press("Enter");
+      assert.deepEqual(await page.locator("#occurrence-links .guard-link").allTextContents(), labels);
+      await page.locator("#close-source").click();
+    }
+
+    const reject = async change => {
+      const edit = structuredClone(artifact);
+      change(edit);
+      await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact:edit}}), {times:1});
+      const sent = page.waitForResponse(api);
+      await page.locator("#raw-lookup .submit").click();
+      await sent;
+      await page.locator("#artifact-progress").filter({hasText:/短路检查|资源检查点|位置不一致|正文与正式文本不一致/}).waitFor();
+      assert.ok(await page.locator("#artifact-result").isHidden());
+    };
+    await reject(a => a.mapping.splice(artifact.mapping.indexOf(exits[1]), 1));
+    await reject(a => { a.mapping = a.mapping.filter(m => !pcs.includes(rows[m.step].pc)); });
+    await reject(a => { a.mapping[artifact.mapping.indexOf(exits[1])].origins = exits[0].origins; });
+    // Swapping source rows together with their origins would give the
+    // two buttons opposite meanings while preserving the price strings.
+    await reject(a => {
+      const [left, right] = exits.map(loc => a.mapping[artifact.mapping.indexOf(loc)]);
+      const r = a.formal.certificate.rows;
+      [r[left.step],r[right.step]] = [r[right.step],r[left.step]];
+      [left.origins,right.origins] = [right.origins,left.origins];
+    });
+    await reject(a => a.mapping[artifact.mapping.indexOf(jumps[0])].origins.pop());
+    await reject(a => { a.formal.reading = reading.replace(" >= 32)", " >= 33)"); });
+    await reject(a => {
+      const wrong = op === "&&" ? "||" : "&&";
+      a.formal.text = text.replace(op, wrong);
+      a.formal.reading = reading.replace(op, wrong);
+    });
+    if (terminal === "revert") {
+      // Even after shifting every subsequent formal coordinate, adding
+      // or deleting the exit's own memory token must break the pairing.
+      const token = ", memory(0, 0, 0, 0)", end = exits[0].start - 2;
+      const remove = text.slice(end - token.length, end) === token;
+      await reject(a => {
+        const delta = remove ? -token.length : token.length;
+        a.formal.text = (remove ? text.slice(0, end + delta) : text.slice(0, end) + token) + text.slice(end);
+        for (const link of a.mapping) {
+          if (link.start > end) link.start += delta;
+          if (link.end > end) link.end += delta;
+        }
+      });
+    }
+    if (text.includes("memory(0, 0, 0, 0)")) {
+      const writers = artifact.mapping.filter(m => m.origins[0]?.kind === "byte-writer");
+      assert.equal(writers.length, 2);
+      await reject(a => a.mapping.splice(artifact.mapping.indexOf(writers[0]), 1));
+      await reject(a => a.mapping[artifact.mapping.indexOf(writers[1])].readingStart--);
+      await reject(a => { a.formal.text = text.replace("memory(0, 0,", "memory(0, 1,"); });
+    } else if (terminal === "revert") {
+      // The two MCOPY charges have distinct steps but share one complete token.
+      assert.equal(copy.length, 2);
+      assert.equal(copy[0].start, copy[1].start);
+      assert.equal(text.slice(copy[0].start, copy[0].end), "ranges(3, 0, 0, " + amount + ", 3)");
+      await reject(a => a.mapping.splice(artifact.mapping.indexOf(copy[0]), 1));
+      await reject(a => a.mapping[artifact.mapping.indexOf(copy[1])].readingEnd--);
+      await reject(a => {
+        const [i,j] = copy.map(loc => artifact.mapping.indexOf(loc));
+        [a.mapping[i],a.mapping[j]] = [a.mapping[j],a.mapping[i]];
+      });
+      await reject(a => { a.formal.text = text.replace("ranges(3, 0,", "ranges(3, 1,"); });
+      if (amount === "x0") await reject(a => { a.formal.text = text.replace(", x0, 3)", ", x1, 3)"); });
+      await reject(a => { a.formal.text = text.replace(", 10)", ", 11)"); });
+    }
+  }
+  assert.deepEqual(errors, []);
+});
+
 test("Router02 loads both complete projections and links its source with no RPC",
     {timeout: watchdog(60000)}, async t => {
   const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
@@ -5147,8 +5270,31 @@ test("Router02 loads both complete projections and links its source with no RPC"
   assert.ok(scope.x + scope.width <= pane.x + 1 && Math.abs(scope.y - pane.y) <= 1);
   assert.match(await page.locator("#outline-note").textContent(), /语法线索/);
   const empty = page.locator("#outline-rows button").first();
-  assert.equal(await empty.locator(".guard-condition").textContent(), "(evm.callvalue() == 0)");
+  const merged = "((evm.callvalue() == 0) && ((x0 - 4) >= 192))";
+  const gate = "unless " + merged + ' { revert hex"" };';
+  assert.ok(excerpt.startsWith(gate));
+  assert.equal(await empty.locator(".guard-condition").textContent(), merged);
   assert.equal(await empty.locator(".guard-direction").textContent(), "unless 条件为假");
+  const physical = Buffer.from(artifact.formal.text).subarray(arm.start, arm.end).toString();
+  const paidGate = "unless ((@gas(1) evm.callvalue() == @gas(3, 3, 3, 10) 0) && " +
+    '@gas(1, 2, 3, 3, 3, 2, 3, 3, 3, 3, 3, 3, 10) ((x0 - 4) >= 192)) { @gas(3, 3) revert hex"" };';
+  assert.ok(physical.startsWith(paidGate));
+  const firstRows = artifact.mapping.filter(loc => loc.start >= arm.start && loc.end <= arm.start + paidGate.length);
+  const jumps = firstRows.filter(loc => loc.role === "statement");
+  const row = loc => artifact.formal.certificate.rows[loc.step];
+  assert.deepEqual(jumps.map(loc => row(loc).pc), [481, 485, 504, 508]);
+  assert.deepEqual(jumps.map(loc => row(loc).opcode), [0x57, 0xfd, 0x57, 0xfd]);
+  const beforeFailure = exit => firstRows.filter(loc => exit.step - 2 <= loc.step && loc.step < exit.step);
+  const fees = [beforeFailure(jumps[1]), beforeFailure(jumps[3])];
+  assert.deepEqual(fees.map(group => group.map(loc => row(loc).pc)), [[482,484],[505,507]]);
+  assert.deepEqual(fees.map(group => group.map(loc => loc.start - arm.start)), [0,1].map(() =>
+    [paidGate.lastIndexOf("@gas") + 5, paidGate.lastIndexOf("@gas") + 8]));
+  await inspectToken(page, code, "&&", excerpt.indexOf("&&"));
+  assert.match(await page.locator("#term-rule").textContent(), /左侧为真.*右侧的 @gas/);
+  assert.equal(await page.locator("#term-example").textContent(), "左侧 (evm.callvalue() == 0)\n右侧 ((x0 - 4) >= 192)");
+  assert.deepEqual(await page.locator("#term-inputs button").allTextContents(), ["左侧失败 · PC 485","右侧失败 · PC 508"]);
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => getSelection().removeAllRanges());
   const revert = page.locator("#outline-rows button").filter({hasText:reason}).first();
   const condition = await revert.locator(".guard-condition").textContent();
   assert.ok(excerpt.includes(condition + " || revert ") || excerpt.includes("unless " + condition + " {\n"));

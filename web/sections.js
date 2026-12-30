@@ -323,7 +323,7 @@ function outlineRow(source, row, i) {
   at.textContent = row.line + " 行";
   label.textContent = row.name.split(" · evm.", 1)[0];
   const text = source.slice(row.index, row.index + 180).split("\n", 1)[0].trimEnd();
-  const guard = row.kind === "revert" && guardAt(source, row.index);
+  const guard = row.guard || row.kind === "revert" && guardAt(source, row.index);
   item.append(at, label);
   if (guard) {
     const dir = document.createElement("span");
@@ -335,7 +335,7 @@ function outlineRow(source, row, i) {
     snippet.className = "guard-condition";
     snippet.textContent = guard.condition;
     const hint = "语法线索 · " + guard.op + " 中 " + guard.condition + " " + when +
-      "（" + guard.when + "）时进入" + (guard.short ? "右侧" : "分支");
+      "（" + guard.when + "）时进入" + (guard.short ? "右侧" : "分支") + (guard.detail || "");
     item.title = hint + "\n" + text;
     item.setAttribute("aria-label", at.textContent + "，" + label.textContent + "。" + hint);
     item.append(dir);
@@ -705,7 +705,14 @@ export function mountSections(model, code, actions, signal, restore) {
       const positions = group(jump, "按当前片段的行号定位");
       const source = original.slice(start,end), rows = [];
       const n = landmarks(source,start,helpers,(line,name,from,to,helper,kind,index) => {
-        if (!helper) rows.push({line, name, from, to, index, kind, group:category(kind)});
+        if (!helper) {
+          const pair = model.guards?.[metered ? "full" : "reading"].get(from);
+          const guard = pair && {op:pair.keyword, when:!pair.pass,
+            condition:metered ? pair.priced : pair.condition,
+            detail:"。左侧为" + (pair.pass ? "真" : "假") + "才检查右侧并计费。左侧失败对应 PC " +
+              pair.pcs[0] + "，右侧失败对应 PC " + pair.pcs[1]};
+          rows.push({line, name, from, to, index, kind, guard, group:category(kind)});
+        }
         link(positions, line + " 行 · " + name, () => {
           if (!helper) return mark(from,to);
           const part = helpers.get(helper).part;
