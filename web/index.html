@@ -121,11 +121,14 @@
           <button class="outline" id="download-json" type="button">下载完整 JSON</button>
         </div>
         <div class="trace-grid">
-          <section class="trace-panel" aria-labelledby="formal-heading">
+          <section id="formal-panel" class="trace-panel" aria-labelledby="formal-heading">
             <div class="trace-heading">
               <h3 id="formal-heading">高级语言</h3>
-              <button id="toggle-gas" type="button" class="copy" aria-controls="formal-code"
-                aria-pressed="false">展开资源</button>
+              <div class="row-controls">
+                <button id="toggle-gas" type="button" class="copy" aria-controls="formal-code"
+                  aria-pressed="false">展开资源</button>
+                <button id="toggle-fullscreen" type="button" class="copy" aria-controls="formal-fullscreen">全屏阅读</button>
+              </div>
             </div>
             <p id="formal-error" class="trace-muted" hidden></p>
             <pre id="formal-code" tabindex="0" aria-label="高级语言正文"></pre>
@@ -147,6 +150,7 @@
             </div>
           </section>
         </div>
+        <dialog id="formal-fullscreen" aria-labelledby="formal-heading"></dialog>
         <section class="trace-detail" aria-labelledby="selection-heading">
           <div class="selection-head">
             <h3 id="selection-heading">静态来源</h3>
