@@ -1711,7 +1711,7 @@ test("entry links select the checked Router02 and WETH9 excerpts before the firs
       // Following the length out to the full prelude and back must
       // restore the chain, including the original reference in this arm.
       assert.ok(reading.includes("((x0 - 4) >= 160)"));
-      const from = reading.indexOf("x18 == 0");
+      const from = reading.indexOf("x18 != 0");
       assert.ok(from > 0);
       await inspectToken(page, code, "x18", from);
       await page.getByRole("button", {name:"跟踪引用 x0", exact:true}).click();
@@ -5270,7 +5270,7 @@ test("optional ABI candidates navigate both projections without changing the sou
   await page.locator("#abi-jump").click();
   assert.match((await highlighted())[0], /^\(0x11223344 == .+\)$/);
   await page.locator("#abi-selector").selectOption("0x55667788");
-  assert.match((await highlighted())[0], /^\(0x55667788 == .+\)$/);
+  assert.match((await highlighted())[0], /^\(0x55667788 != .+\)$/);
   await panel.getByRole("button", {name: /arg0/}).click();
   const h = heads[3];
   assert.deepEqual(await highlighted(), [reading.slice(h.readingStart, h.readingEnd), h.id]);
