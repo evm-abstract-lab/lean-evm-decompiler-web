@@ -1,0 +1,133 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import { chromium } from "playwright-core";
+
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const core = resolve(process.env.DECOMPILER_CORE || join(root, ".lake/packages/lean_evm_decompiler"));
+const cli = join(core, ".lake/build/bin/decompile");
+const exporter = join(root, "offline/export_page.py");
+const exec = promisify(execFile);
+const generate = (source, output, ...args) =>
+  exec("python3", [exporter, "--cli", cli, "--file", source, "--out", output, ...args]);
+
+// Tests here cover the external CLI, the two JSON decoders, the DOM and
+// download bytes. The executable language itself has a separate Lean proof.
+test("the reader checks external bytes, rejects modified packets and keeps existing files", async t => {
+  const temp = await mkdtemp(join(tmpdir(), "lean-reader-"));
+  t.after(() => rm(temp, {force: true, recursive: true}));
+  const source = join(temp, "runtime.hex"), output = join(temp, "read.html");
+  const packet = join(temp, "provided.json");
+  const runtime = "60015f5260205ff3";
+  const {stdout} = await exec(cli, ["--artifact", runtime]);
+  const ok = JSON.parse(stdout);
+  await writeFile(packet, stdout);
+  await writeFile(source, "0x6001 5F5260205FF3\n");
+  await generate(source, output, "--packet", packet);
+  const original = await readFile(output);
+  const exact = join(temp, "exact.html");
+  await generate(source, exact, "--packet", packet, "--exact");
+  assert.deepEqual(await readFile(exact), original);
+  await assert.rejects(generate(source, output), /already exists/);
+  assert.deepEqual(await readFile(output), original);
+  const reject = async (pattern, ...args) => {
+    const dest = join(temp, "rejected.html");
+    await assert.rejects(generate(source, dest, ...args), pattern);
+    await assert.rejects(access(dest), {code:"ENOENT"});
+  };
+  await writeFile(packet, stdout.trimEnd());
+  await reject(/verification/, "--packet", packet, "--exact");
+  await writeFile(packet, '{"source":"0x",' + stdout.trimStart().slice(1));
+  await reject(/duplicate field|verification/, "--packet", packet);
+  ok.formal.reading += "\n";
+  await writeFile(packet, JSON.stringify(ok));
+  await reject(/verification/, "--packet", packet);
+  await writeFile(packet, stdout);
+  await writeFile(source, "00");
+  await reject(/verification/, "--packet", packet);
+  await writeFile(source, "f1");
+  await reject(/HIR only at PC/);
+  await reject(/HIR only at PC/, "--exact");
+  for (const malformed of ["AB5", "0 x00", "f\f1", "0x0x10"]) {
+    await writeFile(source, malformed);
+    await reject(/hexadecimal runtime/);
+    await assert.rejects(exec(cli, ["--artifact","--file",source]));
+  }
+  await writeFile(source, runtime);
+  const unrestricted = join(temp, "unrestricted.html");
+  await generate(source, unrestricted, "--reading-context", "unrestricted", "--exact");
+  assert.ok((await readFile(unrestricted, "utf8")).includes('"profile":"unrestricted"'));
+});
+
+test("a single file retains the paired instruction links, local scope, and the full document", async t => {
+  const temp = await mkdtemp(join(tmpdir(), "lean-reader-"));
+  t.after(() => rm(temp, {force: true, recursive: true}));
+  const source = join(temp, "图 <script> ' &.hex");
+  const output = join(temp, "read.html");
+  const sourceBytes = await readFile(join(core, "Tests/Fixtures/weth9.hex"));
+  await writeFile(source, sourceBytes);
+  await generate(source, output);
+  const {stdout: formal} = await exec(cli, ["--formal", "--file", source], {encoding:"buffer"});
+  const browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH, headless:true});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:1350,height:895}, acceptDownloads:true});
+  const errors = [], external = [];
+  page.on("pageerror", err => errors.push(String(err)));
+  await page.route("**/*", route => {
+    if (route.request().url().startsWith("file:")) return route.continue();
+    external.push(route.request().url());
+    return route.abort();
+  });
+  page.setDefaultTimeout(10000);
+  await page.goto(pathToFileURL(output).href);
+  const code = page.locator("#code");
+  await code.locator(".line").first().waitFor();
+  assert.equal(await page.locator("h1").textContent(), "图 <script> ' &");
+  assert.equal(await page.locator("h1 script").count(), 0);
+  assert.ok(await code.locator(".line").count() <= 120);
+  const readPage = () => code.locator(".line").allTextContents();
+  const firstPage = await readPage();
+  const mapping = code.locator(".line").filter({hasText:"slot.mapping"}).first();
+  assert.match(await mapping.getAttribute("data-note"), /根槽 3 和键 x2/);
+  await page.locator("#annotations").uncheck();
+  assert.equal(await code.locator("[data-note]").count(), 0);
+  assert.deepEqual(await readPage(), firstPage);
+  await page.locator("#annotations").check();
+  assert.deepEqual(await readPage(), firstPage);
+  await code.getByText("slot.mapping", {exact:true}).first().click();
+  assert.match(await page.locator("#definition").textContent(), /槽号/);
+  await page.locator("#more summary").click();
+  assert.match(await page.locator("#formula").textContent(), /EvmLang\/.*\.lean/);
+  await code.locator(".line.marked .local").filter({hasText:/^x2$/}).click();
+  assert.match(await code.locator(".line.marked").textContent(), /let x2 = evm\.caller/);
+  assert.equal(await code.locator(".local.linked").count(), 3);
+  await page.locator("#note button").click();
+  assert.match(await code.locator(".marked").textContent(), /slot\.mapping/);
+  const writes = page.locator("#index button").filter({hasText:"存储写入"});
+  await writes.click();
+  assert.match(await code.locator(".marked").textContent(), /evm\.sstore/);
+  const first = await code.locator(".marked").getAttribute("data-num");
+  await writes.click();
+  assert.notEqual(await code.locator(".marked").getAttribute("data-num"), first);
+  await writes.click({modifiers:["Shift"]});
+  assert.equal(await code.locator(".marked").getAttribute("data-num"), first);
+  await code.locator(".marked").click({position:{x:18,y:10}});
+  await page.locator("#instr button").filter({hasText:"1164 SSTORE"}).click();
+  assert.equal(await page.locator("#at").inputValue(), "1164");
+  await page.locator("#text").click();
+  assert.match(await code.locator(".marked").textContent(), /evm\.sstore/);
+  assert.ok(await page.locator("#annotations").isDisabled());
+  assert.equal(await code.locator("[data-note]").count(), 0);
+  const downloaded = page.waitForEvent("download");
+  await page.locator("#download").click();
+  assert.deepEqual(await readFile(await (await downloaded).path()), formal);
+  await page.setViewportSize({width:390,height:790});
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  assert.deepEqual(external, []);
+  assert.deepEqual(errors, []);
+});

@@ -305,12 +305,12 @@ value(">=", 412, "(a >= b) → bool", "检查左边是否大于或等于右边�
   "按无符号数比较，a ≥ b 时为 true，否则为 false。", "(3 >= 4) → false");
 value("!", 408, "!(b) → bool", "把布尔条件取反。",
   "true 变为 false，false 变为 true。", "!(false) → true");
-machine("&&", 125, "(a && b) → bool", "两边都为真时才为真。左边为假时跳过右边。",
-  "先求 a。若为 false 就返回 false，否则求 b 并返回其结果。",
-  "(false && true) → false");
-machine("||", 126, "(a || b) → bool", "任一条件为真即可。左边为真时跳过右边。",
-  "先求 a。若为 true 就返回 true，否则求 b 并返回其结果。",
-  "(true || false) → true");
+machine("&&", 125, "(a && b) → bool", "短路与。左侧只求值一次。为假时返回 false，为真时才求右侧并使用其结果。",
+  "只有 a 为 true 才会执行右侧的 revert，包括计算回滚数据。外层 @gas 在判断前检查，跳过右侧也会跳过右侧的 @gas。支付失败会先触发 OutOfGas。",
+  '(false && true) → false\n(true && revert hex"") → 回滚');
+machine("||", 126, "(a || b) → bool", "短路或。左侧只求值一次。为真时返回 true，为假时才求右侧并使用其结果。",
+  "只有 a 为 false 才会执行右侧的 revert，包括计算回滚数据。外层 @gas 在判断前检查，跳过右侧也会跳过右侧的 @gas。支付失败会先触发 OutOfGas。",
+  '(true || false) → true\n(false || revert hex"") → 回滚');
 op("evm.exp", 61, "evm.exp(a, b) → uint256", "求 a 的 b 次方，保留低 256 位。",
   "结果为 a^b mod 2^256。指数为 0 时结果为 1，包括 0^0。", "evm.exp(2, 8) → 256\nevm.exp(2, 256) → 0");
 op("evm.not", 97, "evm.not(x) → uint256", "翻转整整 256 位，每位的 0 和 1 互换。",
@@ -708,8 +708,9 @@ function layoutTerm(name, list) {
 const codecPattern = entries("Codec", templates);
 codecPattern("localRange", 666, "xA..xB", "连续的局部变量，包含起点和终点。",
   "从起始编号到末尾依次展开。每个变量保持独立的位置和类型，最多 128 项。", "x3..x6 → x3, x4, x5, x6");
-codecPattern("repeatedType", 708, "uint256*N", "循环返回的一组 256 位无符号整数。",
-  "星号右侧是结果个数，按声明顺序展开。", "uint256*3 → uint256, uint256, uint256");
+codecPattern("repeatedType", 708, "uint256*N", "连续 N 个结果的类型都是 uint256。",
+  "函数或循环的结果类型中，星号右侧是重复次数。每项都是一个 256 位无符号整数。",
+  "uint256*3 → uint256, uint256, uint256");
 
 export function describeTerm(token) {
   if (typeof token !== "string") return null;
@@ -720,8 +721,10 @@ export function describeTerm(token) {
     return size >= 3n && size <= 128n ? {...templates.get("localRange"), signature: token} : null;
   }
   const repeated = /^uint256\*([1-9]\d{0,2})$/.exec(token);
-  if (repeated && Number(repeated[1]) >= 3 && Number(repeated[1]) <= 128)
-    return {...templates.get("repeatedType"), signature: token};
+  if (repeated && Number(repeated[1]) >= 3 && Number(repeated[1]) <= 128) {
+    const term = templates.get("repeatedType");
+    return {...term, signature: token, summary: term.summary.replace("N", repeated[1])};
+  }
   const slot = /^(slot\.(?:mapping|mapping_bytes|array|strided|offset))\.[a-zA-Z_]\w*$/.exec(token);
   if (slot) {
     const term = terms.get(slot[1]);

@@ -11,25 +11,78 @@ private def indexPage := include_str "web" / "index.html"
     an RPC request or a second bytecode copy in the viewer repository. Only
     the two explicit sample pages include a hex image. -/
 private def home (sample : Option String) : String :=
-  let src := match sample with
+  let (title,src) := match sample with
     | some "router02" =>
-      include_str ".lake" / "packages" / "lean_evm_decompiler" / "Tests" / "Fixtures" / "router02.hex"
+      ("Router02", include_str ".lake" / "packages" / "lean_evm_decompiler" / "Tests" / "Fixtures" / "router02.hex")
     | some "weth9" =>
-      include_str ".lake" / "packages" / "lean_evm_decompiler" / "Tests" / "Fixtures" / "weth9.hex"
-    | _ => ""
+      ("WETH9", include_str ".lake" / "packages" / "lean_evm_decompiler" / "Tests" / "Fixtures" / "weth9.hex")
+    | _ => ("","")
   let hex := src.trimAscii.toString
   if hex.isEmpty || !(hex.toList.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')) then indexPage
-  else indexPage.replace "</textarea>" ("0x" ++ hex ++ "</textarea>")
+  else
+    let tag := "<textarea id=\"raw-source\""
+    let named := tag ++ " data-example=\"" ++ title.toLower ++ "\" data-title=\"" ++ title ++ "\""
+    (indexPage.replace tag named).replace "</textarea>" ("0x" ++ hex ++ "</textarea>")
 
 private def style := include_str "web" / "viewer.css"
 private def script := include_str "web" / "viewer.js"
 private def explorer := include_str "web" / "artifact.js"
+private def sections := include_str "web" / "sections.js"
 private def langHelp := include_str "web" / "lang-help.js"
 private def langSemantics := include_str "web" / "lang-semantics.js"
 
-private def respond (status : Status) (mime body : String) : ContextAsync (Response Body.Any) :=
-  (Response.new.status status |>.header! "Content-Type" mime |>.header! "Cache-Control" "no-store"
-    |>.header! "X-Content-Type-Options" "nosniff" |>.fromBytes body.toUTF8)
+/-- A small first write lets the connection start draining while the remaining
+    bytes are pulled in larger pieces. The size advertised stays exact. -/
+private def responsePiece (data : ByteArray) (start : Nat) : ByteArray × Nat :=
+  let stop := min data.size (start + if start == 0 then 32768 else 1048576)
+  (data.extract start stop, stop)
+
+private theorem responsePiece_spec (data : ByteArray) (start : Nat) (h : start < data.size) :
+    let (part, stop) := responsePiece data start
+    start < stop ∧ stop ≤ data.size ∧ part.size = stop - start ∧
+      part ++ data.extract stop data.size = data.extract start data.size := by
+  unfold responsePiece
+  dsimp only
+  generalize hk : (if start == 0 then 32768 else 1048576 : Nat) = k
+  have : 0 < k := by split at hk <;> omega
+  refine ⟨by omega, by omega, ?_, ?_⟩
+  · rw [ByteArray.size_extract]
+    omega
+  · exact (ByteArray.extract_eq_extract_append_extract _ (by omega) (by omega)).symm
+
+/-- Pull directly from the immutable result without starting a producer task.
+    The selector consumes bytes only after it wins the race. -/
+private def responseBody (data : ByteArray) : Async Body.Any := do
+  let cursor ← Mutex.new (0 : Nat)
+  let take : Async (Option Chunk) := cursor.atomically do
+    let start ← get
+    if start ≥ data.size then return none
+    let (part, stop) := responsePiece data start
+    set stop
+    return some (.ofByteArray part)
+  let ready : Selector (Option Chunk) := {
+    tryFn := some <$> take
+    registerFn := fun waiter => waiter.race (pure ()) fun promise => do
+      promise.resolve (.ok (← take))
+    unregisterFn := pure ()
+  }
+  return {
+    recv := take
+    close := cursor.atomically (set data.size)
+    isClosed := cursor.atomically do return (← get) ≥ data.size
+    tryRecv := some <$> take
+    recvSelector := ready
+    getKnownSize := cursor.atomically do return some (.fixed (data.size - (← get)))
+    setKnownSize := fun _ => pure ()
+  }
+
+
+private def respond (status : Status) (mime body : String) : ContextAsync (Response Body.Any) := do
+  let base := Response.new.status status |>.header! "Content-Type" mime |>.header! "Cache-Control" "no-store"
+    |>.header! "X-Content-Type-Options" "nosniff"
+  let data := body.toUTF8
+  if data.size ≤ 65536 then return ← base.fromBytes data
+  return base.body (← responseBody data)
 
 private def problem (status : Status) (code message : String) : ContextAsync (Response Body.Any) :=
   respond status "application/json; charset=utf-8"
@@ -47,6 +100,7 @@ private def handle (service : Viewer.Service) (signatures : ByteArray) (req : Re
   | "/viewer.css" => respond .ok "text/css; charset=utf-8" style
   | "/viewer.js" => respond .ok "text/javascript; charset=utf-8" script
   | "/artifact.js" => respond .ok "text/javascript; charset=utf-8" explorer
+  | "/sections.js" => respond .ok "text/javascript; charset=utf-8" sections
   | "/lang-help.js" => respond .ok "text/javascript; charset=utf-8" langHelp
   | "/lang-semantics.js" => respond .ok "text/javascript; charset=utf-8" langSemantics
   | "/api/signatures" =>

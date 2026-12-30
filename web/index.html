@@ -128,8 +128,10 @@
         <section id="formal-panel" class="trace-panel" aria-labelledby="formal-heading">
           <div class="trace-heading">
             <h3 id="formal-heading"><span aria-hidden="true">λ</span> 高级语言</h3>
-            <span class="term-hint" aria-hidden="true">悬停查词 · 点击查看来源</span>
+            <span class="term-hint" aria-hidden="true">悬停查词或变量 · 点击查看来源</span>
             <div class="row-controls">
+              <button id="toggle-sections" type="button" class="copy" aria-controls="section-nav"
+                aria-expanded="false" title="切换阅读范围" hidden>范围</button>
               <button id="toggle-abi" type="button" class="copy" aria-controls="abi-layouts"
                 aria-expanded="false" title="推断的 ABI 布局" hidden>ABI<span> 布局</span> <span id="abi-count"></span></button>
               <button id="term-help" type="button" class="copy" aria-controls="term-card" aria-haspopup="dialog"
@@ -157,8 +159,9 @@
                 <select id="abi-selector" aria-label="函数选择器" aria-controls="abi-params"></select>
                 <button id="abi-jump" type="button" class="copy" aria-controls="formal-code">定位条件 ↗</button>
               </div>
+              <div id="abi-branch"></div>
               <div id="abi-signatures" role="status"></div>
-              <p id="abi-note">代码推断未经认证。arg 按头部字编号，字节偏移含 4 字节选择器。</p>
+              <p id="abi-note">代码推断未经认证。arg 按头部字编号，偏移含 4 字节选择器。x 对应正式文件，i 表示动态下标。</p>
               <div id="abi-params" tabindex="0">
                 <table aria-label="推断的参数与证据" aria-describedby="abi-note">
                   <thead><tr><th>参数 <span id="abi-words"></span></th><th>候选类型</th><th>数据流依据</th></tr></thead>
@@ -168,9 +171,26 @@
               </div>
             </section>
           </div>
+          <nav id="section-nav" aria-label="代码范围与定位" hidden>
+            <button type="button" id="section-back" title="回到上一次阅读的位置" aria-label="回到上一次阅读的位置" disabled>←</button>
+            <select id="section-select" aria-label="阅读范围" aria-controls="formal-code"></select>
+            <button type="button" id="section-all" aria-controls="formal-code" title="在完整程序中查看当前片段">全文</button>
+            <span id="section-size"></span>
+            <button type="button" id="outline-toggle" aria-controls="section-outline" aria-expanded="false" hidden>提纲</button>
+            <select id="section-jump" aria-label="跳到当前代码中的操作" aria-controls="formal-code"></select>
+            <span id="section-context" role="status"></span>
+          </nav>
+          <div id="entry-notice" class="trace-muted" role="status" hidden>链接中的入口无法精确定位，已按默认范围打开。</div>
           <p id="formal-error" class="trace-muted" hidden></p>
-          <span id="term-tip" class="sr-only">悬停或轻点词条查看语义和示例。聚焦代码后按 F2 查词，按左右方向键切换词条，按 Esc 关闭。</span>
-          <pre id="formal-code" tabindex="0" aria-label="高级语言正文" aria-describedby="term-tip" aria-keyshortcuts="F2"></pre>
+          <span id="term-tip" class="sr-only">悬停或轻点词条查看语义和示例。选中变量后按 F2 可查看声明，并高亮该变量出现的位置。可在卡片中继续跟踪声明首行的变量引用。选中函数编号、|| 或 &amp;&amp; 后按 F2 可查看函数角色或短路规则。聚焦代码后按 F2 查词，按左右方向键切换词条，按 Esc 关闭。</span>
+          <div id="reading-panes">
+            <section id="section-outline" aria-label="当前片段的操作提纲" aria-describedby="outline-note" hidden>
+              <div id="outline-options" role="group" aria-label="筛选操作"></div>
+              <p id="outline-note"></p>
+              <div id="outline-rows" role="group" aria-label="操作位置，用上下方向键逐项定位，Home 和 End 到首尾"></div>
+            </section>
+            <pre id="formal-code" tabindex="0" aria-label="高级语言正文" aria-describedby="term-tip" aria-keyshortcuts="F2"></pre>
+          </div>
           <aside id="term-card" role="dialog" tabindex="-1" aria-labelledby="term-signature"
             aria-describedby="term-summary term-rule term-example" hidden>
             <button type="button" id="term-close" aria-label="关闭语义示例" title="关闭 (Esc)">×</button>
@@ -178,10 +198,12 @@
               <code id="term-signature"></code>
               <p id="term-summary"></p>
               <p id="term-rule"></p>
-              <div class="term-sample">示例<pre id="term-example"></pre></div>
+              <div class="term-sample"><span id="term-sample-label">示例</span><pre id="term-example"></pre></div>
             </div>
+            <div id="term-inputs" role="group" aria-label="追踪变量声明中的引用" hidden></div>
             <footer>
               <a id="term-source" target="_blank" rel="noopener noreferrer"></a>
+              <button type="button" id="term-jump" hidden>查看声明</button>
               <button type="button" id="term-prev" aria-label="上一个词条" title="上一个词条 (←)">←</button>
               <button type="button" id="term-next" aria-label="下一个词条" title="下一个词条 (→)">→</button>
             </footer>

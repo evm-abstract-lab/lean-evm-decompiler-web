@@ -35,6 +35,7 @@ function setUrl(mode) {
   if (!mode) return;
   const url = new URL(location.href);
   url.searchParams.set("address", address);
+  url.searchParams.delete("entry");
   if (view === "structured") url.searchParams.delete("view");
   else url.searchParams.set("view", view);
   if (readingContext === "evm64") url.searchParams.delete("context");
