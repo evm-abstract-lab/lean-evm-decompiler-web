@@ -76,6 +76,7 @@ function labelOf(body, message, def) {
   if (def.indexed) return "循环更新缓冲区 · 每轮写回索引和缓冲区，" +
     (def.imageOnly ? "返回缓冲区" : "返回循环变量和缓冲区");
   if (def.copyImage) return "向前复制整字 · 每次 32 字节，返回更新后的缓冲区";
+  if (def.copyWindow) return "向前复制整字 · 每次 32 字节，返回起点、长度和更新后的缓冲区";
   if (def.copySuffix) return "向前复制整字 · 每次 32 字节，后续操作沿用循环写入的结果";
   if (def.wordCopy) return "向前复制整字 · 每次 32 字节，返回两个游标、剩余长度和更新后的缓冲区";
   if (body === "unpack_bytes<uint256>(slice_zero_padded(x0, x1, 32))")
