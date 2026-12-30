@@ -79,6 +79,79 @@ def candidates(path, selectors):
     return result
 
 
+def function_sites(defs, raw, lines, first, past):
+    """Translate optional replayed byte ranges to line numbers and JS columns."""
+    def span(site):
+        lo, hi = site[first], site[past]
+        check(type(lo) is int and type(hi) is int and 0 <= lo < hi <= len(raw), "invalid range")
+        return lo, hi
+
+    def line_start(row):
+        return lines[row - 1] + 1 if row else 0
+
+    def invocation(call, head):
+        # The first argument can contain a nested @gas expression.
+        if not call.startswith(head) or b"\n" in call or call.count(b'"') % 2:
+            return False
+        depth = 0
+        for token in re.finditer(rb'"[^"]*"|[()]', call):
+            if token[0] == b"(":
+                depth += 1
+            elif token[0] == b")":
+                depth -= 1
+                if not depth:
+                    return token.end() == len(call)
+        return False
+
+    if not isinstance(defs, list) or not defs:
+        return []
+    # The certificate records function bodies. The declaration occupies
+    # exactly the preceding line. Never search for names in the document.
+    index, ends = [], []
+    try:
+        for i, fn in enumerate(defs):
+            lo, hi = span(fn["body"])
+            row = bisect_left(lines, lo) - 1
+            if type(fn["id"]) is not int or fn["id"] != i or row < 0:
+                return []
+            start = line_start(row)
+            if (ends and start != ends[-1] + 4) or not raw.startswith(f"fn f{i}(".encode(), start):
+                return []
+            if raw[lo - 5:lo] != b" {\n  " or raw[hi:hi + 4] != b"\n}\n\n":
+                return []
+            index.append((row, []))
+            ends.append(hi)
+
+        for i, fn in enumerate(defs):
+            head = f"f{i}(".encode()
+            previous = ends[i] + 4
+            if not isinstance(fn["calls"], list):
+                return []
+            for use in fn["calls"]:
+                lo, hi = span(use)
+                row = bisect_left(lines, lo)
+                prefix = raw[line_start(row):lo]
+                if lo < previous or not invocation(raw[lo:hi], head):
+                    return []
+                if prefix.count(b'"') % 2 or re.search(rb"[\w.]$", prefix):
+                    return []
+                # A physical site in another helper belongs to its body,
+                # even when several outer calls share that same site.
+                owner = bisect_left(ends, hi)
+                if owner == len(defs):
+                    if lo < ends[-1] + 4:
+                        return []
+                    owner = -1
+                elif lo < defs[owner]["body"][first]:
+                    return []
+                col = len(prefix.decode().encode("utf-16-le")) // 2
+                index[i][1].append((row, col, owner))
+                previous = hi
+    except (KeyError, TypeError, ValueError):
+        return []
+    return index
+
+
 def projection(packet, view):
     text = packet["formal"][view]
     raw = text.encode()
@@ -132,15 +205,23 @@ def projection(packet, view):
                     words.append([f"{label}[i] +{f['offset']} · {f['candidate']}", locate(f)])
         entry["words"] = words
         arms.append(entry)
-    return dict(content=text, arms=arms), locate
+    defs = packet["formal"]["certificate"].get("functions")
+    return dict(content=text, arms=arms), locate, function_sites(defs, raw, lines, first, past)
 
 
 def build_page(packet, target, title, catalog=None):
     """Called after replay-case.py or main has checked the packet and original input."""
     f = packet["formal"]
     check(f["status"] == "certified", "no complete formal program")
-    reading, rline = projection(packet, "reading")
-    text, tline = projection(packet, "text")
+    reading, rline, rsites = projection(packet, "reading")
+    text, tline, tsites = projection(packet, "text")
+
+    # Both views use the same function id and occurrence ordinal.
+    def owners(sites):
+        return [[owner for _, _, owner in calls] for _, calls in sites]
+
+    if rsites and owners(rsites) == owners(tsites):
+        reading["functions"], text["functions"] = rsites, tsites
     rows = f["certificate"]["rows"]
     selectors = [arm["selector"] for arm in packet["layouts"]]
     # Preserve the paired positions of each actual mapping. A repeated

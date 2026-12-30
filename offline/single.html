@@ -79,6 +79,12 @@ h1{font-size:17px}
 .note{overflow-wrap:anywhere}
 }
 
+.call{font:inherit;user-select:text;text-indent:0;vertical-align:baseline;border:0;border-radius:3px;padding:0;background:transparent;color:#005b9f;text-decoration:underline;text-underline-offset:2px}
+.call:hover,.call:focus-visible{background:#deeeff}
+.call[aria-current]{background:#ffda80;color:#332405}
+#call-nav{font-size:13px;gap:6px;padding:5px 13px}
+#back-call{padding:3px 9px}
+#call-chain{font:600 13px var(--mono);overflow-wrap:anywhere}
 .local[data-col]{cursor:pointer;border-bottom:1px dotted #679286}
 
 .local.linked{background:#b5edcc;color:#164436;border-bottom:2px solid #398365;border-radius:3px}
@@ -193,12 +199,17 @@ header .inline{min-width:0;max-width:100%}h1,#signature,#fingerprint,#note{overf
 <div class="wrap" id="view">
  <article class="pane active">
   <div class="row"><strong id="caption">高级语言正文</strong><span class="tag" id="position"></span></div>
+  <nav class="row" id="call-nav" hidden aria-label="函数导航">
+   <button id="back-call" aria-keyshortcuts="Escape"></button>
+   <span id="call-chain"></span>
+  </nav>
   <pre id="code" tabindex="0" aria-keyshortcuts="F2" aria-label="高级语言"></pre>
   <div class="foot"><button id="prev">← 前一页</button><span id="page"></span><button id="next">后一页 →</button></div>
  </article>
 </div>
 <div class="note">
  点操作名查看语言规则和例子，点行号查看关联的指令。点局部变量，或选中变量按 F2，查看声明与引用。
+ <span id="call-help" hidden>点击带下划线的函数名，或用 Tab 选中后按 Enter 查看定义。按 Esc 回到调用处。</span>
  PC 有多个位置时重复定位可依次查看。速览数字按出现的代码行计数，不能表示实际执行次数。
  中文旁注描述当前行的写法。选择器名称和布局是阅读提示。它们不会写入正式文件。
  生成页面时已用本地 CLI 核验原始字节码与完整制品。页面本身可以更改，独立复核请使用外部字节码。<br>
@@ -214,15 +225,15 @@ const data=JSON.parse($('data').textContent);
 $('data').remove();
 const fmt=x=>x.toLocaleString('en-US'),size=120;
 function element(tag,cl='',text=''){const e=document.createElement(tag);if(cl)e.className=cl;e.textContent=text;return e}
-function tokenize(node,value,start,links){
+function tokenize(node,value,start,links,offset){
  const re=/(?:ascii|hex)"[^"]*"|@[a-z_]+|\b(?:let|mut|if|unless|else|loop|break|continue|return|revert|stop|invalid|set)\b|\b(?:evm|abi|slot|storage|buffer|resource|bool)\.[a-z0-9_]+|\b(?:pack_bytes|unpack_bytes|slice_zero_padded|cast|overlay)\b|\bx\d+\b|\b0x[\da-f]+\b|\b\d+\b/g;
  let pos=0;
- if(value.length>8000){node.textContent=value;return}
+ if(value.length>8000){node.append(value);return}
  for(const match of value.matchAll(re)){
   const token=match[0];node.append(value.slice(pos,match.index));
   const style=/^x\d/.test(token)?'local':token.startsWith('@')?'price':/^\d|"/.test(token)?'lit':token.includes('.')||['pack_bytes','unpack_bytes','overlay','cast','slice_zero_padded'].includes(token)?'op':'kw';
   const part=element('span',style,token);
-  if(style==='local'){if(links?.has(start+match.index))part.classList.add('linked');part.dataset.col=match.index;part.title='查看 '+token+' 的声明'}
+  if(style==='local'){if(links?.has(start+match.index))part.classList.add('linked');part.dataset.col=offset+match.index;part.title='查看 '+token+' 的声明'}
   node.append(part);pos=match.index+token.length;
  }
  node.append(value.slice(pos));
@@ -304,15 +315,27 @@ function explainLine(raw,selector){
 let mode='reading',entry=-1,clipped=false;
 let links=null,mark=0,first=0,left=0,right=0,follow=null,lastPC=null,pcIndex=0;
 let activeGroup=null;
-const panes={};
+const panes={},trail=[];
 for(const key of ['reading','text']){
  const view=data[key];
  const lines=view.content.split('\n');
  let offset=0;
  const bases=lines.map(x=>{const start=offset;offset+=x.length+1;return start});
  const guards=new Map(view.arms.map((a,i)=>[a.condition,data.selectors[i]]));
- panes[key]={...view,lines,bases,guards,bytes:new TextEncoder().encode(view.content).length}
+ // The same ordinal identifies a physical call in both projections.
+ const sites=[],calls=new Map();
+ for(const [id,[head,uses]] of (view.functions||[]).entries()){
+  for(const [line,col,owner] of uses){
+   const site={id,name:'f'+id,head,line,col,owner,index:sites.length};
+   sites.push(site);
+   if(!calls.has(line))calls.set(line,[]);
+   calls.get(line).push(site)
+  }
+ }
+ for(const row of calls.values())row.sort((a,b)=>a.col-b.col);
+ panes[key]={...view,lines,bases,guards,calls,sites,bytes:new TextEncoder().encode(view.content).length}
 }
+$('call-help').hidden=!panes.reading.sites.length;
 const types=[
  ['入口读取',/\babi\.head\(/],
  ['存储读取',/\bevm\.(?:sload|tload)\(/],
@@ -419,6 +442,33 @@ function configure(){
  $('words').replaceChildren(new Option('选择读取位置',''),...a.words.map(([name],i)=>new Option(name,String(i))));
  if(follow?.kind==='word')$('words').value=String(follow.value)
 }
+function renderLine(source,s,k,indent){
+ const line=s.lines[k];
+ let pos=indent;
+ const tokens=end=>tokenize(source,line.slice(pos,end),s.bases[k]+pos,links,pos-indent);
+ for(const site of s.calls.get(k)||[]){
+  if(site.col<pos||!line.startsWith(site.name+'(',site.col))continue;
+  tokens(site.col);
+  const btn=element('button','call',site.name);
+  btn.dataset.call=site.index;
+  btn.title='查看 '+site.name+' 的定义 · 第 '+fmt(site.head+1)+' 行';
+  btn.setAttribute('aria-label',btn.title);
+  if(follow?.kind==='call'&&follow.value===site.index)btn.setAttribute('aria-current','location');
+  source.append(btn);
+  pos=site.col+site.name.length
+ }
+ tokens(line.length)
+}
+function renderTrail(){
+ const top=trail.at(-1);
+ $('call-nav').hidden=!top;
+ if(!top)return;
+ const site=panes[mode].sites[top.site.index];
+ $('back-call').textContent='↩ 回到第 '+fmt(site.line+1)+' 行 · Esc';
+ $('back-call').title='回到 '+site.name+' 的调用处';
+ $('back-call').setAttribute('aria-label',$('back-call').title+'，第 '+fmt(site.line+1)+' 行');
+ $('call-chain').textContent=trail.map(frame=>frame.site.name).join(' → ')
+}
 function draw(move=true){
  const s=panes[mode],code=$('code');
  if(move)first=Math.max(left,Math.min(mark-5,right-size));
@@ -437,9 +487,10 @@ function draw(move=true){
    node.dataset.note=hint;node.setAttribute('aria-description',hint);node.append(source)
   }
   if(indent)source.append(element('span','pad',line.slice(0,indent)));
-  tokenize(source,line.slice(indent),s.bases[k]+indent,links);
+  renderLine(source,s,k,indent);
   fragment.append(node)
  }
+ renderTrail();
  code.replaceChildren(fragment);code.scrollTop=0;code.scrollLeft=0;
  $('prev').disabled=first===left;$('next').disabled=end===right;
  $('position').textContent=fmt(s.lines.length)+' 行 · '+fmt(s.bytes)+' 字节';
@@ -465,6 +516,13 @@ function jump(kind,value=null){
  follow={kind,value};
  const a=selected();
  if(kind==='start')return show(0,'阅读版隐藏资源标注。正式文件保留每次检查和相应的费用。');
+ if(kind==='function'||kind==='call'){
+  const site=panes[mode].sites[value];
+  if(kind==='function')show(site.head,site.name+' 的定义。按 Esc 返回调用处。');
+  else show(site.line,'已回到 '+site.name+' 的调用处。');
+  $('code').querySelector(kind==='function'?'.marked':'.call[aria-current]')?.scrollIntoView({block:'nearest',inline:'nearest'});
+  return
+ }
  if(kind==='pc'){
   const hits=data.pc[value];
   return show(hits[pcIndex][mode==='reading'?0:1],'PC '+value+' · '+(data.ops[value]||'')+' · 第 '+(pcIndex+1)+' / '+hits.length+' 个对应行位置。路径是否实际执行取决于输入。')
@@ -479,6 +537,27 @@ function jump(kind,value=null){
  if(kind==='condition')return show(a.condition,'选择器比较。四字节值可能碰撞，共用检查和返回逻辑可能在分支外。');
  if(a.first!==undefined)show(a[kind],(clipped?'只显示分支所在行。':'显示全文。')+'导出始终包含整份正式程序。')
 }
+function visitCall(part){
+ const site=panes[mode].sites[Number(part.dataset.call)];
+ // Keep the enclosing visit only for a call inside its certified body.
+ trail.length=trail.findLastIndex(frame=>frame.site.id===site.owner)+1;
+ trail.push({site,clipped});
+ jump('function',site.index);
+ $('back-call').focus()
+}
+function backCall(){
+ const frame=trail.pop();
+ if(!frame)return;
+ clipped=frame.clipped;configure();
+ jump('call',frame.site.index);
+ $('code').querySelector('.call[aria-current]')?.focus()
+}
+$('back-call').onclick=backCall;
+document.addEventListener('keydown',e=>{
+ if(e.key!=='Escape'||e.repeat||e.defaultPrevented||!trail.length)return;
+ if(e.target.matches?.('input:not([type=checkbox]),select'))return;
+ e.preventDefault();backCall()
+});
 function project(to){
  if(mode===to)return;
  const n=panes[mode].lines.length;
@@ -536,7 +615,8 @@ function local(part){
  }
 }
 $('code').onclick=e=>{
- if(!getSelection().isCollapsed)return;
+ if(e.detail&&!getSelection().isCollapsed)return;
+ if(e.target.dataset.call!==undefined)return visitCall(e.target);
  const line=e.target.closest('.line');
  if(!line)return;
  if(e.target.dataset.col!==undefined)return local(e.target);
@@ -550,6 +630,7 @@ $('code').onclick=e=>{
   const term=val.match(/^@?[a-zA-Z_]\w*(?:\.\w+)*(?:<\w+(?:, \w+)*>)?/);
   gloss=glossary.describeTerm(term?.[0]||token)||glossary.describeTerm(token)
  }
+ $('code').querySelector('.call[aria-current]')?.removeAttribute('aria-current');
  $('code').querySelector('.marked')?.classList.remove('marked');
  line.classList.add('marked');mark=n;follow=null;
  if(activeGroup){activeGroup.setAttribute('aria-pressed','false');activeGroup=null}
@@ -561,14 +642,31 @@ $('code').onkeydown=e=>{
  if(e.key!=='F2')return;
  const sel=getSelection();if(!sel?.rangeCount||sel.isCollapsed)return;
  const start=sel.getRangeAt(0).startContainer;
- const token=(start.nodeType===3?start.parentElement:start).closest('.local');
+ const token=(start.nodeType===3?start.parentElement:start).closest('.local,.call');
  if(!token||!$('code').contains(token)||sel.toString()!==token.textContent)return;
- e.preventDefault();local(token);($('note').querySelector('button')||$('code')).focus({preventScroll:true})
+ e.preventDefault();
+ if(token.dataset.call!==undefined)return visitCall(token);
+ local(token);($('note').querySelector('button')||$('code')).focus({preventScroll:true})
 };
-$('selector').onchange=()=>{
- entry=Number($('selector').value);clipped=false;follow=null;configure();
- jump(entry<0?'start':'condition')
-};
+function chooseEntry(index,excerpt){
+ trail.length=0;
+ entry=index;follow=null;lastPC=null;pcIndex=0;
+ $('selector').value=String(entry);
+ const arm=selected();
+ clipped=!!(excerpt&&arm&&arm.first!==undefined&&!arm.shared);
+ configure();
+ jump(entry<0?'start':clipped?'first':'condition')
+}
+$('selector').onchange=()=>chooseEntry(Number($('selector').value),false);
+function openFragment(){
+ // Treat the fragment solely as a selector in this document. Repeated
+ // selectors do not uniquely identify an occurrence or its body.
+ const id=location.hash.slice(1).toLowerCase();
+ const index=/^0x[0-9a-f]{8}$/.test(id)?data.selectors.indexOf(id):-1;
+ const unique=index>=0&&index===data.selectors.lastIndexOf(id);
+ chooseEntry(unique?index:-1,unique);
+ if(id&&!unique)status('没有唯一对应的选择器比较，已显示完整程序。')
+}
 $('words').onchange=()=>{if($('words').value!=='')jump('word',Number($('words').value))};
 $('first').onclick=()=>jump('first');$('last').onclick=()=>jump('last');
 $('condition').onclick=()=>{clipped=false;configure();jump('condition')};
@@ -606,6 +704,7 @@ $('selector').replaceChildren(new Option('完整程序','-1'),...data.selectors.
  const sigs=data.names[key]||[];
  return new Option(key+(sigs.length===1?' · '+sigs[0].split('(')[0]+'（候选）':'')+' · 正文第 '+(data.reading.arms[i].condition+1)+' 行',String(i))
 }));
-configure();jump('start');
+window.addEventListener('hashchange',openFragment);
+openFragment();
 </script>
 </html>

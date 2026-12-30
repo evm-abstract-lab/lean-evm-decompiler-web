@@ -131,3 +131,153 @@ test("a single file retains the paired instruction links, local scope, and the f
   assert.deepEqual(external, []);
   assert.deepEqual(errors, []);
 });
+
+test("optional function positions distinguish identical calls and ignore lookalikes", async () => {
+  // A projection unit check, outside the external CLI's replay boundary.
+  await exec("python3", ["-B", "-c", String.raw`
+from offline.export_page import function_sites
+header = b"fn f0(x0: uint256) -> uint256 {\n  "
+body = b"x0"
+prefix = 'ascii"🔎 f0(x1)" '.encode()
+raw = header + body + b"\n}\n\n" + prefix + b"f0(x1) f0(x1)\n"
+lines = [i for i, c in enumerate(raw) if c == 10]
+start = raw.index(b'f0(x1)', raw.index(b'" '))
+site = lambda pos: dict(start=pos, end=pos + 6)
+fn = dict(id=0, body=dict(start=len(header), end=len(header)+len(body)),
+          calls=[site(start), site(start + 7)])
+index = lambda defs: function_sites(defs, raw, lines, "start", "end")
+col = len(prefix.decode()) + 1  # one surrogate pair
+assert index([fn]) == [(0, [(4, col, -1), (4, col+7, -1)])]
+assert not index(None) and not index([]) and not index([{}])
+for wrong in [dict(id=1), dict(calls=[site(raw.index(b"f0(x1)"))]),
+              dict(calls=[site(start)] * 2), dict(calls=[dict(start=start, end=start+5)]),
+              dict(calls=[dict(start=start, end=start+13)])]:
+    assert not index([fn | wrong])
+`], {cwd:root});
+});
+
+test("offline helper visits return to the exact paired call and restore a branch", async t => {
+  const temp = await mkdtemp(join(tmpdir(), "lean-reader-"));
+  t.after(() => rm(temp, {force:true, recursive:true}));
+  const source = join(core, "Tests/Fixtures/router02.hex");
+  const packet = join(temp, "packet.json"), output = join(temp, "read.html");
+  const {stdout} = await exec(cli, ["--artifact", "--file", source], {maxBuffer:64 << 20, encoding:"buffer"});
+  await writeFile(packet, stdout);
+  await generate(source, output, "--packet", packet, "--exact");
+  const {formal, layouts} = JSON.parse(stdout);
+  const defs = formal.certificate.functions;
+  const inside = (p, body) => body && body.start <= p.start && p.end <= body.end;
+  // Exercise a nested pair whenever the core emits one. Older cores
+  // publish only main-body calls for the same fixture.
+  const nested = defs.flatMap(fn => fn.calls.map(use => ({fn, use,
+    outer:defs.find(d => inside(use, d.body))
+  }))).find(site => site.outer);
+  const branch = p => layouts.findIndex(a => inside(p, a.branch));
+  const outer = nested?.outer || defs.find(d => d.calls.slice(1).some(p => branch(p) >= 0));
+  const call = outer.calls.slice(1).find(p => branch(p) >= 0);
+  assert.ok(call, "a noninitial use in an entry branch");
+  const location = (key, p) => {
+    const at = key === "text" ? p.start : p.readingStart;
+    const rows = Buffer.from(formal[key]).subarray(0, at).toString().split("\n");
+    return [rows.length, rows.at(-1).length];
+  };
+  const browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH, headless:true});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:320,height:740}});
+  const errors = [];
+  page.on("pageerror", err => errors.push(String(err)));
+  await page.route("**/*", route => {
+    if (route.request().url().startsWith("file:")) return route.continue();
+    errors.push(route.request().url());
+    return route.abort();
+  });
+  page.setDefaultTimeout(10000);
+  await page.goto(pathToFileURL(output).href);
+  const code = page.locator("#code"), scope = page.locator("#scope"), back = page.locator("#back-call");
+  const box = async () => {
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    assert.ok(await code.locator(".line").count() <= 120);
+  };
+  const declaration = async (key, fn) => {
+    const marked = code.locator(".marked");
+    assert.equal(Number(await marked.getAttribute("data-num")), location(key, fn.body)[0] - 1);
+    assert.ok((await marked.textContent()).startsWith("fn f" + fn.id + "("));
+    assert.equal(await marked.locator(".call").count(), 0);
+    await box();
+  };
+  const occurrence = async (key, fn, use, returned = false) => {
+    const [line, col] = location(key, use);
+    const row = code.locator('.line[data-num="' + line + '"]');
+    assert.equal(await row.textContent(), formal[key].split("\n")[line - 1]);
+    const button = row.locator(returned ? ".call[aria-current]" : ".call");
+    assert.equal(await button.textContent(), "f" + fn.id);
+    assert.equal(await button.evaluate(el => {
+      const r = document.createRange();
+      r.setStart(el.closest(".line"), 0); r.setEndBefore(el);
+      return r.toString().length;
+    }), col);
+    if (returned) assert.equal(await code.locator(".marked").getAttribute("data-num"), String(line));
+    return button;
+  };
+  await page.selectOption("#selector", String(branch(call)));
+  await scope.click();
+  await page.selectOption("#kind", "line");
+  await page.fill("#at", String(location("reading", call)[0]));
+  await page.click("#go");
+  assert.equal(await scope.getAttribute("aria-pressed"), "true");
+  await (await occurrence("reading", outer, call)).click();
+  assert.equal(await scope.getAttribute("aria-pressed"), "false");
+  await declaration("reading", outer);
+  await page.click("#text");
+  await declaration("text", outer);
+  if (nested) {
+    const {fn, use} = nested;
+    const child = await occurrence("text", fn, use);
+    const line = location("text", use)[0];
+    await code.locator('.line[data-num="' + line + '"] .call ~ .local').first().click();
+    assert.match(await page.locator("#note").textContent(), /纯函数的参数/);
+    await page.locator("#note button").click();
+    await child.press("Enter");
+    await declaration("text", fn);
+    assert.equal(await page.locator("#call-chain").textContent(), "f" + outer.id + " → f" + fn.id);
+    await page.click("#reading");
+    await declaration("reading", fn);
+    await page.keyboard.press("Escape");
+    const returned = await occurrence("reading", fn, use, true);
+    assert.ok(await returned.evaluate(el => el === document.activeElement));
+    await page.click("#text");
+    await occurrence("text", fn, use, true);
+  }
+  await page.uncheck("#wrap");
+  await back.click();
+  const original = await occurrence("text", outer, call, true);
+  assert.ok(await original.evaluate(el => el === document.activeElement));
+  assert.equal(await scope.getAttribute("aria-pressed"), "true");
+  assert.ok(await back.isHidden());
+  await page.click("#reading");
+  await occurrence("reading", outer, call, true);
+  await box();
+  // A saved link may go straight to a unique branch. Downloads keep
+  // the complete original document even in a clipped view.
+  const selector = "0x38ed1739";
+  const index = layouts.findIndex(x => x.selector === selector);
+  assert.ok(index >= 0 && layouts[index].branch);
+  const url = pathToFileURL(output);
+  url.hash = selector;
+  await page.goto("about:blank");
+  await page.goto(url.href);
+  assert.equal(await page.inputValue("#selector"), String(index));
+  assert.equal(await scope.getAttribute("aria-pressed"), "true");
+  const originalLine = location("reading", layouts[index].branch)[0];
+  assert.equal(await code.locator(".line").first().getAttribute("data-num"), String(originalLine));
+  await page.click("#text");
+  assert.equal(await scope.getAttribute("aria-pressed"), "true");
+  const first = location("text", layouts[index].branch)[0];
+  assert.equal(await code.locator(".line").first().getAttribute("data-num"), String(first));
+  await page.evaluate(() => { location.hash = "0x38ed1739extra"; });
+  await page.waitForFunction(() => document.querySelector("#selector").value === "-1");
+  assert.ok(await scope.isHidden());
+  assert.equal(await code.locator(".line").first().getAttribute("data-num"), "1");
+  await box();
+  assert.deepEqual(errors, []);
+});

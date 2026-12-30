@@ -1569,6 +1569,95 @@ async function checkCallAcrossGas(page, formal, call, arm, full = false) {
   }
 }
 
+test("an entry passes a parameter after a preserved register and links only the value actually stored",
+    {timeout: watchdog(45000)}, async t => {
+  // These programs differ by just a SWAP1 in the handler. The tag
+  // and the new head cross the edge, while x1 keeps calldatasize.
+  const start = "0x36610005565b5f35601c525f51631234567814156100275760043561003b610160526101605156" +
+    "5b6100346101605261016051565b5f5f525f5ffd5b";
+  const tail = "5f5500" + "5b00".repeat(33);
+  let reads = 0;
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => { reads++; return "0x"; });
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport: {width: 320, height: 710}});
+  const code = page.locator("#formal-code");
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  for (const swap of ["", "90"]) {
+    const source = start + swap + tail;
+    await page.goto(origin + "/decompiler?source=" + source + "&entry=0x12345678");
+    await code.waitFor();
+    assert.equal(await page.locator("#section-select").inputValue(), "arm-0");
+    assert.match(await code.textContent(), /evm\.calldataload\(4\)/);
+    await page.locator("#toggle-abi").click();
+    const uses = page.locator("#abi-params .abi-uses button");
+    assert.equal(await uses.count(), swap ? 0 : 1);
+    if (!swap) {
+      await uses.click();
+      const highlight = () => code.evaluate(() =>
+        CSS.highlights.get("abi-target").values().next().value.toString());
+      assert.equal(await highlight(), "evm.sstore(0, x2)");
+      await page.locator("#toggle-gas").click();
+      assert.equal(await highlight(), "evm.sstore(0, x2)");
+    } else {
+      await page.locator("#section-select").selectOption("all");
+      assert.match(await code.textContent(), /evm\.sstore\(0, x1\)/);
+    }
+  }
+  assert.equal(reads, 0);
+  assert.deepEqual(errors, []);
+});
+
+test("entry links distinguish a retained selector from a reload after an overlapping store",
+    {timeout: watchdog(60000)}, async t => {
+  // Each program writes calldata at 28, compares the selector, then
+  // overwrites byte 31 before the second comparison. Only the first
+  // program carries the original word into that comparison. The unused
+  // labels exceed the sparse destination limit and exercise the menu.
+  const tail = "5b5f5ffd5b5f5260205ff3" + "5b00".repeat(33);
+  const begin = "0x600436101561000c575f5ffd5b5f35601c525f51";
+  const saved = begin + "80631234567814156100305750600435610055610160526101605156" +
+    "5b5f601f5280638765432114156100515750602435610055610160526101605156" + tail;
+  const reloaded = begin + "6312345678141561002e57600435610053610160526101605156" +
+    "5b5f601f525f516387654321141561004f57602435610053610160526101605156" + tail;
+  let reads = 0;
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => { reads++; return "0x"; });
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport: {width: 390, height: 844}});
+  const code = page.locator("#formal-code"), errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  for (const source of [saved, reloaded]) {
+    await page.goto(origin + "/decompiler?source=" + source + "&entry=0x87654321");
+    await code.waitFor();
+    const next = page.waitForEvent("download");
+    await page.locator("#download-json").click();
+    const packet = JSON.parse(await readFile(await (await next).path(), "utf8"));
+    assert.equal(packet.source, source);
+    const keys = packet.layouts.map(entry => entry.selector);
+    if (source === saved) {
+      assert.deepEqual(keys, ["0x12345678", "0x87654321"]);
+      assert.ok(await page.locator("#entry-notice").isHidden());
+      assert.equal(await page.locator("#abi-selector").inputValue(), keys[1]);
+      const {branch, params} = packet.layouts[1];
+      assert.equal(params[0].offset, 36);
+      assert.equal(await code.textContent(),
+        excerpt(packet.formal.reading, branch.readingStart, branch.readingEnd));
+      assert.match(await code.textContent(), /evm\.calldataload\(36\)/);
+      await page.locator("#toggle-gas").click();
+      assert.equal(await code.textContent(), excerpt(packet.formal.text, branch.start, branch.end));
+    } else {
+      assert.deepEqual(keys, ["0x12345678"]);
+      assert.ok(await page.locator("#entry-notice").isVisible());
+      assert.equal(await code.textContent(), packet.formal.reading);
+    }
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
+  assert.equal(reads, 0);
+  assert.deepEqual(errors, []);
+});
+
 test("entry links select the checked Router02 and WETH9 excerpts before the first render",
     {timeout: watchdog(60000)}, async t => {
   let reads = 0;
@@ -1682,6 +1771,38 @@ test("entry links select the checked Router02 and WETH9 excerpts before the firs
       await page.evaluate(() => getSelection().removeAllRanges());
       assert.equal(await code.textContent(), text);
     }
+    async function checkOrderedFailures() {
+      if (name !== "router02") return;
+      const text = await code.textContent();
+      const match = /\((\(cast<address>\(x\d+\) != 0\)) \|\| revert (f\d+)\(buffer, (\(cast<address>\(x\d+\) != cast<address>\(x\d+\)\))\)\)/.exec(text);
+      assert.ok(match);
+      const [, second, fn, first] = match;
+      const at = text.indexOf(fn + "(buffer,", match.index);
+      await inspectToken(page, code, fn, at);
+      const notes = await page.locator("#term-rule").textContent();
+      const early = 'ascii"UniswapV2Library: IDENTICAL_ADDRESSES"';
+      const late = 'ascii"UniswapV2Library: ZERO_ADDRESS"';
+      assert.ok(notes.includes(first) && notes.includes(second) && notes.includes(early) && notes.includes(late));
+      assert.ok(notes.indexOf(first) < notes.indexOf(early) && notes.indexOf(early) < notes.indexOf(second) &&
+        notes.indexOf(second) < notes.indexOf(late));
+      assert.ok((await page.locator("#term-example").textContent()).includes("x1: bool ← " + first + " · 前置条件"));
+      const raw = "revert " + fn + "(buffer, " + first + ")";
+      const visible = Buffer.from(a.formal.reading), formal = Buffer.from(a.formal.text);
+      const exits = a.mapping.filter(loc => loc.role === "statement" &&
+        loc.start >= branch.start && loc.end <= branch.end &&
+        a.formal.certificate.rows[loc.step].opcode === 0xfd &&
+        visible.subarray(loc.readingStart, loc.readingEnd).toString() === raw);
+      assert.equal(exits.length, 2);
+      assert.deepEqual(exits.map(loc => a.formal.certificate.rows[loc.step].pc), [20006, 20202]);
+      const firstExit = notes.indexOf("（REVERT · PC 20006）");
+      const secondExit = notes.indexOf("（REVERT · PC 20202）");
+      assert.ok(notes.indexOf(early) < firstExit && firstExit < notes.indexOf(second) && notes.indexOf(late) < secondExit);
+      for (const loc of exits) assert.equal(formal.subarray(loc.start, loc.end).toString(), raw);
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => getSelection().removeAllRanges());
+      assert.equal(await code.textContent(), text);
+    }
+    await checkOrderedFailures();
     await checkWordAddress("reading");
     const value = code.locator(".role-value").first();
     const id = await value.getAttribute("data-occurrence");
@@ -1694,6 +1815,7 @@ test("entry links select the checked Router02 and WETH9 excerpts before the firs
     assert.equal(await code.textContent(), excerpt(a.formal.text, branch.start, branch.end));
     assert.equal(await code.locator('.linked[data-occurrence="' + id + '"]').count(), 1);
     assert.equal(await download("#download-text"), a.formal.text);
+    await checkOrderedFailures();
     await checkWordAddress("text");
     if (name === "router02") {
       // Follow the cost at this call to its own JUMPI, even though other
@@ -3137,6 +3259,46 @@ test("storage hints require matching loads within the local lexical scope",
   assert.deepEqual(errors, []);
 });
 
+test("storage hints respect nested short-circuit locals, result binders and closers",
+    {timeout: watchdog(25000)}, async t => {
+  const {page, errors} = await outlinePage(t);
+  const text = [
+    'let x1 = evm.caller();',
+    'let x2 = slot.mapping(5, x1);',
+    'let x3 = abi.head(1);',
+    'let x4 = evm.sload(x2);',
+    'let x5 = 7;',
+    'let x5 = @gas(3) ((x1 == 0) || @gas(10) {',
+    '  let x2 = 8;',
+    '  let x6 = (x3 && {',
+    '    let x2 = 9;',
+    '    evm.sstore(x2, x3);',
+    '    (x3 != 0)',
+    '  });',
+    '  evm.sstore(x2, x3);',
+    '  x6',
+    '});',
+    'evm.sstore(x2, (x4 - x3));',
+    'evm.sstore(x2, x5);',
+    'evm.sstore(x2, x6);',
+    'let x7 = (x3 || {',
+    '  let x2 = 1;',
+    '};',
+    'evm.sstore(x2, x3);'
+  ].join("\n");
+  await showOutline(page, text);
+  await page.locator("#outline-toggle").click();
+  await page.locator('#outline-options [data-group="write"]').click();
+  const rows = page.locator("#outline-rows button");
+  assert.deepEqual(await rows.evaluateAll(list => list.map(row =>
+    row.querySelector(".storage-hint")?.textContent ?? null)), [
+    "槽 9 ← 参数字 1", "槽 8 ← 参数字 1", "映射 5[调用者] ← 该槽读值 x4 − 参数字 1",
+    null, null, null
+  ]);
+  assert.equal(await page.locator("#formal-code").textContent(), text);
+  assert.deepEqual(errors, []);
+});
+
 test("the outline distinguishes direct short circuits, paid arms and unrelated exits",
     {timeout: watchdog(25000)}, async t => {
   const {page, errors} = await outlinePage(t);
@@ -3217,6 +3379,74 @@ test("the outline distinguishes direct short circuits, paid arms and unrelated e
   assert.ok(box.y + box.height <= small.y + 1 && small.height > 100);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   assert.deepEqual(errors, []);
+});
+
+test("each saved reply length links its own price and bytecode in both views",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser);
+  const api = origin + "/api/artifact";
+  // Repeat the empty-reply branch, cursor/header writes and strict copy.
+  // Each JUMPI skips its own copy and the JUMP skips the sentinel arm.
+  const push = n => "61" + n.toString(16).padStart(4, "0");
+  const copy = "60405191505f50601f19603f3d011682016040523d82523d6000602084013e";
+  const empty = "5b620100009150";
+  let src = "6080604052";
+  for (let i = 0; i < 6; i++) {
+    src += "5f".repeat(7) + "f1503d8060008114";
+    const sentinel = (src.length + copy.length) / 2 + 8;
+    src += push(sentinel) + "57" + copy + push(sentinel + empty.length / 2) + "56" + empty + "5b5050";
+  }
+  const response = page.waitForResponse(api);
+  await page.goto(origin + "/decompiler?source=0x" + src + "00");
+  const {artifact} = await (await response).json();
+  const code = page.locator("#formal-code"), f = artifact.formal;
+  await code.waitFor();
+  const def = f.certificate.functions.find(d => f.reading.startsWith("if (x0 == 0) {", d.body.readingStart));
+  assert.ok(def && def.calls.length >= 3);
+  assert.match(await page.locator("#section-f" + def.id).textContent(), /保存返回数据 .*偏移为 0x10000/);
+  const samples = artifact.mapping.filter(m => m.role === "value" && f.certificate.rows[m.step].opcode === 0x3d &&
+    def.body.start <= m.start && m.end <= def.body.end);
+  assert.equal(samples.length, def.calls.length * 3);
+  const first = samples.slice(0, 3);
+  assert.equal(new Set(first.map(m => m.readingStart)).size, 3);
+  const occurrence = id => code.locator('[data-occurrence="' + id + '"]');
+  for (const m of first) assert.equal(await occurrence(m.id).textContent(), "x0");
+  await page.locator("#toggle-gas").click();
+  for (const m of first) {
+    assert.equal(await occurrence(m.id).textContent(), "x0");
+    const fee = occurrence(m.step + ".resource");
+    assert.equal(await fee.textContent(), "2");
+    await fee.click();
+    assert.ok((await page.locator("#origin-links").textContent()).includes("PC " + f.certificate.rows[m.step].pc + " "));
+  }
+  const reject = async (alter, conflict) => {
+    const changed = structuredClone(artifact);
+    alter(changed);
+    await page.route(api, route => route.fulfill({json:{analysisMs:1,artifact:changed}}), {times:1});
+    await page.reload();
+    await page.locator("#artifact-progress").filter({hasText:conflict}).waitFor();
+    assert.ok(await page.locator("#artifact-result").isHidden());
+  };
+  await reject(({formal}) => {
+    formal.text = f.text.replace(/reply_range\(3, x9, 0, x[08], 3\)/, "reply_range(3, x9, 0, x7, 3)");
+  }, "函数声明、调用位置与正文不一致");
+  await reject(({formal, mapping}) => {
+    const fee = mapping.find(m => m.id === first[1].step + ".resource");
+    formal.text = f.text.slice(0, fee.start) + "3" + f.text.slice(fee.end);
+  }, "函数声明、调用位置与正文不一致");
+  await reject(({mapping}) => {
+    const fee = mapping.find(m => m.id === first[2].step + ".resource");
+    fee.readingStart = first[1].readingStart;
+    fee.readingEnd = first[1].readingEnd;
+  }, "资源检查点与证书行不一致");
+  await reject(({mapping}) => {
+    const value = mapping.find(m => m.id === first[2].id);
+    const {start, end, readingStart, readingEnd} = first[0];
+    Object.assign(value, {start, end, readingStart, readingEnd});
+  }, "资源检查点与证书行不一致");
 });
 
 test("shared reply slices and nested decisions keep distinct caller locations",
@@ -3354,6 +3584,447 @@ test("scalar helpers keep the first argument's fees and reject a renamed paramet
   await page.reload();
   await page.locator("#artifact-progress").filter({hasText:"函数声明、调用位置与正文不一致"}).waitFor();
   assert.ok(await page.locator("#artifact-result").isHidden());
+  assert.deepEqual(errors, []);
+});
+
+test("shared conditions follow the actual boolean result in both projections",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport:{width:390, height:830}});
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  // Each STATICCALL returns a flag. The shared function selects a
+  // memory word or zero. In the second image the first arm is inverted.
+  for (const inverted of [false, true]) {
+    const target = n => "61" + n.toString(16).padStart(4, "0");
+    let input = "";
+    for (let i = 0; i < 18; i++) {
+      input += "602060805f5f60045afa" + (inverted ? "15" : "");
+      const first = inverted ? "608051" : "5f";
+      const second = inverted ? "5f" : "608051";
+      const yes = input.length / 2 + 8 + first.length / 2;
+      input += target(yes) + "57" + first + target(yes + 1 + second.length / 2) + "565b" + second + "5b";
+      input += "60" + i.toString(16).padStart(2, "0") + "55";
+    }
+    const response = page.waitForResponse(origin + "/api/artifact");
+    await page.goto(origin + "/decompiler?source=0x" + input + "00");
+    const {artifact} = await (await response).json();
+    const f = artifact.formal, code = page.locator("#formal-code");
+    await code.waitFor();
+    const [def] = f.certificate.functions;
+    assert.equal(def.calls.length, 18);
+    assert.ok(f.reading.startsWith("fn f0(x0: bytes, x1: bool) -> uint256 {"));
+    assert.ok(!f.text.includes("bool.word("));
+    const use = def.calls[1];
+    const call = Buffer.from(f.reading).subarray(use.readingStart, use.readingEnd).toString();
+    const [,flag] = /^f0\(buffer, (x\d+)\)$/.exec(call);
+    for (const full of [false,true]) {
+      if (full) await page.locator("#toggle-gas").click();
+      const shown = full ? f.text : f.reading;
+      assert.equal(await code.textContent(), shown);
+      const start = Buffer.from(shown).subarray(0, full ? use.start : use.readingStart).toString().length;
+      await inspectToken(page, code, "f0", start);
+      assert.equal(await page.locator("#term-example").textContent(),
+        "x0: bytes ← buffer\nx1: bool ← " + flag + " · 分支条件");
+      assert.ok((await page.locator("#term-rule").textContent()).includes(
+        "当 " + flag + " 为 " + !inverted + " 时执行第一个分支"));
+      await page.getByRole("button", {name:"跟踪引用 " + flag, exact:true}).click();
+      const declaration = await page.locator("#term-example").textContent();
+      assert.ok(declaration.startsWith("let (" + flag + ", _) = ") && declaration.includes("evm.staticcall_into("));
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => getSelection().removeAllRanges());
+    }
+  }
+  assert.deepEqual(errors, []);
+});
+
+test("word reads keep each constant or local offset in its own paid call",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport:{width:390, height:830}});
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  // Keep the scalar helpers and append a mixed family of word reads
+  // from the copied input. Consecutive offsets differ in the same block.
+  const prefix = (await readFile(core + "Tests/Fixtures/shared-scalars.hex", "utf8")).trim();
+  assert.ok(prefix.endsWith("00"));
+  let input = prefix.slice(0, -2) + "365f5f375f35";
+  const push = offset => "61" + offset.toString(16).padStart(4, "0");
+  for (let n = 96; n < 736; n += 64) input += push(n) + "51" + push(n + 32) + "5180558055";
+  for (let n = 736; n < 2784; n += 32) input += push(n + 4) + "358051" + push(n) + "51805555";
+  input += "5000";
+  const api = origin + "/api/artifact";
+  const response = page.waitForResponse(api);
+  await page.goto(origin + "/decompiler?source=0x" + input);
+  const {artifact} = await (await response).json();
+  const code = page.locator("#formal-code"), f = artifact.formal;
+  await code.waitFor();
+  const read = Buffer.from(f.reading), text = Buffer.from(f.text);
+  const def = f.certificate.functions.find(({body:b}) =>
+    read.subarray(b.readingStart,b.readingEnd).toString() === "unpack_bytes<uint256>(slice_zero_padded(x0, x1, 32))");
+  assert.ok(def);
+  const name = "f" + def.id;
+  const offsets = def.calls.map(c => {
+    const call = read.subarray(c.readingStart,c.readingEnd).toString();
+    const offset = call.split(", ")[1].slice(0, -1);
+    assert.equal(call, name + "(buffer, " + offset + ")");
+    assert.equal(text.subarray(c.start,c.end).toString(),
+      name + "(@gas(3, memory(3, " + offset + ", 32, 0)) buffer, " + offset + ")");
+    return offset;
+  });
+  assert.deepEqual(offsets.filter(v => !v.startsWith("x")), Array.from({length:84}, (_,i) => String(96 + 32*i)));
+  assert.equal(offsets.length, 148);
+  for (const full of [false, true]) {
+    if (full) await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), full ? f.text : f.reading);
+    for (const index of [0, 1, offsets.findIndex(v => v.startsWith("x"))]) {
+      const offset = offsets[index], c = def.calls[index];
+      const at = full ? text.subarray(0,c.start) : read.subarray(0,c.readingStart);
+      await inspectToken(page, code, name, at.toString().length);
+      assert.equal(await page.locator("#term-example").textContent(),
+        "x0: bytes ← buffer · 缓冲区\nx1: uint256 ← " + offset + " · 字节偏移");
+      const rule = await page.locator("#term-rule").textContent();
+      assert.ok(rule.includes("字节偏移 " + offset) && rule.includes("32 字节") && rule.includes("右侧补零"));
+      if (!offset.startsWith("x")) assert.ok(rule.includes("到 " + (Number(offset) + 31) + "，"));
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => getSelection().removeAllRanges());
+    }
+  }
+  // An unrelated function with the same header cannot take numeric
+  // operands. Keep all the UTF-8 ranges and both projections aligned.
+  for (const [from,to] of [["slice_zero_padded(x0, x1, 32)", "slice_zero_padded(x0, x1, 31)"],
+                          ["buffer, 96)", "buffer, 09)"]]) {
+    const changed = structuredClone(artifact);
+    for (const k of ["text","reading"]) {
+      changed.formal[k] = f[k].replace(from,to);
+      assert.notEqual(changed.formal[k], f[k]);
+    }
+    await page.route(api, route => route.fulfill({json:{analysisMs:1,artifact:changed}}), {times:1});
+    await page.reload();
+    await page.locator("#artifact-progress").filter({hasText:"函数声明、调用位置与正文不一致"}).waitFor();
+    assert.ok(await page.locator("#artifact-result").isHidden());
+  }
+  assert.deepEqual(errors, []);
+});
+
+function dynamicReadExample() {
+  const head = i => "61" + (4 + 32*i).toString(16).padStart(4, "0") + "35";
+  let code = "365f5f37";
+  for (let i = 0; i < 16; i++)
+    code += head(2*i) + head(2*i+1) + "81519051818155805580558055";
+  return code + "00";
+}
+
+function repeatedOffsetsExample() {
+  // Read the cursor before branching. Each error has a different
+  // payload and advances in 32-byte increments after its selector.
+  const push = n => "61" + n.toString(16).padStart(4, "0");
+  let code = "365f5f37";
+  for (let i = 0; i < 9; i++) {
+    const word = (65 + i).toString(16).repeat(32);
+    const fail = "62461bcd60e51b815260206004820152604060248201527f" + word +
+      "60448201527f" + word + "6064820152608490fd";
+    code += "604051" + push(4 + 32*i) + "35";
+    code += push((code.length + fail.length) / 2 + 4) + "57" + fail + "5b50";
+  }
+  return code + "00";
+}
+
+test("fully inlined increments keep the priced cursor at every word",
+    {timeout:watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport:{width:390, height:830}});
+  const api = origin + "/api/artifact", response = page.waitForResponse(api);
+  await page.goto(origin + "/decompiler?source=0x" + repeatedOffsetsExample());
+  const {artifact} = await (await response).json();
+  const f = artifact.formal, code = page.locator("#formal-code");
+  const read = Buffer.from(f.reading), text = Buffer.from(f.text);
+  const def = f.certificate.functions.find(v => v.calls.length === 9);
+  const name = "f" + def.id;
+  assert.equal(read.subarray(def.body.readingStart, def.body.readingEnd).toString(), "((((x0 + 4) + 32) + 32) + 32)");
+  const body = text.subarray(def.body.start, def.body.end).toString();
+  for (const i of [1, 2, 3]) {
+    const price = "memory(3, x" + i + ", 32, 0)";
+    assert.equal(body.split(price).length, 2);
+    const pos = def.body.start + body.indexOf(price);
+    const hits = artifact.mapping.filter(m => m.start === pos && m.role === "resource");
+    assert.equal(hits.length, 9);
+    assert.ok(hits.every(h => f.certificate.rows[h.step].opcode === 0x52));
+  }
+  await code.waitFor();
+  const use = def.calls[0];
+  assert.equal(read.subarray(use.readingStart, use.readingEnd).toString(), name + "(x1)");
+  for (const full of [false, true]) {
+    if (full) await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), full ? f.text : f.reading);
+    const before = full ? text.subarray(0, use.start) : read.subarray(0, use.readingStart);
+    await inspectToken(page, code, name, before.toString().length);
+    const rule = await page.locator("#term-rule").textContent();
+    assert.ok(rule.includes("4、32、32、32") && rule.includes("x1 + 100") && rule.includes("256 位回绕"));
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => getSelection().removeAllRanges());
+  }
+  // Alter only the charged offset. The collapsed arithmetic still reads the same.
+  const changed = structuredClone(artifact);
+  changed.formal.text = f.text.replace("memory(3, x2, 32, 0)", "memory(3, x1, 32, 0)");
+  assert.notEqual(changed.formal.text, f.text);
+  await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact:changed}}), {times:1});
+  await page.reload();
+  await page.locator("#artifact-progress").filter({hasText:"函数声明、调用位置与正文不一致"}).waitFor();
+  assert.ok(await page.locator("#artifact-result").isHidden());
+});
+
+test("two local memory addresses remain distinct across a shared call",
+    {timeout:watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport:{width:390, height:830}});
+  const api = origin + "/api/artifact", response = page.waitForResponse(api);
+  await page.goto(origin + "/decompiler?source=0x" + dynamicReadExample());
+  const {artifact} = await (await response).json();
+  const f = artifact.formal, code = page.locator("#formal-code");
+  await code.waitFor();
+  const read = Buffer.from(f.reading), text = Buffer.from(f.text);
+  const def = f.certificate.functions.find(v => v.calls.length === 16);
+  const name = "f" + def.id;
+  for (const full of [false, true]) {
+    if (full) await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), full ? f.text : f.reading);
+    for (const use of [def.calls[0], def.calls.at(-1)]) {
+      const printed = read.subarray(use.readingStart, use.readingEnd).toString();
+      const [, a, b] = /^f\d+\(buffer, (x\d+), (x\d+)\)$/.exec(printed);
+      assert.notEqual(a,b);
+      assert.ok(text.subarray(use.start, use.end).toString().includes("memory(3, " + a + ", 32, 0)"));
+      const before = full ? text.subarray(0, use.start) : read.subarray(0, use.readingStart);
+      await inspectToken(page, code, name, before.toString().length);
+      const rule = await page.locator("#term-rule").textContent();
+      assert.ok(rule.includes("先从 " + a + " 读取，再从 " + b + " 读取") && !rule.includes("NaN"));
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => getSelection().removeAllRanges());
+    }
+  }
+  const changed = structuredClone(artifact);
+  const first = def.calls[0];
+  const call = text.subarray(first.start, first.end).toString();
+  const replacement = call.replace("memory(3, x1, 32, 0)", "memory(3, x2, 32, 0)");
+  assert.notEqual(call, replacement);
+  changed.formal.text = f.text.replace(call, replacement);
+  await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact:changed}}), {times:1});
+  await page.reload();
+  await page.locator("#artifact-progress").filter({hasText:"函数声明、调用位置与正文不一致"}).waitFor();
+  assert.ok(await page.locator("#artifact-result").isHidden());
+});
+
+test("an internal call returns to its containing declaration across gas views",
+    {timeout:watchdog(60000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser);
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  await page.goto(origin + "/decompiler?example=router02");
+  const code = page.locator("#formal-code"), scope = page.locator("#section-select");
+  await code.waitFor();
+  const pending = page.waitForEvent("download");
+  await page.locator("#download-json").click();
+  const artifact = JSON.parse(await readFile(await (await pending).path(), "utf8"));
+  const f = artifact.formal, defs = f.certificate.functions;
+  const parent = use => defs.find(d => d.body.start <= use.start && use.end <= d.body.end);
+  const inner = defs.find(d => d.calls.some(parent));
+  assert.ok(inner);
+  const i = inner.calls.findIndex(parent), use = inner.calls[i], outer = parent(use);
+  const first = "f" + inner.id, second = "f" + outer.id;
+  assert.ok(inner.id < outer.id && outer.calls.length >= 4);
+  const call = first + "(x0, x1, x2)";
+  assert.equal(Buffer.from(f.reading).subarray(use.readingStart, use.readingEnd).toString(), call);
+  assert.equal(Buffer.from(f.text).subarray(use.start, use.end).toString(), call);
+  const range = {
+    start:Buffer.from(f.text).lastIndexOf("fn " + second + "(", outer.body.start),
+    readingStart:Buffer.from(f.reading).lastIndexOf("fn " + second + "(", outer.body.readingStart)
+  };
+  assert.ok(range.start > 0 && range.readingStart > 0);
+  if (!await scope.isVisible()) await page.locator("#toggle-sections").click();
+  await scope.selectOption(first);
+  const jump = page.locator("#section-jump");
+  const target = jump.locator('optgroup[label="回到调用点"] option').nth(i);
+  assert.ok((await target.textContent()).includes(second + " · 先调用 " + first));
+  await jump.selectOption(await target.getAttribute("value"));
+  assert.equal(await scope.inputValue(), second);
+  assert.ok((await code.textContent()).startsWith("fn " + second + "("));
+  await checkCallAcrossGas(page, f, use, range);
+  const before = excerpt(f.reading, range.readingStart, use.readingStart);
+  await inspectToken(page, code, first, before.length);
+  const rule = await page.locator("#term-rule").textContent();
+  assert.ok(rule.includes(second + " 的第一条语句") && rule.includes("按本次调用的参数计费"));
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => getSelection().removeAllRanges());
+  await page.locator("#section-back").click();
+  assert.equal(await scope.inputValue(), first);
+  assert.deepEqual(errors, []);
+});
+
+test("two declarations can be the only callers of a shared memory helper",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser);
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  // The consumers double or square two successive offsets. Their
+  // common prefix is now called only inside the two declarations.
+  const prefix = "5851800151800251800151808052";
+  const round = op => prefix + "80" + op + "5180" + op + "518080525852";
+  const src = "0x365f52" + (round("01") + round("02")).repeat(5) + "595ff3";
+  const api = origin + "/api/artifact";
+  const response = page.waitForResponse(api);
+  await page.goto(origin + "/decompiler?source=" + src);
+  const {artifact} = await (await response).json();
+  const code = page.locator("#formal-code"), scope = page.locator("#section-select");
+  const formal = artifact.formal, defs = formal.certificate.functions;
+  assert.equal(artifact.source, src);
+  assert.deepEqual(defs.map(d => d.calls.length), [2, 5, 5]);
+  await code.waitFor();
+  if (!await scope.isVisible()) await page.locator("#toggle-sections").click();
+  await scope.selectOption("f0");
+  const jump = page.locator("#section-jump");
+  for (const [i, use] of defs[0].calls.entries()) {
+    const owner = defs[i + 1], name = "f" + owner.id;
+    assert.ok(owner.body.start <= use.start && use.end <= owner.body.end);
+    const range = {
+      start:formal.text.lastIndexOf("fn " + name + "(", owner.body.start),
+      readingStart:formal.reading.lastIndexOf("fn " + name + "(", owner.body.readingStart)
+    };
+    const target = jump.locator('optgroup[label="回到调用点"] option').nth(i);
+    assert.ok((await target.textContent()).includes(name + " · 先调用 f0"));
+    await jump.selectOption(await target.getAttribute("value"));
+    assert.equal(await scope.inputValue(), name);
+    await checkCallAcrossGas(page, formal, use, range);
+    await page.locator("#section-back").click();
+    assert.equal(await scope.inputValue(), "f0");
+  }
+  // A second copy of the same coordinates cannot cover the other owner.
+  const bad = structuredClone(artifact);
+  const calls = bad.formal.certificate.functions[0].calls;
+  calls[1] = {...calls[0]};
+  await page.route(api, route => route.fulfill({json:{analysisMs:1, artifact:bad}}), {times:1});
+  await page.reload();
+  await page.locator("#artifact-progress").filter({hasText:"函数声明、调用位置与正文不一致"}).waitFor();
+  assert.ok(await page.locator("#artifact-result").isHidden());
+  assert.deepEqual(errors, []);
+});
+
+test("an event value links to the original memory range and its charge",
+    {timeout:watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport:{width:390, height:820}});
+  const api = origin + "/api/artifact";
+  const code = page.locator("#formal-code"), button = page.locator("#occurrence-links .log-link");
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  for (const width of [1, 32]) {
+    const input = "346061" + (width === 1 ? "53" : "52") + "6002600160" +
+      width.toString(16).padStart(2, "0") + "6061a200";
+    const response = page.waitForResponse(api);
+    await page.goto(origin + "/decompiler?source=0x" + input);
+    const {artifact} = await (await response).json();
+    const f = artifact.formal, rows = f.certificate.rows;
+    const statement = artifact.mapping.find(m => m.role === "statement" && rows[m.step].opcode === 0xa2);
+    const writer = artifact.mapping.find(m => m.role === "value" && m.origins[0]?.kind === "word-writer");
+    const fee = artifact.mapping.find(m => m.step === writer.step && m.role === "resource");
+    const where = id => code.locator('[data-occurrence="' + id + '"]');
+    await code.waitFor();
+    assert.equal(await code.textContent(), f.reading);
+    assert.equal(await where(writer.id).textContent(), "pack_bytes<uint" + 8*width + ">(evm.callvalue())");
+    assert.equal(writer.precision, "conservative");
+    assert.equal(rows[writer.step].opcode, width === 1 ? 0x53 : 0x52);
+    assert.equal(rows[fee.step].pc, 3);
+    assert.equal(rows[statement.step].pc, 12);
+    await where(statement.id).press("Enter");
+    const range = "[97, " + (97 + width) + ")";
+    assert.equal(await button.textContent(), "LOG2 · 原内存 " + range + " · 查看 PC 3 的写入费用");
+    await button.click();
+    assert.equal(await page.locator("#toggle-gas").getAttribute("aria-pressed"), "true");
+    assert.equal(await code.locator(".linked").textContent(), "memory(3, 97, " + width + ", 0)");
+    assert.equal(await button.textContent(), "LOG2 · 原内存 " + range + " · 查看 PC 12 的日志");
+    await button.click();
+    assert.equal(await code.locator(".linked").getAttribute("data-occurrence"), statement.id);
+    await page.locator("#close-source").click();
+    await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), f.reading);
+  }
+  assert.deepEqual(errors, []);
+});
+
+test("a shared pair of memory reads keeps both addresses and both charges",
+    {timeout: watchdog(30000)}, async t => {
+  const origin = "http://127.0.0.1:" + await startWorkbench(t, () => "0x");
+  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined});
+  t.after(() => browser.close());
+  const page = await readerPage(browser, {viewport:{width:390, height:830}});
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
+  const prefix = (await readFile(core + "Tests/Fixtures/shared-scalars.hex", "utf8")).trim();
+  assert.ok(prefix.endsWith("00"));
+  let input = prefix.slice(0, -2).replace(/^0x/, "") + "365f5f37";
+  const load = i => "61" + (96 + 32*i).toString(16).padStart(4, "0") + "51";
+  for (let i = 0; i < 48; i += 2) input += load(i) + load(i + 1) + "80558055";
+  for (let i = 48; i < 64; i++) input += load(i) + "8055";
+  const api = origin + "/api/artifact", response = page.waitForResponse(api);
+  await page.goto(origin + "/decompiler?source=0x" + input + "00");
+  const {artifact} = await (await response).json();
+  const f = artifact.formal, code = page.locator("#formal-code");
+  await code.waitFor();
+  const read = Buffer.from(f.reading), text = Buffer.from(f.text);
+  const def = f.certificate.functions.find(v => v.calls.length === 24);
+  const name = "f" + def.id;
+  assert.ok(text.subarray(def.body.start, def.body.end).toString().includes(
+    "@gas(3, memory(3, x2, 32, 0)) unpack_bytes<uint256>(slice_zero_padded(x0, x2, 32))"));
+  for (const [i, c] of def.calls.entries()) {
+    const a = 96 + 64*i, args = "buffer, " + a + ", " + (a + 32) + ")";
+    assert.equal(read.subarray(c.readingStart, c.readingEnd).toString(), name + "(" + args);
+    assert.equal(text.subarray(c.start, c.end).toString(), name + "(@gas(3, memory(3, " + a + ", 32, 0)) " + args);
+  }
+  for (const full of [false, true]) {
+    if (full) await page.locator("#toggle-gas").click();
+    assert.equal(await code.textContent(), full ? f.text : f.reading);
+    for (const i of [0, 1, 23]) {
+      const a = 96 + 64*i, c = def.calls[i];
+      const at = full ? text.subarray(0,c.start) : read.subarray(0,c.readingStart);
+      await inspectToken(page, code, name, at.toString().length);
+      assert.equal(await page.locator("#term-example").textContent(),
+        "x0: bytes ← buffer · 缓冲区\nx1: uint256 ← " + a + " · 第一次读取\nx2: uint256 ← " +
+        (a + 32) + " · 第二次读取");
+      const rule = await page.locator("#term-rule").textContent();
+      assert.ok(rule.includes(a + " 到 " + (a + 31)) && rule.includes((a + 32) + " 到 " + (a + 63)));
+      assert.ok(rule.includes("右侧补零") && rule.includes("分别计费"));
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => getSelection().removeAllRanges());
+    }
+  }
+  // Keep the byte positions valid when changing the helper or its second address.
+  for (const [from,to] of [["slice_zero_padded(x0, x2, 32)", "slice_zero_padded(x0, x1, 32)"],
+                          ["buffer, 96, 128)", "buffer, 96, 012)"]]) {
+    const changed = structuredClone(artifact);
+    for (const k of ["text","reading"]) {
+      changed.formal[k] = f[k].replace(from,to);
+      assert.notEqual(changed.formal[k], f[k]);
+    }
+    await page.route(api, route => route.fulfill({json:{analysisMs:1,artifact:changed}}), {times:1});
+    await page.reload();
+    await page.locator("#artifact-progress").filter({hasText:"函数声明、调用位置与正文不一致"}).waitFor();
+    assert.ok(await page.locator("#artifact-result").isHidden());
+  }
   assert.deepEqual(errors, []);
 });
 
@@ -4526,8 +5197,21 @@ test("Router02 loads both complete projections and links its source with no RPC"
   await page.keyboard.press("Escape");
   await actions.selectOption(await error.getAttribute("value"));
   assert.equal((await code.textContent()).split('ascii"' + reason + '"').length, 3);
+  // The window still pays for four separate stores. The three address
+  // values can be nested on screen, each with its own original anchor.
+  const offsetNodes = await code.locator(".role-value").evaluateAll(nodes =>
+    nodes.filter(n => n.textContent.includes("(x1 + ")).map(n => [n.dataset.occurrence, n.textContent]));
+  const nested = offsetNodes[0]?.[1].startsWith("(((");
+  assert.deepEqual(offsetNodes.map(([, text]) => text), nested ?
+    ["(((x1 + 4) + 32) + 32)", "((x1 + 4) + 32)", "(x1 + 4)"] :
+    ["(x1 + 4)", "(x1 + 36)", "(x1 + 68)"]);
   await page.locator("#toggle-gas").click();
-  assert.ok((await code.textContent()).includes("memory("));
+  const stores = (await code.locator(".role-resource").allTextContents()).filter(t => t.startsWith("memory("));
+  assert.deepEqual(stores, [1, 2, 3, 4].map(i => "memory(3, x" + i + ", 32, 0)"));
+  for (const [i, [key, text]] of offsetNodes.entries()) {
+    const full = await code.locator('[data-occurrence="' + key + '"]').textContent();
+    assert.equal(full, nested && i < 2 ? "(@use(x" + (3 - i) + ") + 32)" : text);
+  }
   const line = Buffer.from(artifact.formal.text).subarray(arm.start, call.start).toString().split("\n").length;
   assert.ok((await actions.locator('option[value="' + callIndex + '"]').textContent()).endsWith(" · " + line + " 行"));
   await page.locator("#section-back").click();
@@ -4537,16 +5221,23 @@ test("Router02 loads both complete projections and links its source with no RPC"
   await page.locator("#toggle-gas").click();
   assert.equal(await code.textContent(), excerpt);
   const ordering = defs.find(def =>
-    artifact.formal.reading.startsWith("if (x0 < 0xc02a", def.body.readingStart));
+    artifact.formal.reading.startsWith("if (x0 != " + weth + ") {", def.body.readingStart));
   assert.ok(ordering && ordering.calls.length === 12);
-  const decision = actions.locator("option").filter({hasText:"条件选择 · (x0 < 0xc02a"}).first();
+  const decision = actions.locator("option").filter({hasText:
+    "行 · f" + ordering.id + " · 条件选择 · (x0 != " + weth + ")"}).first();
   await actions.selectOption(await decision.getAttribute("value"));
   assert.equal(await scopes.inputValue(), "f" + ordering.id);
   assert.match(await code.textContent(), /^fn f\d+\(x0: uint256\) -> \(uint256, uint256, bool\)/);
-  assert.ok((await code.textContent()).includes("(" + weth + ", x0, true)"));
+  const ordered = await code.textContent();
+  assert.ok(ordered.includes("let (x1..x3) = if (x0 < " + weth + ") {"));
+  assert.ok(ordered.includes("(0, 0, false)"));
+  assert.ok(ordered.includes("(" + weth + ", x0, true)"));
   assert.ok((await code.textContent()).includes("(x0, " + weth + ", false)"));
   await page.locator("#toggle-gas").click();
-  assert.ok((await code.textContent()).includes("@gas(1, 3, 3) (" + weth + ", x0, true)"));
+  const meteredOrder = await code.textContent();
+  assert.ok(meteredOrder.includes("@gas(1, 3, 3, 3, 3, 3, 3, 3, 3, 10) if (x0 < " + weth + ") {"));
+  assert.ok(meteredOrder.includes("@gas(1, 3, 3, 2, 3, 2, 3, 3, 3, 3, 10) (x1..x3)"));
+  assert.ok(meteredOrder.includes("@gas(1, 3, 3) (" + weth + ", x0, true)"));
   assert.ok((await code.textContent()).includes("@gas(3, 3, 3, 8) (x0, " + weth + ", false)"));
   await page.locator("#toggle-gas").click();
   await page.locator("#section-back").click();
@@ -4584,7 +5275,7 @@ test("Router02 loads both complete projections and links its source with no RPC"
   await checkCallAcrossGas(page, artifact.formal, atCopy, arm, true);
   await page.locator("#toggle-gas").click();
   assert.equal(await code.textContent(), excerpt);
-  const reply = defs.find(def => bodyOf(def).includes("slice(x2, 0, x8)"));
+  const reply = defs.find(def => /^if \(x0 == 0\) /.test(bodyOf(def)) && /slice\(x2, 0, x[08]\)/.test(bodyOf(def)));
   assert.ok(reply && reply.calls.length === 22);
   const replyLabel = "f" + reply.id + " · 保存返回数据 · 空时保留缓冲区，偏移为 96";
   const replyName = "f" + reply.id;
@@ -4601,12 +5292,22 @@ test("Router02 loads both complete projections and links its source with no RPC"
   await actions.selectOption(await replyOption.getAttribute("value"));
   assert.equal(await scopes.inputValue(), "f" + reply.id);
   assert.equal(await actions.locator("option").count(), reply.calls.length + 1);
-  assert.ok((await code.textContent()).includes("(x0, 96, x1)"));
+  const saved = await code.textContent();
+  const size = saved.includes("let x8 = x0;") ? "x8" : "x0";
+  assert.ok(saved.includes("(x0, 96, x1)"));
+  assert.ok(saved.includes("slice(x2, 0, " + size + ")"));
+  if (size === "x0") assert.ok(saved.includes("let x7 = overlay(overlay(x1, 64,"));
   await page.locator("#toggle-gas").click();
-  assert.ok((await code.textContent()).includes("reply_range(3, x9, 0, x8, 3)"));
+  const paidReply = await code.textContent();
+  assert.ok(paidReply.includes("reply_range(3, x9, 0, " + size + ", 3)"));
+  if (size === "x0") {
+    assert.ok(paidReply.includes("let x7 = @gas(2) @gas(3, memory(3, x3, 32, 0))"));
+    assert.ok(paidReply.includes("@inline x9 = @gas(2) @gas(3, 3, 3, 3) (x3 + 32)"));
+  }
   await page.locator("#section-back").click();
   assert.equal(await page.evaluate(() => CSS.highlights.get("section-target").values().next().value.toString()),
     Buffer.from(artifact.formal.text).subarray(atReply.start, atReply.end).toString());
+  await checkCallAcrossGas(page, artifact.formal, atReply, arm, true);
   await page.locator("#toggle-gas").click();
   assert.equal(await code.textContent(), excerpt);
   const readWord = defs.find(def => bodyOf(def) === "unpack_bytes<uint256>(slice_zero_padded(x0, x1, 32))");
